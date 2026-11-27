@@ -215,8 +215,8 @@ __device__ __forceinline__ void s7_ld_cv_h8(const uint4* p, float4& a, float4& b
 __device__ __forceinline__ uint64_t tp_push_seq(uint32_t epoch, int sync_id) {
   return (static_cast<uint64_t>(epoch) << 12) | static_cast<uint64_t>(sync_id + 1);
 }
-__device__ __forceinline__ uint64_t tp_red_pkt(uint32_t epoch, int sync_id, uint32_t n4, bool f16) {
-  return (tp_push_seq(epoch, sync_id) << 20) | (f16 ? (1ull << 19) : 0ull) | (static_cast<uint64_t>(n4) & 0x7FFFFull);
+__device__ __forceinline__ uint64_t tp_red_pkt(uint32_t epoch, int sync_id, uint32_t n4, uint32_t fmode) {
+  return (tp_push_seq(epoch, sync_id) << 21) | (static_cast<uint64_t>(fmode & 3u) << 19) | (static_cast<uint64_t>(n4) & 0x7FFFFull);
 }
 // 1-CTA zero-atomic GPU -> Host L3 CPU reducer -> GPU barrier (only 1 write + 1 poll per GPU!)
 __device__ __forceinline__ int tp_push_cpu_signal_and_wait(const TpEpView* tv, int slot, uint64_t pkt,
@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_hc_down_kernel(
   }
   const bool use_cpu = (tv->host & 4u) != 0u && tv->tp_red_data != nullptr;
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), false);
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), 0u);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     if (tp_push_signal_and_wait(tv, slot, seq, ctr, seen, st)) return;
@@ -553,7 +553,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_inject_kernel(
   const bool h_f16 = (tv->host & 2u) != 0u;
   const bool use_cpu = (tv->host & 4u) != 0u && tv->tp_red_data != nullptr;
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16);
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16 ? 1u : 0u);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     if (tp_push_signal_and_wait(tv, slot, seq, ctr, seen, st)) return;
@@ -647,7 +647,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_moe_inject_kernel(
   const bool h_f16 = (tv->host & 2u) != 0u;
   const bool use_cpu = (tv->host & 4u) != 0u && tv->tp_red_data != nullptr;
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16);
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16 ? 1u : 0u);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     if (tp_push_signal_and_wait(tv, slot, seq, ctr, seen, st)) return;
@@ -697,7 +697,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_moe_inject_kernel(
 //     zero per-row __syncthreads()) from HBM-heavy MoE combine & HC inject/SS4 (all 80 SMs at ~900 GB/s).
 __global__ void __launch_bounds__(256) tp_pcie_ar_1cta_kernel(
     const exec::WindowHeader* hdr, const TpEpView* tv, int sync_id,
-    const float* __restrict__ ybuf_in, float* __restrict__ ybuf_out,
+    const float* ybuf_in, float* ybuf_out,
     uint32_t* ctr, uint64_t* seen, unsigned long long* st) {
   const int n = hdr->n_rows;
   if (n <= 0) return;
@@ -708,6 +708,7 @@ __global__ void __launch_bounds__(256) tp_pcie_ar_1cta_kernel(
   const size_t stride4 = static_cast<size_t>(tv->rows_cap) * h4;
   const size_t n4 = static_cast<size_t>(n) * h4;
   const bool h_f16 = (tv->host & 2u) != 0u;
+  const bool h_f16_out_f32 = (tv->host & 8u) != 0u;
   const bool use_cpu = (tv->host & 4u) != 0u && tv->tp_red_data != nullptr;
 
   const float4* y4 = reinterpret_cast<const float4*>(ybuf_in);
@@ -731,7 +732,8 @@ __global__ void __launch_bounds__(256) tp_pcie_ar_1cta_kernel(
   }
 
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16);
+    const uint32_t fmode = h_f16 ? (h_f16_out_f32 ? 2u : 1u) : 0u;
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), fmode);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
@@ -741,7 +743,8 @@ __global__ void __launch_bounds__(256) tp_pcie_ar_1cta_kernel(
   float4* out4 = reinterpret_cast<float4*>(ybuf_out);
   if (use_cpu) {
     const float4* red_base = reinterpret_cast<const float4*>(tv->tp_red_data) + static_cast<size_t>(slot) * stride4;
-    if (h_f16 && ((n4 & 1u) == 0u)) {
+    const bool out_f16 = h_f16 && !h_f16_out_f32;
+    if (out_f16 && ((n4 & 1u) == 0u)) {
       const size_t n8 = n4 >> 1;
       const uint4* red8 = reinterpret_cast<const uint4*>(red_base);
       for (size_t i = static_cast<size_t>(tid); i < n8; i += 256) {
@@ -750,7 +753,7 @@ __global__ void __launch_bounds__(256) tp_pcie_ar_1cta_kernel(
         out4[2 * i] = a;
         out4[2 * i + 1] = b;
       }
-    } else if (h_f16) {
+    } else if (out_f16) {
       const uint2* red4 = reinterpret_cast<const uint2*>(red_base);
       for (size_t i = static_cast<size_t>(tid); i < n4; i += 256) {
         out4[i] = s7_ld_cv_h4(red4 + i);
@@ -925,7 +928,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_inject_ss4_kernel(
   }
 
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16);
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16 ? 1u : 0u);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
@@ -1077,7 +1080,7 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_moe_inject_ss4_kernel(
   }
 
   if (use_cpu) {
-    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16);
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), h_f16 ? 1u : 0u);
     if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
   } else {
     const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
@@ -2519,7 +2522,9 @@ inline uint32_t tp_host_flags() {
   static const uint32_t f = [] {
     uint32_t v = 1u;
     const char* f16 = std::getenv("VX_TP_HOST_FP16");
-    if (f16 && *f16 && std::atoi(f16) != 0) v |= 2u;
+    const int f16v = (f16 && *f16) ? std::atoi(f16) : 0;
+    if (f16v != 0) v |= 2u;
+    if (f16v == 2) v |= 8u;
     const char* cr = std::getenv("VX_TP_HOST_CPU_REDUCE");
     const bool cr_on = (!cr || !*cr) ? true : (std::atoi(cr) != 0);
     if (cr_on) v |= 4u;
@@ -2589,6 +2594,44 @@ __attribute__((target("avx2"))) static void host_reduce_fp32_avx2(
     float v = base[i];
     for (int p = 1; p < world; ++p) v += base[static_cast<size_t>(p) * stride + i];
     out[i] = v;
+  }
+}
+
+__attribute__((target("avx2,f16c"))) static void host_reduce_fp16_to_fp32_f16c(
+    const float* base, size_t stride, int world, size_t n_elems, float* out) {
+  if (world == 4) {
+    const uint16_t* p0 = reinterpret_cast<const uint16_t*>(base);
+    const uint16_t* p1 = reinterpret_cast<const uint16_t*>(base + stride);
+    const uint16_t* p2 = reinterpret_cast<const uint16_t*>(base + 2 * stride);
+    const uint16_t* p3 = reinterpret_cast<const uint16_t*>(base + 3 * stride);
+    size_t i = 0;
+    for (; i + 8 <= n_elems; i += 8) {
+      __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)));
+      __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)));
+      __m256 v2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)));
+      __m256 v3 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p3 + i)));
+      _mm256_storeu_ps(out + i, _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(v0, v1), v2), v3));
+    }
+    for (; i < n_elems; ++i) {
+      out[i] = ((s7_f16_to_f32_scalar(p0[i]) + s7_f16_to_f32_scalar(p1[i])) +
+                s7_f16_to_f32_scalar(p2[i])) + s7_f16_to_f32_scalar(p3[i]);
+    }
+    return;
+  }
+  size_t i = 0;
+  for (; i + 8 <= n_elems; i += 8) {
+    __m256 s = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(reinterpret_cast<const uint16_t*>(base) + i)));
+    for (int p = 1; p < world; ++p) {
+      const uint16_t* pp = reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(p) * stride);
+      s = _mm256_add_ps(s, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pp + i))));
+    }
+    _mm256_storeu_ps(out + i, s);
+  }
+  for (; i < n_elems; ++i) {
+    float s = s7_f16_to_f32_scalar(reinterpret_cast<const uint16_t*>(base)[i]);
+    for (int p = 1; p < world; ++p)
+      s += s7_f16_to_f32_scalar(reinterpret_cast<const uint16_t*>(base + static_cast<size_t>(p) * stride)[i]);
+    out[i] = s;
   }
 }
 
@@ -2698,11 +2741,25 @@ struct HostL3Reducer {
       if (!ready) break;
       std::atomic_thread_fence(std::memory_order_acquire);
       const size_t n_elems = static_cast<size_t>(pkt & 0x7FFFFull) * 4;
-      const bool f16 = ((pkt >> 19) & 1ull) != 0ull;
+      const uint32_t fmode = static_cast<uint32_t>((pkt >> 19) & 3ull);
       const float* src_slot = h_in + static_cast<size_t>(found) * static_cast<size_t>(world) * stride;
       float* dst_slot = h_out + static_cast<size_t>(found) * stride;
       if (n_elems > 0 && n_elems <= stride) {
-        if (f16) {
+        if (fmode == 2u) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+          if (use_f16c) {
+            host_reduce_fp16_to_fp32_f16c(src_slot, stride, world, n_elems, dst_slot);
+          } else
+#endif
+          {
+            for (size_t i = 0; i < n_elems; ++i) {
+              float acc = 0.f;
+              for (int p = 0; p < world; ++p)
+                acc += s7_f16_to_f32_scalar(reinterpret_cast<const uint16_t*>(src_slot + static_cast<size_t>(p) * stride)[i]);
+              dst_slot[i] = acc;
+            }
+          }
+        } else if (fmode == 1u) {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
           if (use_f16c) {
             host_reduce_fp16_f16c(src_slot, stride, world, n_elems, dst_slot);

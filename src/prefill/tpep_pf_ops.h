@@ -37,6 +37,15 @@ struct PfTpEpView {
   unsigned long long* local_timeout = nullptr;  // [1] sticky timeout indicator
   float* term_logits = nullptr;         // terminal rank: [logit_rows * vocab_full]
   uint64_t* term_logits_flag = nullptr; // terminal rank: [2][world][kPfTpFlagStride64]
+  // Copy-Engine DMA + 4-rank parallel host AVX2/F16C staging (host_mode != 0)
+  void (*host_barrier_fn)(void*) = nullptr;
+  void* host_barrier_ctx = nullptr;
+  float* local_ybuf[2] = {nullptr, nullptr};     // rank's own VRAM ybuf_ar[0..1]
+  float* local_rbuf[2] = {nullptr, nullptr};     // rank's own VRAM rbuf_ar[0..1]
+  float* host_red_buf[2] = {nullptr, nullptr};   // shared pinned host [ar_cap_rows * H]
+  int32_t* host_meta_ch[2] = {nullptr, nullptr}; // shared pinned host [ar_cap_rows * k_cap]
+  float* host_meta_wt[2] = {nullptr, nullptr};   // shared pinned host [ar_cap_rows * k_cap]
+  float* host_meta_sg[2] = {nullptr, nullptr};   // shared pinned host [ar_cap_rows]
 };
 
 __host__ __device__ __forceinline__ void pf_tpep_sp_range(int rank, int world, int n, int& r_lo, int& n_loc) {
