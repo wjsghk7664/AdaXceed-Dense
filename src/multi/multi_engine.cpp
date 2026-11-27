@@ -438,9 +438,23 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     }
     if (is_tp_rank) {
       if (tp_w > 1) {
+        bool tp_host = (cfg_.link == "host");
+        if (!tp_host && cfg_.link == "auto") {
+          for (int a = tp_b; a < n && !tp_host; ++a)
+            for (int b = tp_b; b < n && !tp_host; ++b) {
+              const int da = cfg_.stages[static_cast<size_t>(a)].device;
+              const int db = cfg_.stages[static_cast<size_t>(b)].device;
+              if (da == db) continue;
+              int ok = 0;
+              if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok) {
+                (void)cudaGetLastError();
+                tp_host = true;
+              }
+            }
+        }
         sc.track_opts["s7"] = hybrid_mode
-            ? std::format("mode=tp_ep;stage={};stages={};pp_in=1", k - tp_b, tp_w)
-            : std::format("mode=tp_ep;stage={};stages={}", k, n);
+            ? std::format("mode=tp_ep;stage={};stages={};pp_in=1{}", k - tp_b, tp_w, tp_host ? ";host=1" : "")
+            : std::format("mode=tp_ep;stage={};stages={}{}", k, n, tp_host ? ";host=1" : "");
       }
     } else {
       auto so = s3o;
