@@ -251,7 +251,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
 // TP+EP lockstep S4 prefill (VX_PF_TPEP=1): all TP+EP ranks run the same passes/sub-chunks in parallel
 // with NVLink P2P AllReduce at GDN/QSA output and MoE combine, and vocab-sharded head logits gather to rank n-1.
 void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::vector<std::vector<gpu::PfRequest>*>& requests,
-                          bool& drained) {
+                          bool& drained, bool host_link) {
   const int n = static_cast<int>(stages.size());
   if (n < 2 || n > gpu::kPfTpMaxWorld || requests.size() != stages.size())
     fail("prefill tp_ep: {} ranks, {} request lists", n, requests.size());
@@ -295,12 +295,90 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     ek->tpep_lseq = 0;
     VX_CK(cudaDeviceSynchronize());
   }
+  struct HostStaging {
+    bool active = false;
+    float* ybuf[gpu::kPfTpMaxWorld][2] = {};
+    float* rbuf[gpu::kPfTpMaxWorld][2] = {};
+    float* orig_ybuf[gpu::kPfTpMaxWorld][2] = {};
+    float* orig_rbuf[gpu::kPfTpMaxWorld][2] = {};
+    float* hyper = nullptr;
+    uint64_t* flag = nullptr;
+    float* term_logits = nullptr;
+    uint64_t* term_lflag = nullptr;
+    int n_ranks = 0;
+    std::vector<gpu::Prefiller::Impl*>* ex_ref = nullptr;
+    void cleanup() {
+      if (ex_ref && active) {
+        for (int k = 0; k < n_ranks; ++k) {
+          auto* ek = (*ex_ref)[static_cast<size_t>(k)];
+          ek->ybuf_ar[0] = orig_ybuf[k][0];
+          ek->ybuf_ar[1] = orig_ybuf[k][1];
+          ek->rbuf_ar[0] = orig_rbuf[k][0];
+          ek->rbuf_ar[1] = orig_rbuf[k][1];
+        }
+      }
+      for (int k = 0; k < gpu::kPfTpMaxWorld; ++k) {
+        for (int s = 0; s < 2; ++s) {
+          if (ybuf[k][s]) { cudaFreeHost(ybuf[k][s]); ybuf[k][s] = nullptr; }
+          if (rbuf[k][s]) { cudaFreeHost(rbuf[k][s]); rbuf[k][s] = nullptr; }
+        }
+      }
+      if (hyper) { cudaFreeHost(hyper); hyper = nullptr; }
+      if (flag) { cudaFreeHost(flag); flag = nullptr; }
+      if (term_logits) { cudaFreeHost(term_logits); term_logits = nullptr; }
+      if (term_lflag) { cudaFreeHost(term_lflag); term_lflag = nullptr; }
+      active = false;
+    }
+    ~HostStaging() { cleanup(); }
+  } hs;
+  hs.n_ranks = n;
+  hs.ex_ref = &ex;
+  if (host_link) {
+    VX_CK(cudaSetDevice(stages[0]->cfg.device));
+    const unsigned hflags = cudaHostAllocMapped | cudaHostAllocPortable;
+    const size_t y_bytes = static_cast<size_t>(sub) * static_cast<size_t>(H) * sizeof(float);
+    const size_t r_bytes = static_cast<size_t>(sub) * static_cast<size_t>(H / n) * sizeof(float);
+    const size_t h_bytes = static_cast<size_t>(chunk) * static_cast<size_t>(HC) * static_cast<size_t>(H) * sizeof(float);
+    const size_t f_bytes = 4ull * static_cast<size_t>(n) * gpu::kPfTpFlagStride64 * sizeof(uint64_t);
+    const size_t lf_bytes = 2ull * static_cast<size_t>(n) * gpu::kPfTpFlagStride64 * sizeof(uint64_t);
+    const size_t tl_bytes = static_cast<size_t>(coord.logit_rows) * static_cast<size_t>(vocab_full) * sizeof(float);
+    const bool has_rbuf = (ex[0]->rbuf_ar[0] != nullptr && ex[0]->rbuf_ar[1] != nullptr);
+    for (int k = 0; k < n; ++k) {
+      auto* ek = ex[static_cast<size_t>(k)];
+      hs.orig_ybuf[k][0] = ek->ybuf_ar[0];
+      hs.orig_ybuf[k][1] = ek->ybuf_ar[1];
+      hs.orig_rbuf[k][0] = ek->rbuf_ar[0];
+      hs.orig_rbuf[k][1] = ek->rbuf_ar[1];
+      VX_CK(cudaHostAlloc(&hs.ybuf[k][0], y_bytes, hflags));
+      VX_CK(cudaHostAlloc(&hs.ybuf[k][1], y_bytes, hflags));
+      if (has_rbuf) {
+        VX_CK(cudaHostAlloc(&hs.rbuf[k][0], r_bytes, hflags));
+        VX_CK(cudaHostAlloc(&hs.rbuf[k][1], r_bytes, hflags));
+      }
+    }
+    VX_CK(cudaHostAlloc(&hs.hyper, h_bytes, hflags));
+    VX_CK(cudaHostAlloc(&hs.flag, f_bytes, hflags));
+    VX_CK(cudaHostAlloc(&hs.term_logits, tl_bytes, hflags));
+    VX_CK(cudaHostAlloc(&hs.term_lflag, lf_bytes, hflags));
+    std::memset(hs.flag, 0, f_bytes);
+    std::memset(hs.term_lflag, 0, lf_bytes);
+    for (int k = 0; k < n; ++k) {
+      auto* ek = ex[static_cast<size_t>(k)];
+      ek->ybuf_ar[0] = hs.ybuf[k][0];
+      ek->ybuf_ar[1] = hs.ybuf[k][1];
+      if (has_rbuf) {
+        ek->rbuf_ar[0] = hs.rbuf[k][0];
+        ek->rbuf_ar[1] = hs.rbuf[k][1];
+      }
+    }
+    hs.active = true;
+  }
   for (int k = 0; k < n; ++k) {
     auto* ek = ex[static_cast<size_t>(k)];
     gpu::PfTpEpView v{};
     v.rank = k;
     v.world = n;
-    v.host_mode = 0;
+    v.host_mode = host_link ? 1 : 0;
     v.H = H;
     v.HC = HC;
     v.ar_cap_rows = sub;
@@ -312,12 +390,12 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       v.peer_ybuf[p][1] = ex[static_cast<size_t>(p)]->ybuf_ar[1];
       v.peer_rbuf[p][0] = ex[static_cast<size_t>(p)]->rbuf_ar[0];
       v.peer_rbuf[p][1] = ex[static_cast<size_t>(p)]->rbuf_ar[1];
-      v.peer_hyper[p] = ex[static_cast<size_t>(p)]->hyper;
-      v.peer_flag[p] = ex[static_cast<size_t>(p)]->tpep_flag;
+      v.peer_hyper[p] = host_link ? hs.hyper : ex[static_cast<size_t>(p)]->hyper;
+      v.peer_flag[p] = host_link ? hs.flag : ex[static_cast<size_t>(p)]->tpep_flag;
     }
     v.local_timeout = ek->tpep_timeout;
-    v.term_logits = term_ex->logits;
-    v.term_logits_flag = term_ex->tpep_lflag;
+    v.term_logits = host_link ? hs.term_logits : term_ex->logits;
+    v.term_logits_flag = host_link ? hs.term_lflag : term_ex->tpep_lflag;
     ek->tpep = &coord;
     ek->tpep_view = v;
   }
@@ -371,12 +449,13 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     ek->tpep = nullptr;
     ek->tpep_view = {};
   }
+  hs.cleanup();
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
   if (!clean) fail("prefill tp_ep: a rank did not drain");
   const int passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
-  std::fprintf(stderr, "tp_ep prefill: %zu tokens over %d ranks, chunk %d sub %d, %d passes: wall %.3f s = %.1f tok/s\n",
-               tokens, n, chunk, sub, passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
+  std::fprintf(stderr, "tp_ep prefill (%s): %zu tokens over %d ranks, chunk %d sub %d, %d passes: wall %.3f s = %.1f tok/s\n",
+               host_link ? "host" : "p2p", tokens, n, chunk, sub, passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
 }
 }  // namespace vx::spec::internal

@@ -96,6 +96,7 @@ void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, co
 void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n,
                                    unsigned long long* yfx, const float* sg, const float* shared,
                                    int sh_sharded, const float* inj_loc, float* hy, bool hilo, cudaStream_t s);
+void pf_tpep_pack_ybuf(const float* src, float* dst, int H, int n, bool fp16_wire, cudaStream_t s);
 void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base, cudaStream_t s);
 
 // Non-SP NVLink P2P AllReduce + fused HC inject (fallback for tiny n < 16 or term_dead)
@@ -107,6 +108,6 @@ void pf_tpep_moe_combine_allreduce_inject(const PfTpEpView& view, int slot, uint
 
 // Vocab-sharded head logits gather to terminal rank (rank == world - 1)
 void pf_tpep_gather_logits(const PfTpEpView& view, int lslot, uint64_t seq, int n,
-                           const float* logits_local, cudaStream_t s);
+                           float* logits_local, cudaStream_t s);
 
 }  // namespace vx::gpu

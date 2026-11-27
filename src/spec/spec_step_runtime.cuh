@@ -401,11 +401,12 @@
     }
     return true;
   }
-  // TP+EP S4 prefill (VX_PF_TPEP=1, on by default): all TP+EP ranks run in lockstep over NVLink P2P
+  // TP+EP S4 prefill (VX_PF_TPEP=1, VX_PF_TPEP_HOST=1, on by default): lockstep over NVLink P2P or pinned host PCIe
   bool tpep_prefill_enabled() const {
     static const bool on = [] { const char* s = std::getenv("VX_PF_TPEP"); return !s || !*s || std::atoi(s) > 0; }();
+    static const bool host_on = [] { const char* s = std::getenv("VX_PF_TPEP_HOST"); return !s || !*s || std::atoi(s) > 0; }();
     if (!on || !pipeline || !pipeline->is_tp_ep() || pipeline->n_stages() < 2 || pipeline->n_stages() > 8) return false;
-    if (pipeline->tp_ep_host_link()) return false;
+    if (pipeline->tp_ep_host_link() && !host_on) return false;
     for (size_t k = 0; k < pipeline->n_stages(); ++k) {
       auto& e = pipeline->stage(k).impl();
       if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
@@ -591,7 +592,7 @@
           lead[k].push_back(std::move(r));
           per.push_back(&lead[k]);
         }
-        internal::run_hch_prefill_tpep(stages, per, s4_drained);
+        internal::run_hch_prefill_tpep(stages, per, s4_drained, pipeline->tp_ep_host_link());
         VX_CK(cudaSetDevice(prepared_device));
       } else if (pp) {
         std::vector<gpu::Engine::Impl*> stages;

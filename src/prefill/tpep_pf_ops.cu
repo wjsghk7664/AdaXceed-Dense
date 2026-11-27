@@ -1468,7 +1468,12 @@ __global__ void __launch_bounds__(32) pf_tpep_barrier_kernel(PfTpEpView view, in
   const bool host = view.host_mode != 0;
   __threadfence_system();
   __syncwarp();
-  if (tid < world && tid != rank) {
+  if (host) {
+    if (tid == 0) {
+      uint64_t* pf = view.peer_flag[rank] + (static_cast<size_t>(slot) * world + rank) * kPfTpFlagStride64;
+      pf_tp_st_vol64(pf, seq);
+    }
+  } else if (tid < world && tid != rank) {
     uint64_t* pf = view.peer_flag[tid] + (static_cast<size_t>(slot) * world + rank) * kPfTpFlagStride64;
     pf_tp_st_vol64(pf, seq);
   }
@@ -1477,7 +1482,7 @@ __global__ void __launch_bounds__(32) pf_tpep_barrier_kernel(PfTpEpView view, in
     const unsigned long long t_end = pf_tp_gtime() + kPfTpWaitNs;
     uint32_t spins = 0;
     while (pf_tp_ld_acq_sys64(mf) != seq) {
-      if (host) pf_tp_sleep(256);
+      if (host) pf_tp_sleep(64);
       else if ((spins & 127u) == 127u) pf_tp_sleep(32);
       if ((++spins & 1023u) == 0 && pf_tp_gtime() > t_end) {
         if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
@@ -1501,7 +1506,8 @@ __global__ void __launch_bounds__(128) pf_tpep_pull_inject_kernel(
     const int r0 = view.rank;
     const int p1 = (r0 + 1) & 3, p2 = (r0 + 2) & 3, p3 = (r0 + 3) & 3;
     float4 v[4];
-    v[r0] = *(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + off4);
+    v[r0] = view.host_mode ? pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + off4)
+                           : *(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + off4);
     v[p1] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p1][slot]) + off4);
     v[p2] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p2][slot]) + off4);
     v[p3] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p3][slot]) + off4);
@@ -1513,7 +1519,7 @@ __global__ void __launch_bounds__(128) pf_tpep_pull_inject_kernel(
     acc = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int p = 0; p < view.world; ++p) {
       const float4* src = reinterpret_cast<const float4*>(view.peer_ybuf[p][slot]) + off4;
-      const float4 v = (p == view.rank) ? *src : pf_tp_ld_cv4(src);
+      const float4 v = (p == view.rank && !view.host_mode) ? *src : pf_tp_ld_cv4(src);
       acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
     }
   }
@@ -1543,7 +1549,8 @@ __global__ void __launch_bounds__(160) pf_tpep_rs_kernel(PfTpEpView view, int sl
     const int r0 = view.rank;
     const int p1 = (r0 + 1) & 3, p2 = (r0 + 2) & 3, p3 = (r0 + 3) & 3;
     float4 v[4];
-    v[r0] = *(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + src_off4);
+    v[r0] = view.host_mode ? pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + src_off4)
+                           : *(reinterpret_cast<const float4*>(view.peer_ybuf[r0][slot]) + src_off4);
     v[p1] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p1][slot]) + src_off4);
     v[p2] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p2][slot]) + src_off4);
     v[p3] = pf_tp_ld_cv4(reinterpret_cast<const float4*>(view.peer_ybuf[p3][slot]) + src_off4);
@@ -1555,7 +1562,7 @@ __global__ void __launch_bounds__(160) pf_tpep_rs_kernel(PfTpEpView view, int sl
     acc = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int p = 0; p < view.world; ++p) {
       const float4* src = reinterpret_cast<const float4*>(view.peer_ybuf[p][slot]) + src_off4;
-      const float4 v = (p == view.rank) ? *src : pf_tp_ld_cv4(src);
+      const float4 v = (p == view.rank && !view.host_mode) ? *src : pf_tp_ld_cv4(src);
       acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
     }
   }
@@ -1574,7 +1581,7 @@ __global__ void __launch_bounds__(160) pf_tpep_ag_inject_1peer_kernel(
   if (r >= n || owner >= view.world || local4 >= slice4) return;
   const int idx4 = owner * slice4 + local4;
   const float4* src = reinterpret_cast<const float4*>(view.peer_rbuf[owner][slot]) + static_cast<size_t>(r) * slice4 + local4;
-  const float4 acc = (owner == view.rank) ? *src : pf_tp_ld_cv4(src);
+  const float4 acc = (owner == view.rank && !view.host_mode) ? *src : pf_tp_ld_cv4(src);
   float4* hyp4 = reinterpret_cast<float4*>(hyper + static_cast<size_t>(r) * view.HC * view.H);
   for (int sc = 0; sc < view.HC; ++sc) {
     const float g = inj[static_cast<size_t>(r) * view.HC + sc];
@@ -1598,7 +1605,7 @@ __global__ void __launch_bounds__(128) pf_tpep_ag_inject_kernel(
   const int owner = idx4 / slice4;
   const int local4 = idx4 - owner * slice4;
   const float4* src = reinterpret_cast<const float4*>(view.peer_rbuf[owner][slot]) + static_cast<size_t>(r) * slice4 + local4;
-  const float4 acc = (owner == view.rank) ? *src : pf_tp_ld_cv4(src);
+  const float4 acc = (owner == view.rank && !view.host_mode) ? *src : pf_tp_ld_cv4(src);
   float4* hyp4 = reinterpret_cast<float4*>(hyper + static_cast<size_t>(r) * view.HC * view.H);
   for (int sc = 0; sc < view.HC; ++sc) {
     const float g = inj[static_cast<size_t>(r) * view.HC + sc];
@@ -1670,7 +1677,7 @@ __global__ void __launch_bounds__(32) pf_tpep_wait_logits_kernel(PfTpEpView view
     const unsigned long long t_end = pf_tp_gtime() + kPfTpWaitNs;
     uint32_t spins = 0;
     while (pf_tp_ld_acq_sys64(mf) != seq) {
-      if (view.host_mode) pf_tp_sleep(256);
+      if (view.host_mode) pf_tp_sleep(64);
       else if ((spins & 127u) == 127u) pf_tp_sleep(32);
       if ((++spins & 1023u) == 0 && pf_tp_gtime() > t_end) {
         if (view.local_timeout) atomicExch(view.local_timeout, 1ull);
@@ -1735,14 +1742,14 @@ __global__ void __launch_bounds__(160) pf_tpep_ag_mixed_kernel(
   const size_t dst4 = static_cast<size_t>(p_lo + lr) * h4 + idx4;
   if constexpr (FP16_WIRE) {
     const uint2* sp = reinterpret_cast<const uint2*>(view.peer_ybuf[p][slot]) + src4;
-    const uint2 hv = (p == view.rank) ? *sp : pf_tp_ld_cv_u2(sp);
+    const uint2 hv = (p == view.rank && !view.host_mode) ? *sp : pf_tp_ld_cv_u2(sp);
     const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
     const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
     reinterpret_cast<float4*>(mixed)[dst4] = make_float4(f0.x, f0.y, f1.x, f1.y);
     if (x_hi_out) reinterpret_cast<uint2*>(x_hi_out)[dst4] = hv;
   } else {
     const float4* sp = reinterpret_cast<const float4*>(view.peer_ybuf[p][slot]) + src4;
-    const float4 v = (p == view.rank) ? *sp : pf_tp_ld_cv4(sp);
+    const float4 v = (p == view.rank && !view.host_mode) ? *sp : pf_tp_ld_cv4(sp);
     reinterpret_cast<float4*>(mixed)[dst4] = v;
     if (x_hi_out) {
       const __half2 h0 = __floats2half2_rn(v.x, v.y);
@@ -1776,13 +1783,13 @@ __global__ void __launch_bounds__(32) pf_tpep_ag_ffn_meta_kernel(
   if (tid < k_keep) {
     const size_t sidx = static_cast<size_t>(lr) * k_keep + tid;
     const size_t didx = static_cast<size_t>(p_lo + lr) * k_keep + tid;
-    const uint32_t ch = (p == view.rank) ? p_ch[sidx] : pf_tp_ld_cv_u32(p_ch + sidx);
-    const uint32_t wt = (p == view.rank) ? p_wt[sidx] : pf_tp_ld_cv_u32(p_wt + sidx);
+    const uint32_t ch = (p == view.rank && !view.host_mode) ? p_ch[sidx] : pf_tp_ld_cv_u32(p_ch + sidx);
+    const uint32_t wt = (p == view.rank && !view.host_mode) ? p_wt[sidx] : pf_tp_ld_cv_u32(p_wt + sidx);
     chosen[didx] = static_cast<int32_t>(ch);
     wts[didx] = __uint_as_float(wt);
   }
   if (tid == 0) {
-    const uint32_t sgv = (p == view.rank) ? p_sg[lr] : pf_tp_ld_cv_u32(p_sg + lr);
+    const uint32_t sgv = (p == view.rank && !view.host_mode) ? p_sg[lr] : pf_tp_ld_cv_u32(p_sg + lr);
     sg[p_lo + lr] = __uint_as_float(sgv);
   }
 }
@@ -1801,13 +1808,13 @@ __global__ void __launch_bounds__(160) pf_tpep_rs_inject_kernel(
   auto load_peer = [&](int p) -> float4 {
     if constexpr (FP16_WIRE) {
       const uint2* sp = reinterpret_cast<const uint2*>(view.peer_ybuf[p][slot]) + off4;
-      const uint2 hv = (p == view.rank) ? *sp : pf_tp_ld_cv_u2(sp);
+      const uint2 hv = (p == view.rank && !view.host_mode) ? *sp : pf_tp_ld_cv_u2(sp);
       const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
       const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
       return make_float4(f0.x, f0.y, f1.x, f1.y);
     } else {
       const float4* sp = reinterpret_cast<const float4*>(view.peer_ybuf[p][slot]) + off4;
-      return (p == view.rank) ? *sp : pf_tp_ld_cv4(sp);
+      return (p == view.rank && !view.host_mode) ? *sp : pf_tp_ld_cv4(sp);
     }
   };
   if (view.world == 4) {
@@ -1870,6 +1877,51 @@ __global__ void __launch_bounds__(160) pf_tpep_moe_prep_ybuf_f16_kernel(
   const __half2 h1 = __floats2half2_rn(y.z, y.w);
   reinterpret_cast<uint2*>(ybuf)[k4] =
       make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+}
+
+template <bool FP16_WIRE>
+__global__ void __launch_bounds__(160) pf_tpep_pack_ybuf_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, int h4, int n) {
+  const int r = blockIdx.y;
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= n || i4 >= h4) return;
+  const size_t k4 = static_cast<size_t>(r) * h4 + i4;
+  const float4 v = reinterpret_cast<const float4*>(src)[k4];
+  if constexpr (FP16_WIRE) {
+    const __half2 h0 = __floats2half2_rn(v.x, v.y);
+    const __half2 h1 = __floats2half2_rn(v.z, v.w);
+    reinterpret_cast<uint2*>(dst)[k4] =
+        make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+  } else {
+    reinterpret_cast<float4*>(dst)[k4] = v;
+  }
+}
+
+__global__ void __launch_bounds__(256) pf_tpep_push_hyper_kernel(
+    PfTpEpView view, int r0, int r_lo, int n_loc, const float* __restrict__ hyper_base) {
+  const int hch4 = (view.HC * view.H) >> 2;
+  const int idx4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int lr = static_cast<int>(blockIdx.y);
+  if (lr >= n_loc || idx4 >= hch4) return;
+  const size_t off4 = static_cast<size_t>(r0 + r_lo + lr) * hch4 + idx4;
+  reinterpret_cast<float4*>(view.peer_hyper[view.rank])[off4] =
+      reinterpret_cast<const float4*>(hyper_base)[off4];
+}
+
+__global__ void __launch_bounds__(256) pf_tpep_pull_logits_kernel(
+    PfTpEpView view, int n, float* __restrict__ logits_local) {
+  const int off4 = view.tp_head_off >> 2;
+  const int vocab4 = view.vocab_full >> 2;
+  const size_t total4 = static_cast<size_t>(n) * static_cast<size_t>(off4);
+  const float4* src4 = reinterpret_cast<const float4*>(view.term_logits);
+  float4* dst4 = reinterpret_cast<float4*>(logits_local);
+  for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total4;
+       idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
+    const int r = static_cast<int>(idx / off4);
+    const int c4 = static_cast<int>(idx - static_cast<size_t>(r) * off4);
+    const size_t pos4 = static_cast<size_t>(r) * vocab4 + c4;
+    dst4[pos4] = pf_tp_ld_cv4(src4 + pos4);
+  }
 }
 
 __global__ void __launch_bounds__(256) pf_tpep_ag_hyper_kernel(
@@ -2351,10 +2403,14 @@ void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, co
     ProfScope ps(8, "sp_rs_inj", s);
     const int h4 = view.H >> 2;
     const int bdim = (h4 % 160 == 0) ? 160 : 128;
-    pf_tpep_rs_inject_kernel<false><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
-        view, slot, n, r_lo, n_loc, inj_loc, hy);
+    const bool fp16_w = (view.host_mode != 0) && pf_tpep_fp16_wire_enabled(hilo);
+    if (fp16_w)
+      pf_tpep_rs_inject_kernel<true><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+          view, slot, n, r_lo, n_loc, inj_loc, hy);
+    else
+      pf_tpep_rs_inject_kernel<false><<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+          view, slot, n, r_lo, n_loc, inj_loc, hy);
   }
-  (void)hilo;
   VX_CK(cudaGetLastError());
 }
 
@@ -2393,16 +2449,34 @@ void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t se
   VX_CK(cudaGetLastError());
 }
 
+void pf_tpep_pack_ybuf(const float* src, float* dst, int H, int n, bool fp16_wire, cudaStream_t s) {
+  if (n <= 0) return;
+  const int h4 = H >> 2;
+  const int bdim = (h4 % 160 == 0) ? 160 : 128;
+  const dim3 g((h4 + bdim - 1) / bdim, n);
+  if (fp16_wire) pf_tpep_pack_ybuf_kernel<true><<<g, bdim, 0, s>>>(src, dst, h4, n);
+  else pf_tpep_pack_ybuf_kernel<false><<<g, bdim, 0, s>>>(src, dst, h4, n);
+  VX_CK(cudaGetLastError());
+}
+
 void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base, cudaStream_t s) {
   if (n <= 0 || view.world <= 1) return;
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
   const int fslot0 = static_cast<int>(seq0 & 3ull);
   const int fslot1 = static_cast<int>((seq0 + 1ull) & 3ull);
-  pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot0, seq0);
   const int hch4 = (view.HC * view.H) >> 2;
   const int max_n_loc = (n + view.world - 1) / view.world;
   const int tiles_x = (hch4 + 255) / 256;
+  if (view.host_mode != 0) {
+    int r_lo = 0, n_loc = 0;
+    pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
+    if (n_loc > 0) {
+      pf_tpep_push_hyper_kernel<<<dim3(static_cast<unsigned>(tiles_x), n_loc), 256, 0, s>>>(
+          view, r0, r_lo, n_loc, hyper_base);
+    }
+  }
+  pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot0, seq0);
   pf_tpep_ag_hyper_kernel<<<dim3(static_cast<unsigned>((view.world - 1) * tiles_x), max_n_loc), 256, 0, s>>>(
       view, r0, n, hyper_base);
   pf_tpep_barrier_kernel<<<1, 32, 0, s>>>(view, fslot1, seq0 + 1ull);
@@ -2455,7 +2529,7 @@ void pf_tpep_moe_combine_allreduce_inject(const PfTpEpView& view, int slot, uint
 }
 
 void pf_tpep_gather_logits(const PfTpEpView& view, int lslot, uint64_t seq, int n,
-                           const float* logits_local, cudaStream_t s) {
+                           float* logits_local, cudaStream_t s) {
   if (n <= 0) return;
   if (view.rank < view.world - 1) {
     const size_t total4 = static_cast<size_t>(n) * static_cast<size_t>(view.tp_head_nrows >> 2);
@@ -2465,6 +2539,11 @@ void pf_tpep_gather_logits(const PfTpEpView& view, int lslot, uint64_t seq, int 
     if (pf_tpep_prof_on() && view.rank == 0) tp_prof().dump_and_reset("pass_end");
   } else {
     pf_tpep_wait_logits_kernel<<<1, 32, 0, s>>>(view, lslot, seq);
+    if (view.host_mode != 0 && logits_local && view.tp_head_off > 0) {
+      const size_t total4 = static_cast<size_t>(n) * static_cast<size_t>(view.tp_head_off >> 2);
+      const unsigned g = static_cast<unsigned>(std::clamp<size_t>((total4 + 1023) / 1024, 1, 80));
+      pf_tpep_pull_logits_kernel<<<g, 256, 0, s>>>(view, n, logits_local);
+    }
   }
   VX_CK(cudaGetLastError());
 }

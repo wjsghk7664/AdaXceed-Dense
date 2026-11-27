@@ -1863,7 +1863,7 @@ struct Prefiller::Impl {
       if (tpep) {
         ar_seq = ++tpep_seq;
         ar_slot = static_cast<int>(ar_seq & 1ull);
-        attn_y = ybuf_ar[ar_slot];
+        attn_y = tpep_view.host_mode ? ybuf : ybuf_ar[ar_slot];
       }
       if (w.kind == model::LayerKind::GDN) {
         const bool gdn_in_sup = pf_tpep_cublas_fmt_supported(w.qkv.type) && pf_tpep_cublas_fmt_supported(w.z.type) &&
@@ -2059,6 +2059,10 @@ struct Prefiller::Impl {
                    pf_tpep_cublas_fmt_supported(w.o.type));
         gemm(w.o, PA, n, attn_y, D.H);
       }
+      if (tpep && tpep_view.host_mode) {
+        const bool attn_fp16 = sp_sub && pf_tpep_fp16_wire_enabled(eff_hilo());
+        pf_tpep_pack_ybuf(ybuf, ybuf_ar[ar_slot], D.H, n, attn_fp16, cs);
+      }
       if (sp_sub) {
         pf_tpep_rs_inject(tpep_view, ar_slot, ar_seq, n, inj, hy, eff_hilo(), cs);
         R.sp_dirty[k] = 1;
@@ -2114,9 +2118,10 @@ struct Prefiller::Impl {
         const uint64_t ag2_seq = ++tpep_seq;
         const int ag2_slot = static_cast<int>(ag2_seq & 1ull);
         const bool fp16_w = pf_tpep_fp16_wire_enabled(eff_hilo());
-        float* mix_loc = fp16_w ? (mixed + static_cast<size_t>(r_lo) * D.H) : ybuf_ar[ag2_slot];
+        const bool need_loc_mix = fp16_w || (tpep_view.host_mode != 0);
+        float* mix_loc = need_loc_mix ? (mixed + static_cast<size_t>(r_lo) * D.H) : ybuf_ar[ag2_slot];
         hc_mix_sp(w.hc_ffn, hk_f, hy_f + static_cast<size_t>(r_lo) * D.HCH, n_loc,
-                  ybuf_ar[ag2_slot], fp16_w ? mix_loc : nullptr);
+                  ybuf_ar[ag2_slot], need_loc_mix ? mix_loc : nullptr);
         const bool rtr_sup = pf_tpep_cublas_fmt_supported(w.router.type) && pf_tpep_cublas_fmt_supported(w.shg.type);
         prep_dense(mix_loc, D.H, D.H, n_loc, PA,
                    static_cast<size_t>(w.router.nrows) * static_cast<size_t>(w.router.ncols), rtr_sup);
@@ -2650,7 +2655,7 @@ struct Prefiller::Impl {
           continue;
         }
         gemm(I.head, PA, n, logits + I.tp_head_off, D.vocab);
-        pf_tpep_gather_logits(tpep_view, lslot, lseq, n, nullptr, cs);
+        pf_tpep_gather_logits(tpep_view, lslot, lseq, n, logits, cs);
       } else {
         gemm(I.head, PA, n, logits, D.vocab);
       }
