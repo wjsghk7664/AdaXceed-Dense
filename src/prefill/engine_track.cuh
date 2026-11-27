@@ -5,6 +5,11 @@
 // layer's non-resident experts streamed once per pass, a Mixed window's decode rows through the decode steps on the
 // same pass. Tools: the vx-prefill executable (src/prefill/prefill.cmake).
 #include "prefill/pf_engine.cuh"
+#if defined(__linux__)
+#include <fstream>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace vx::gpu {
 namespace s4track {
@@ -323,6 +328,25 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
   auto host_barrier_cb = +[](void* ctx) { static_cast<gpu::PfTpEp*>(ctx)->host_barrier(); };
   if (host_link) {
     VX_CK(cudaSetDevice(stages[0]->cfg.device));
+#if defined(__linux__) && defined(SYS_set_mempolicy)
+    bool pf_has_mempol = false;
+    {
+      char bdf[32] = {};
+      if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), stages[0]->cfg.device) == cudaSuccess) {
+        for (char* p = bdf; *p; ++p) if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+        int node = -1;
+        std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
+        if (nf) nf >> node;
+        if (node >= 0 && node < 64) {
+          unsigned long nodemask = (1UL << static_cast<unsigned>(node));
+          if (syscall(SYS_set_mempolicy, 2, &nodemask, 65UL) == 0 ||
+              syscall(SYS_set_mempolicy, 1, &nodemask, 65UL) == 0) {
+            pf_has_mempol = true;
+          }
+        }
+      }
+    }
+#endif
     const unsigned hflags = cudaHostAllocPortable;
     const size_t y_bytes = static_cast<size_t>(sub) * static_cast<size_t>(H) * sizeof(float);
     const size_t h_bytes = static_cast<size_t>(chunk) * static_cast<size_t>(HC) * static_cast<size_t>(H) * sizeof(float);
@@ -334,15 +358,21 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     for (int k = 0; k < n; ++k) {
       VX_CK(cudaHostAlloc(&hs.ybuf[k][0], y_bytes, hflags));
       VX_CK(cudaHostAlloc(&hs.ybuf[k][1], y_bytes, hflags));
+      std::memset(hs.ybuf[k][0], 0, y_bytes);
+      std::memset(hs.ybuf[k][1], 0, y_bytes);
     }
     for (int s = 0; s < 2; ++s) {
       VX_CK(cudaHostAlloc(&hs.red[s], y_bytes, hflags));
       VX_CK(cudaHostAlloc(&hs.meta_ch[s], m_ch_bytes, hflags));
       VX_CK(cudaHostAlloc(&hs.meta_wt[s], m_wt_bytes, hflags));
       VX_CK(cudaHostAlloc(&hs.meta_sg[s], m_sg_bytes, hflags));
+      std::memset(hs.red[s], 0, y_bytes);
     }
     VX_CK(cudaHostAlloc(&hs.hyper, h_bytes, hflags));
     VX_CK(cudaHostAlloc(&hs.term_logits, tl_bytes, hflags));
+#if defined(__linux__) && defined(SYS_set_mempolicy)
+    if (pf_has_mempol) (void)syscall(SYS_set_mempolicy, 0, nullptr, 0UL);
+#endif
   }
   for (int k = 0; k < n; ++k) {
     auto* ek = ex[static_cast<size_t>(k)];

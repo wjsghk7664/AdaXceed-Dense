@@ -27,6 +27,8 @@
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
@@ -2896,6 +2898,55 @@ static void pin_current_thread_cpus(const std::vector<int>& cpus, int pick_idx) 
 #endif
 }
 
+// Pin calling thread's CPU affinity & Linux NUMA mempolicy to gpu_dev's local NUMA node during cudaHostAlloc + first-touch,
+// guaranteeing pinned PCIe mailboxes live in GPU-local DRAM/L3 instead of a random remote Infinity Fabric die (-8.3 ms at R=16!).
+struct ScopedGpuNumaAlloc {
+#if defined(__linux__)
+  bool has_prev_aff = false;
+  bool has_mempol = false;
+  cpu_set_t prev_aff{};
+#endif
+  explicit ScopedGpuNumaAlloc(int gpu_dev) {
+#if defined(__linux__)
+    if (gpu_dev < 0) return;
+    char bdf[32] = {};
+    if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) != cudaSuccess) return;
+    for (char* p = bdf; *p; ++p) if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+    int node = -1;
+    {
+      std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
+      if (nf) nf >> node;
+    }
+    const auto cpus = parse_gpu_local_cpus(gpu_dev);
+    if (!cpus.empty()) {
+      CPU_ZERO(&prev_aff);
+      if (pthread_getaffinity_np(pthread_self(), sizeof(prev_aff), &prev_aff) == 0) has_prev_aff = true;
+      pin_current_thread_cpus(cpus, -1);
+    }
+#if defined(SYS_set_mempolicy)
+    if (node >= 0 && node < 64) {
+      unsigned long nodemask = (1UL << static_cast<unsigned>(node));
+      // MPOL_BIND = 2, MPOL_PREFERRED = 1; fall back gracefully if kernel rejects bind
+      if (syscall(SYS_set_mempolicy, 2, &nodemask, 65UL) == 0 ||
+          syscall(SYS_set_mempolicy, 1, &nodemask, 65UL) == 0) {
+        has_mempol = true;
+      }
+    }
+#endif
+#else
+    (void)gpu_dev;
+#endif
+  }
+  ~ScopedGpuNumaAlloc() {
+#if defined(__linux__)
+#if defined(SYS_set_mempolicy)
+    if (has_mempol) (void)syscall(SYS_set_mempolicy, 0, nullptr, 0UL);  // MPOL_DEFAULT = 0
+#endif
+    if (has_prev_aff) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev_aff), &prev_aff);
+#endif
+  }
+};
+
 struct HostL3Reducer {
   static constexpr int kMaxThreads = 4;
   int world = 0;
@@ -4179,6 +4230,11 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
   const size_t push_data_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * st[0]->slot_floats;
   const size_t push_flag_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * kFlagStride64;
   const size_t logits_flag_elems = 2 * static_cast<size_t>(world) * kFlagStride64;
+  // Bind pinned host mailbox allocations to rank 0 GPU's local NUMA node (eliminates cross-die Infinity Fabric hops!)
+  std::unique_ptr<gpu::s7track::ScopedGpuNumaAlloc> numa_alloc_guard;
+  if (host_mailbox && !stages.empty()) {
+    numa_alloc_guard = std::make_unique<gpu::s7track::ScopedGpuNumaAlloc>(stages[0]->device());
+  }
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
     VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
@@ -4213,6 +4269,8 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
           VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_ll8_hbox), ll8_elems * sizeof(uint2),
                                     cudaHostAllocMapped | cudaHostAllocPortable));
         }
+        std::memset(s0->tp_push_hbox, 0, push_data_elems * sizeof(float));
+        std::memset(s0->tp_red_hbox, 0, red_data_elems * sizeof(float));
         std::memset(s0->tp_push_hflag, 0, push_flag_elems * sizeof(uint64_t));
         std::memset(s0->tp_red_hflag, 0, red_flag_elems * sizeof(uint64_t));
         if (s0->tp_ll8_hbox) std::memset(s0->tp_ll8_hbox, 0, ll8_elems * sizeof(uint2));
