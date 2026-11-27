@@ -1,10 +1,14 @@
 # cmake/arch_pack.cmake
 # Pluggable per-architecture optimization pack loader for CUDAXceed forks.
-# Upstream CUDAXceed defaults to CX_ARCH_PACK=portable (zero GPU-gen hardcoding).
-# Architecture forks (VoltaXceed, AmpereXceed, BlackwellXceed, or user forks)
-# drop their specialized kernels into src/arch/<pack>/ and set CX_ARCH_PACK=<pack>.
+# Forks add a 2-line cmake/fork_default.cmake + src/arch/<pack>/ with ZERO edits to upstream files.
 
-set(CX_ARCH_PACK "portable" CACHE STRING "Architecture optimization pack under src/arch/<pack>")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/fork_default.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/fork_default.cmake")
+endif()
+
+if(NOT DEFINED CX_ARCH_PACK)
+  set(CX_ARCH_PACK "portable" CACHE STRING "Architecture optimization pack under src/arch/<pack>")
+endif()
 set(CX_ARCH_PACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/arch/${CX_ARCH_PACK}")
 
 if(NOT EXISTS "${CX_ARCH_PACK_DIR}/arch_pack.cmake")
@@ -23,10 +27,8 @@ add_compile_definitions(
   "CX_ARCH_PACK_${_CX_ARCH_PACK_UPPER}=1"
 )
 
-# Optional DFlash2 block-diffusion drafter plugin (default ON; OFF compiles lightweight stub)
 option(CX_ENABLE_DFLASH2 "Enable optional DFlash2 block-diffusion drafter plugin" ON)
 
-# Helper called after vxhost / vxcuda / vxspec / vxserve targets are defined.
 function(cx_apply_arch_pack)
   foreach(_tgt vxhost vxcuda vxspec vxserve)
     if(TARGET ${_tgt})

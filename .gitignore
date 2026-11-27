@@ -14,3 +14,5 @@
 !CONTRIBUTING.md
 !THIRD_PARTY_NOTICES.md
 /*.png
+
+build-*/
