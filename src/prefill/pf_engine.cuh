@@ -3665,17 +3665,28 @@ inline offload::MoeStage* pf_offload_owner(Engine::Impl& e) {
 // there is none. Neither changes the outputs (chunk-size invariance; the buffer count only changes copy overlap).
 inline constexpr int kPfMinChunk = 512;
 inline bool pf_smaller_workspace(PfConfig& c, int max_context, int min_chunk = kPfMinChunk) {
+  static constexpr int kSteps[] = {3072, 2560, 2064, 1792, 1536, 1280, 1024, 768, 512, 384, 256, 128};
   const int eff = std::min(c.chunk, max_context);
-  if (eff > 2048) {
-    c.chunk = std::max(2048, eff / 2);
+  if (eff > 3072) {
+    c.chunk = std::max(3072, eff / 2);
     return true;
+  }
+  if (c.bufs > 1 && eff <= 2064) {
+    c.bufs = 1;
+    return true;
+  }
+  for (int st : kSteps) {
+    if (st < eff && st >= min_chunk) {
+      c.chunk = st;
+      return true;
+    }
   }
   if (c.bufs > 1) {
     c.bufs = 1;
     return true;
   }
   if (eff > min_chunk) {
-    c.chunk = std::max(min_chunk, eff / 2);
+    c.chunk = min_chunk;
     return true;
   }
   return false;
@@ -3803,16 +3814,26 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     if (env_tp_chunk && std::atoi(env_tp_chunk) > 0) {
       cfg.chunk = std::atoi(env_tp_chunk);
     } else if (!explicit_chunk) {
+      // Smooth chunk stepping with ~64 MiB cuBLAS headroom so tight ranks (e.g. rank 3 at 32K ctx) never cliff-drop or starve cuBLAS
       if (!cfg.hilo) {
         if (free_b >= (960ULL << 20)) cfg.chunk = 3072;
-        else if (free_b >= (640ULL << 20)) cfg.chunk = 2064;
+        else if (free_b >= (820ULL << 20)) cfg.chunk = 2560;
+        else if (free_b >= (680ULL << 20)) cfg.chunk = 2064;
+        else if (free_b >= (590ULL << 20)) cfg.chunk = 1792;
+        else if (free_b >= (510ULL << 20)) cfg.chunk = 1536;
+        else if (free_b >= (430ULL << 20)) cfg.chunk = 1280;
         else if (free_b >= (360ULL << 20)) cfg.chunk = 1024;
-        else if (free_b >= (220ULL << 20)) cfg.chunk = 512;
+        else if (free_b >= (280ULL << 20)) cfg.chunk = 768;
+        else if (free_b >= (210ULL << 20)) cfg.chunk = 512;
         else if (free_b >= (140ULL << 20)) cfg.chunk = 256;
         else cfg.chunk = 128;
       } else {
-        if (free_b >= (820ULL << 20)) cfg.chunk = 2064;
+        if (free_b >= (860ULL << 20)) cfg.chunk = 2064;
+        else if (free_b >= (750ULL << 20)) cfg.chunk = 1792;
+        else if (free_b >= (650ULL << 20)) cfg.chunk = 1536;
+        else if (free_b >= (550ULL << 20)) cfg.chunk = 1280;
         else if (free_b >= (440ULL << 20)) cfg.chunk = 1024;
+        else if (free_b >= (340ULL << 20)) cfg.chunk = 768;
         else if (free_b >= (250ULL << 20)) cfg.chunk = 512;
         else if (free_b >= (150ULL << 20)) cfg.chunk = 256;
         else cfg.chunk = 128;
@@ -3820,7 +3841,11 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     }
     if (env_tp_sub && std::atoi(env_tp_sub) > 0) cfg.sub = std::min(cfg.chunk, std::atoi(env_tp_sub));
     else cfg.sub = cfg.chunk;
-    cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? 256 : 128, cfg.sub);
+    const char* env_sel = std::getenv("VX_PF_TPEP_SEL_ROWS");
+    const int ideal_sel = (env_sel && std::atoi(env_sel) > 0)
+                              ? std::atoi(env_sel)
+                              : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0) ? 240 : 256);
+    cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   } else {
     while (e.prefill_reserve_bytes > 0 &&

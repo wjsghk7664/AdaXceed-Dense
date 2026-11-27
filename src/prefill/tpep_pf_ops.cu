@@ -973,7 +973,7 @@ struct PfAttnSmemG6 {
 static_assert(sizeof(PfAttnSmemG6) <= 32768, "PfAttnSmemG6 must fit <= 32 KB for 3 CTAs/SM on V100");
 
 template <vx::KvMode KM = vx::KvMode::F16, bool HILO = true>
-__global__ void __launch_bounds__(256, 3) pf_qsa_attn_tc_g6_kernel(
+__global__ void __launch_bounds__(256, HILO ? 2 : 3) pf_qsa_attn_tc_g6_kernel(
     const WindowHeader* hdr, const Row* rows, const RequestSlot* slots,
     Pools p, int ql, const float* q, const float* qg, const int32_t* sel,
     const int32_t* n_sel, int sel_stride, Dims d, float* att) {
@@ -1095,48 +1095,32 @@ __global__ void __launch_bounds__(256, 3) pf_qsa_attn_tc_g6_kernel(
     __syncthreads();
     {
       // All 8 warps compute Q*K^T: warp (g, rb) handles 32 K-dims [g*64 + rb*32, +32)
+      PfAcc acch, accl;
+      pf_acc_zero(acch);
+      if constexpr (HILO) pf_acc_zero(accl);
       const int cb = 4 * jj + qp;
       const int d_base = g * 64 + rb * 32;
-      const int pslot = g * 2 + rb;
-      {
-        PfAcc acch;
-        pf_acc_zero(acch);
 #pragma unroll
-        for (int ks2 = 0; ks2 < 4; ++ks2) {
-          const int d0 = d_base + ks2 * 8;
-          const uint2 kb0 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0]);
-          const uint2 kb1 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0 + 4]);
-          const uint4 ah = (jj < G) ? *reinterpret_cast<const uint4*>(&S.qh[jj][d0]) : make_uint4(0u, 0u, 0u, 0u);
-          pf_mma_k8_acc(acch, ah.x, ah.y, ah.z, ah.w, kb0.x, kb0.y, kb1.x, kb1.y);
-        }
-        float th[8];
-        pf_mma_unpack(th, acch);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const int row = crow + 2 * ((i >> 1) & 1);
-          const int cell = 4 * (ccol + 4 * (i >> 2) + (i & 1)) + qp;
-          if (row < G) S.part[pslot][row][cell] = th[i];
-        }
-      }
-      if constexpr (HILO) {
-        PfAcc accl;
-        pf_acc_zero(accl);
-#pragma unroll
-        for (int ks2 = 0; ks2 < 4; ++ks2) {
-          const int d0 = d_base + ks2 * 8;
-          const uint2 kb0 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0]);
-          const uint2 kb1 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0 + 4]);
+      for (int ks2 = 0; ks2 < 4; ++ks2) {
+        const int d0 = d_base + ks2 * 8;
+        const uint2 kb0 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0]);
+        const uint2 kb1 = *reinterpret_cast<const uint2*>(&S.kv.k[cb][d0 + 4]);
+        const uint4 ah = (jj < G) ? *reinterpret_cast<const uint4*>(&S.qh[jj][d0]) : make_uint4(0u, 0u, 0u, 0u);
+        pf_mma_k8_acc(acch, ah.x, ah.y, ah.z, ah.w, kb0.x, kb0.y, kb1.x, kb1.y);
+        if constexpr (HILO) {
           const uint4 al = (jj < G) ? *reinterpret_cast<const uint4*>(&S.ql[jj][d0]) : make_uint4(0u, 0u, 0u, 0u);
           pf_mma_k8_acc(accl, al.x, al.y, al.z, al.w, kb0.x, kb0.y, kb1.x, kb1.y);
         }
-        float tl[8];
-        pf_mma_unpack(tl, accl);
+      }
+      float th[8], tl[8];
+      pf_mma_unpack(th, acch);
+      if constexpr (HILO) pf_mma_unpack(tl, accl);
+      const int pslot = g * 2 + rb;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const int row = crow + 2 * ((i >> 1) & 1);
-          const int cell = 4 * (ccol + 4 * (i >> 2) + (i & 1)) + qp;
-          if (row < G) S.part[pslot][row][cell] += tl[i];
-        }
+      for (int i = 0; i < 8; ++i) {
+        const int row = crow + 2 * ((i >> 1) & 1);
+        const int cell = 4 * (ccol + 4 * (i >> 2) + (i & 1)) + qp;
+        if (row < G) S.part[pslot][row][cell] = HILO ? (th[i] + tl[i]) : th[i];
       }
     }
     __syncthreads();
@@ -1183,40 +1167,29 @@ __global__ void __launch_bounds__(256, 3) pf_qsa_attn_tc_g6_kernel(
     __syncthreads();
     {
       // All 8 warps compute P*V using pre-converted FP16 S.sh (and S.sl in HILO): 1x uint4 LDS, 0 redundant conversions!
+      PfAcc acc_vh, acc_vl;
+      pf_acc_zero(acc_vh);
+      if constexpr (HILO) pf_acc_zero(acc_vl);
       const int dd = g * 64 + 32 * rb + 8 * qp + jj;
-      const float a0 = S.alpha[crow], a1 = S.alpha[crow + 2];
-      {
-        PfAcc acc_vh;
-        pf_acc_zero(acc_vh);
 #pragma unroll
-        for (int ks2 = 0; ks2 < CH / 8; ++ks2) {
-          const int c0k = ks2 * 8;
-          const uint4 ah = *reinterpret_cast<const uint4*>(&S.sh[jj][c0k]);
-          const uint32_t* vr = reinterpret_cast<const uint32_t*>(&S.kv.vt[dd][c0k]);
-          pf_mma_k8_acc(acc_vh, ah.x, ah.y, ah.z, ah.w, vr[0], vr[1], vr[2], vr[3]);
-        }
-        float vh[8];
-        pf_mma_unpack(vh, acc_vh);
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          acc[i] = fmaf(acc[i], (i & 2) ? a1 : a0, vh[i] * (1.f / 16384.f));
-      }
-      if constexpr (HILO) {
-        PfAcc acc_vl;
-        pf_acc_zero(acc_vl);
-#pragma unroll
-        for (int ks2 = 0; ks2 < CH / 8; ++ks2) {
-          const int c0k = ks2 * 8;
+      for (int ks2 = 0; ks2 < CH / 8; ++ks2) {
+        const int c0k = ks2 * 8;
+        const uint4 ah = *reinterpret_cast<const uint4*>(&S.sh[jj][c0k]);
+        const uint32_t* vr = reinterpret_cast<const uint32_t*>(&S.kv.vt[dd][c0k]);
+        const uint32_t b0 = vr[0], b1 = vr[1], b2 = vr[2], b3 = vr[3];
+        pf_mma_k8_acc(acc_vh, ah.x, ah.y, ah.z, ah.w, b0, b1, b2, b3);
+        if constexpr (HILO) {
           const uint4 al = *reinterpret_cast<const uint4*>(&S.sl[jj][c0k]);
-          const uint32_t* vr = reinterpret_cast<const uint32_t*>(&S.kv.vt[dd][c0k]);
-          pf_mma_k8_acc(acc_vl, al.x, al.y, al.z, al.w, vr[0], vr[1], vr[2], vr[3]);
+          pf_mma_k8_acc(acc_vl, al.x, al.y, al.z, al.w, b0, b1, b2, b3);
         }
-        float vl[8];
-        pf_mma_unpack(vl, acc_vl);
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-          acc[i] += vl[i] * (1.f / 16384.f);
       }
+      const float a0 = S.alpha[crow], a1 = S.alpha[crow + 2];
+      float vh[8], vl[8];
+      pf_mma_unpack(vh, acc_vh);
+      if constexpr (HILO) pf_mma_unpack(vl, acc_vl);
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        acc[i] = fmaf(acc[i], (i & 2) ? a1 : a0, (HILO ? (vh[i] + vl[i]) : vh[i]) * (1.f / 16384.f));
     }
   }
   __syncthreads();
@@ -1871,11 +1844,17 @@ __global__ void __launch_bounds__(160) pf_tpep_rs_inject_kernel(
     const int r0 = view.rank;
     const int p1 = (r0 + 1) & 3, p2 = (r0 + 2) & 3, p3 = (r0 + 3) & 3;
     float4 v[4];
-    // Issue remote NVLink peer loads first so local HBM load hides behind NVLink RTT
-    v[p1] = load_peer(p1);
-    v[p2] = load_peer(p2);
-    v[p3] = load_peer(p3);
-    v[r0] = load_peer(r0);
+    if constexpr (FP16_WIRE) {
+      v[p1] = load_peer(p1);
+      v[p2] = load_peer(p2);
+      v[p3] = load_peer(p3);
+      v[r0] = load_peer(r0);
+    } else {
+      v[r0] = load_peer(r0);
+      v[p1] = load_peer(p1);
+      v[p2] = load_peer(p2);
+      v[p3] = load_peer(p3);
+    }
     acc.x = ((v[0].x + v[1].x) + v[2].x) + v[3].x;
     acc.y = ((v[0].y + v[1].y) + v[2].y) + v[3].y;
     acc.z = ((v[0].z + v[1].z) + v[2].z) + v[3].z;
