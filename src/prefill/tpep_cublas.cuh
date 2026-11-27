@@ -1,0 +1,98 @@
+#pragma once
+// Dynamic dlopen("libcublas.so.12") V100 FP16 Tensor-Core dense GEMM helper for TP+EP S4 prefill.
+// Included ONLY by tpep_pf_ops.cu and engine_pf_gemm.cu (never by engine.cu -> fast ~30s compiles).
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+
+#include "kern/kcommon.cuh"
+#include "kern/pf_gemm.cuh"
+
+namespace vx::gpu {
+
+struct TpCublasApi {
+  using Handle = void*;
+  using Status = int;
+  static constexpr int OP_N = 0;
+  static constexpr int OP_T = 1;
+  static constexpr int R_16F = 2;
+  static constexpr int R_32F = 0;
+  static constexpr int COMPUTE_32F = 68;     // CUBLAS_COMPUTE_32F
+  static constexpr int GEMM_DEFAULT_TC = 99; // CUBLAS_GEMM_DEFAULT_TENSOR_OP
+  static constexpr int MATH_TC = 1;          // CUBLAS_TENSOR_OP_MATH
+
+  void* lib = nullptr;
+  Status (*create_fn)(Handle*) = nullptr;
+  Status (*destroy_fn)(Handle) = nullptr;
+  Status (*set_stream_fn)(Handle, cudaStream_t) = nullptr;
+  Status (*set_math_fn)(Handle, int) = nullptr;
+  Status (*set_ws_fn)(Handle, void*, size_t) = nullptr;
+  Status (*gemm_ex_fn)(Handle, int, int, int, int, int, const void*,
+                       const void*, int, int, const void*, int, int,
+                       const void*, void*, int, int, int, int) = nullptr;
+  bool tried = false;
+  bool ok = false;
+
+  bool load() {
+    if (tried) return ok;
+    tried = true;
+    const char* paths[] = {
+        "/home/ai/strata-sm70-20260930/cuda129-strata-v1/toolkit/lib64/libcublas.so.12",
+        "libcublas.so.12",
+        "libcublas.so",
+    };
+    for (const char* p : paths) {
+      lib = dlopen(p, RTLD_LAZY | RTLD_LOCAL);
+      if (lib) break;
+    }
+    if (!lib) return false;
+    create_fn = reinterpret_cast<decltype(create_fn)>(dlsym(lib, "cublasCreate_v2"));
+    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(dlsym(lib, "cublasDestroy_v2"));
+    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(dlsym(lib, "cublasSetStream_v2"));
+    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(dlsym(lib, "cublasSetMathMode"));
+    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(dlsym(lib, "cublasSetWorkspace_v2"));
+    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(dlsym(lib, "cublasGemmEx"));
+    ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
+    return ok;
+  }
+};
+
+struct TpCublasDev {
+  std::mutex init_mu;
+  bool init_done = false;
+  bool usable = false;
+  void* handle = nullptr;
+  void* ws = nullptr;
+  __half* w_f16 = nullptr;
+  size_t w_cap = 0;  // elements of __half
+  __half* x_hi = nullptr;
+  __half* x_lo = nullptr;
+  size_t x_cap = 0;  // elements of __half
+  size_t xlo_cap = 0;
+  // Single-stream X conversion cache (invalidated on any barrier / plan / tile / shape / ptr change)
+  const float* last_raw_x = nullptr;
+  int64_t last_ldx = 0;
+  int last_K = 0;
+  int last_n = 0;
+  bool last_hilo = false;
+  cudaStream_t last_stream = nullptr;
+};
+
+// Exported from tpep_pf_ops.cu (single shared instance across both TUs)
+TpCublasApi& pf_tpep_cublas_api();
+TpCublasDev& pf_tpep_cublas_dev(int dev);
+bool pf_tpep_cublas_enabled(bool hilo);
+void pf_tpep_cublas_invalidate_x(int dev);
+void pf_tpep_cublas_mark_tpep_active(int dev);
+bool pf_tpep_cublas_is_tpep_active(int dev);
+bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
+void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
+                                       bool hilo, cudaStream_t s, float alpha = 1.0f);
+
+}  // namespace vx::gpu

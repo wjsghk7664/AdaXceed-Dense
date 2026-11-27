@@ -1,0 +1,2 @@
+cpp-httplib 0.51.0 (https://github.com/yhirose/cpp-httplib), MIT (LICENSE). From llama.cpp's vendor/cpp-httplib
+(anyei/llamacpp-v100 commit d6c02899a83c175fc3e56f3b07c6da0f4b6e5ee3). Unchanged; built without SSL/zlib.

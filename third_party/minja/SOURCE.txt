@@ -1,0 +1,3 @@
+minja (https://github.com/google/minja), MIT, Copyright 2024 Google LLC (LICENSE).
+Copied from llama.cpp's vendor/minja as vendored by lshAlgorithm/MoE-SpAc commit 77bb9cf1e3593b1e1ea0ec543b3e338e7edd1129.
+VoltaXceed changes: minja.hpp - `is undefined` test added next to `is defined` (the Qwen3.8 chat template uses it).
