@@ -687,6 +687,14 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       VX_S7CK(cudaDeviceCanAccessPeer(&ok, a, b));
       if (cfg_.link == "p2p" && !ok) fail("s7: device {} cannot access device {} directly (P2P), and the link mode is p2p", a, b);
       host = cfg_.link == "host" || !ok;
+      if (!host && cfg_.link == "auto") {
+        int native_atomic = 0;
+        if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, a, b) != cudaSuccess ||
+            !native_atomic) {
+          (void)cudaGetLastError();
+          host = true;
+        }
+      }
       if (!host) {
         VX_S7CK(cudaSetDevice(a));
         const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);

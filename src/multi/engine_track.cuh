@@ -20,13 +20,16 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -2898,54 +2901,96 @@ static void pin_current_thread_cpus(const std::vector<int>& cpus, int pick_idx) 
 #endif
 }
 
-// Pin calling thread's CPU affinity & Linux NUMA mempolicy to gpu_dev's local NUMA node during cudaHostAlloc + first-touch,
-// guaranteeing pinned PCIe mailboxes live in GPU-local DRAM/L3 instead of a random remote Infinity Fabric die (-8.3 ms at R=16!).
-struct ScopedGpuNumaAlloc {
-#if defined(__linux__)
-  bool has_prev_aff = false;
-  bool has_mempol = false;
-  cpu_set_t prev_aff{};
-#endif
-  explicit ScopedGpuNumaAlloc(int gpu_dev) {
-#if defined(__linux__)
-    if (gpu_dev < 0) return;
-    char bdf[32] = {};
-    if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) != cudaSuccess) return;
-    for (char* p = bdf; *p; ++p) if (*p >= 'A' && *p <= 'F') *p = static_cast<char>(*p - 'A' + 'a');
+// True NUMA-local pinned host allocator: bypasses CUDA's pre-allocated /dev/nvidiactl slab (which inherits
+// whatever random NUMA node initialized the CUDA context!) by allocating a fresh anonymous VMA via mmap(),
+// binding it strictly to gpu_dev's local NUMA node via SYS_mbind, faulting all pages locally via memset(),
+// and pinning those exact physical NUMA-local pages via cudaHostRegister(Portable | Mapped).
+inline std::mutex& numa_mmap_mutex() {
+  static std::mutex m;
+  return m;
+}
+inline std::unordered_map<void*, size_t>& numa_mmap_sizes() {
+  static std::unordered_map<void*, size_t> tbl;
+  return tbl;
+}
+
+static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_dev) {
+  *out = nullptr;
+  if (bytes == 0) return cudaSuccess;
+#if defined(__linux__) && defined(SYS_mbind)
+  const long raw_psz = sysconf(_SC_PAGESIZE);
+  const size_t psz = (raw_psz > 0) ? static_cast<size_t>(raw_psz) : 4096ull;
+  const size_t aligned = (bytes + psz - 1ull) & ~(psz - 1ull);
+  void* p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p != MAP_FAILED) {
     int node = -1;
-    {
-      std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
-      if (nf) nf >> node;
-    }
-    const auto cpus = parse_gpu_local_cpus(gpu_dev);
-    if (!cpus.empty()) {
-      CPU_ZERO(&prev_aff);
-      if (pthread_getaffinity_np(pthread_self(), sizeof(prev_aff), &prev_aff) == 0) has_prev_aff = true;
-      pin_current_thread_cpus(cpus, -1);
-    }
-#if defined(SYS_set_mempolicy)
-    if (node >= 0 && node < 64) {
-      unsigned long nodemask = (1UL << static_cast<unsigned>(node));
-      // MPOL_BIND = 2, MPOL_PREFERRED = 1; fall back gracefully if kernel rejects bind
-      if (syscall(SYS_set_mempolicy, 2, &nodemask, 65UL) == 0 ||
-          syscall(SYS_set_mempolicy, 1, &nodemask, 65UL) == 0) {
-        has_mempol = true;
+    if (gpu_dev >= 0) {
+      char bdf[32] = {};
+      if (cudaDeviceGetPCIBusId(bdf, sizeof(bdf), gpu_dev) == cudaSuccess) {
+        for (char* q = bdf; *q; ++q) if (*q >= 'A' && *q <= 'F') *q = static_cast<char>(*q - 'A' + 'a');
+        std::ifstream nf(std::string("/sys/bus/pci/devices/") + bdf + "/numa_node");
+        if (nf) nf >> node;
       }
     }
-#endif
+    if (node >= 0 && node < 64) {
+      unsigned long nodemask = (1UL << static_cast<unsigned>(node));
+      // MPOL_BIND=2, MPOL_PREFERRED=1; MPOL_MF_STRICT(1)|MPOL_MF_MOVE(2)=3
+      if (syscall(SYS_mbind, p, aligned, 2UL, &nodemask, 65UL, 3UL) != 0) {
+        (void)syscall(SYS_mbind, p, aligned, 1UL, &nodemask, 65UL, 2UL);
+      }
+    }
+    std::memset(p, 0, aligned);
+    const cudaError_t reg_err = cudaHostRegister(p, aligned, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    if (reg_err == cudaSuccess) {
+      std::lock_guard<std::mutex> lk(numa_mmap_mutex());
+      numa_mmap_sizes()[p] = aligned;
+      *out = p;
+      return cudaSuccess;
+    }
+    (void)cudaGetLastError();
+    munmap(p, aligned);
+  }
 #else
-    (void)gpu_dev;
+  (void)gpu_dev;
 #endif
+  const cudaError_t e = cudaHostAlloc(out, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+  if (e == cudaSuccess && *out) std::memset(*out, 0, bytes);
+  return e;
+}
+
+static inline cudaError_t numa_pinned_free(void* ptr) {
+  if (!ptr) return cudaSuccess;
+#if defined(__linux__) && defined(SYS_mbind)
+  size_t aligned = 0;
+  {
+    std::lock_guard<std::mutex> lk(numa_mmap_mutex());
+    auto it = numa_mmap_sizes().find(ptr);
+    if (it != numa_mmap_sizes().end()) {
+      aligned = it->second;
+      numa_mmap_sizes().erase(it);
+    }
   }
-  ~ScopedGpuNumaAlloc() {
-#if defined(__linux__)
-#if defined(SYS_set_mempolicy)
-    if (has_mempol) (void)syscall(SYS_set_mempolicy, 0, nullptr, 0UL);  // MPOL_DEFAULT = 0
-#endif
-    if (has_prev_aff) (void)pthread_setaffinity_np(pthread_self(), sizeof(prev_aff), &prev_aff);
-#endif
+  if (aligned > 0) {
+    const cudaError_t e = cudaHostUnregister(ptr);
+    munmap(ptr, aligned);
+    return e;
   }
-};
+#endif
+  return cudaFreeHost(ptr);
+}
+
+template <typename T>
+static inline cudaError_t numa_pinned_alloc_t(T** out, size_t elems, int gpu_dev) {
+  return numa_pinned_alloc(reinterpret_cast<void**>(out), elems * sizeof(T), gpu_dev);
+}
+
+template <typename T>
+static inline cudaError_t numa_pinned_free_t(T*& ptr) {
+  if (!ptr) return cudaSuccess;
+  T* tmp = ptr;
+  ptr = nullptr;
+  return numa_pinned_free(static_cast<void*>(tmp));
+}
 
 struct HostL3Reducer {
   static constexpr int kMaxThreads = 4;
@@ -3991,19 +4036,19 @@ void on_unload(Engine::Impl& e) {
       e.tp_ep_ctx = nullptr;
       for (void*& p : s->probe_allocs) if (p) { VX_CK(cudaFree(p)); p = nullptr; }
       if (s->stamps) { VX_CK(cudaFreeHost(s->stamps)); s->stamps = nullptr; }
-      if (s->hbox) { VX_CK(cudaFreeHost(s->hbox)); s->hbox = nullptr; }
-      if (s->hflag) { VX_CK(cudaFreeHost(s->hflag)); s->hflag = nullptr; }
-      if (s->tpep_hbox) { VX_CK(cudaFreeHost(s->tpep_hbox)); s->tpep_hbox = nullptr; }
-      if (s->tpep_hflag) { VX_CK(cudaFreeHost(s->tpep_hflag)); s->tpep_hflag = nullptr; }
+      VX_CK(numa_pinned_free_t(s->hbox));
+      VX_CK(numa_pinned_free_t(s->hflag));
+      VX_CK(numa_pinned_free_t(s->tpep_hbox));
+      VX_CK(numa_pinned_free_t(s->tpep_hflag));
       s->host_reducer.reset();
-      if (s->tp_push_hbox) { VX_CK(cudaFreeHost(s->tp_push_hbox)); s->tp_push_hbox = nullptr; }
-      if (s->tp_push_hflag) { VX_CK(cudaFreeHost(s->tp_push_hflag)); s->tp_push_hflag = nullptr; }
-      if (s->tp_red_hbox) { VX_CK(cudaFreeHost(s->tp_red_hbox)); s->tp_red_hbox = nullptr; }
-      if (s->tp_red_hflag) { VX_CK(cudaFreeHost(s->tp_red_hflag)); s->tp_red_hflag = nullptr; }
-      if (s->tp_ll8_hbox) { VX_CK(cudaFreeHost(s->tp_ll8_hbox)); s->tp_ll8_hbox = nullptr; }
-      if (s->tp_logits_hbox) { VX_CK(cudaFreeHost(s->tp_logits_hbox)); s->tp_logits_hbox = nullptr; }
-      if (s->tp_top1_hbox) { VX_CK(cudaFreeHost(s->tp_top1_hbox)); s->tp_top1_hbox = nullptr; }
-      if (s->tp_logits_hflag) { VX_CK(cudaFreeHost(s->tp_logits_hflag)); s->tp_logits_hflag = nullptr; }
+      VX_CK(numa_pinned_free_t(s->tp_push_hbox));
+      VX_CK(numa_pinned_free_t(s->tp_push_hflag));
+      VX_CK(numa_pinned_free_t(s->tp_red_hbox));
+      VX_CK(numa_pinned_free_t(s->tp_red_hflag));
+      VX_CK(numa_pinned_free_t(s->tp_ll8_hbox));
+      VX_CK(numa_pinned_free_t(s->tp_logits_hbox));
+      VX_CK(numa_pinned_free_t(s->tp_top1_hbox));
+      VX_CK(numa_pinned_free_t(s->tp_logits_hflag));
       s->lifetime->release();  // terminal identity survives in a still-live peer's binding
       s->incoming.reset();
       s->outgoing.reset();
@@ -4054,9 +4099,8 @@ void link_stages(gpu::Engine& from, gpu::Engine& to, bool host_mailbox) {
     // pinned, mapped, portable: one address for the host and every card (UVA); written by the sender's GPU over its link,
     // read by the receiver's GPU over its own (~6 us per hop at T = 1)
     if (!b->hbox) {
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&b->hbox), 2 * b->slot_floats * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable));
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&b->hflag), 2 * kFlagStride * sizeof(uint32_t), cudaHostAllocMapped | cudaHostAllocPortable));
-      std::memset(b->hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
+      VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&b->hbox, 2 * b->slot_floats, to.device()));
+      VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&b->hflag, 2 * kFlagStride, to.device()));
     } else {
       std::memset(b->hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
     }
@@ -4230,44 +4274,33 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
   const size_t push_data_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * st[0]->slot_floats;
   const size_t push_flag_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * kFlagStride64;
   const size_t logits_flag_elems = 2 * static_cast<size_t>(world) * kFlagStride64;
-  // Bind pinned host mailbox allocations to rank 0 GPU's local NUMA node (eliminates cross-die Infinity Fabric hops!)
-  std::unique_ptr<gpu::s7track::ScopedGpuNumaAlloc> numa_alloc_guard;
-  if (host_mailbox && !stages.empty()) {
-    numa_alloc_guard = std::make_unique<gpu::s7track::ScopedGpuNumaAlloc>(stages[0]->device());
-  }
+  const int numa_dev = stages.empty() ? -1 : stages[0]->device();
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
     VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
     if (host_mailbox) {
       if (!s->tpep_hbox) {
-        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s->tpep_hbox), total_planes * s->slot_floats * sizeof(float),
-                                  cudaHostAllocMapped | cudaHostAllocPortable));
-        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s->tpep_hflag), total_planes * kFlagStride * sizeof(uint32_t),
-                                  cudaHostAllocMapped | cudaHostAllocPortable));
+        VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s->tpep_hbox, total_planes * s->slot_floats, numa_dev));
+        VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s->tpep_hflag, total_planes * kFlagStride, numa_dev));
       }
       const size_t ll8_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) *
                                static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
-      // Allocate ONE single shared host-RAM ring buffer on rank 0 (4x smaller Host L3 footprint, 1-write PCIe AllReduce!)
+      // Allocate ONE single shared NUMA-local host-RAM ring buffer on rank 0 (4x smaller L3 footprint, zero cross-die IF hops!)
       Stage* s0 = st[0];
       const size_t red_data_elems = static_cast<size_t>(kTpPushSlots) * s0->slot_floats;
       const size_t red_flag_elems = static_cast<size_t>(kTpPushSlots) * kFlagStride64;
       if (k == 0) {
         s0->host_reducer.reset();
         if (!s0->tp_push_hbox) {
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_push_hbox), push_data_elems * sizeof(float),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_push_hflag), push_flag_elems * sizeof(uint64_t),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s0->tp_push_hbox, push_data_elems, numa_dev));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s0->tp_push_hflag, push_flag_elems, numa_dev));
         }
         if (!s0->tp_red_hbox) {
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_red_hbox), red_data_elems * sizeof(float),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_red_hflag), red_flag_elems * sizeof(uint64_t),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s0->tp_red_hbox, red_data_elems, numa_dev));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s0->tp_red_hflag, red_flag_elems, numa_dev));
         }
         if (!s0->tp_ll8_hbox && ll8_elems > 0) {
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s0->tp_ll8_hbox), ll8_elems * sizeof(uint2),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s0->tp_ll8_hbox, ll8_elems, numa_dev));
         }
         std::memset(s0->tp_push_hbox, 0, push_data_elems * sizeof(float));
         std::memset(s0->tp_red_hbox, 0, red_data_elems * sizeof(float));
@@ -4286,10 +4319,8 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
       if (k == world - 1) {
         const size_t lbox_elems = 2 * static_cast<size_t>(s->rows_cap) * static_cast<size_t>(s->vocab);
         if (!s->tp_logits_hbox) {
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s->tp_logits_hbox), lbox_elems * sizeof(float),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
-          VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&s->tp_logits_hflag), logits_flag_elems * sizeof(uint64_t),
-                                    cudaHostAllocMapped | cudaHostAllocPortable));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s->tp_logits_hbox, lbox_elems, numa_dev));
+          VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&s->tp_logits_hflag, logits_flag_elems, numa_dev));
         }
         std::memset(s->tp_logits_hflag, 0, logits_flag_elems * sizeof(uint64_t));
         VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&term_logits_hbox), s->tp_logits_hbox, 0));
@@ -4337,9 +4368,9 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     if (host_mailbox) {
       Stage* ts = st[static_cast<size_t>(world - 1)];
       if (!ts->tp_top1_hbox) {
-        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&ts->tp_top1_hbox),
-                                  4 * static_cast<size_t>(world) * gpu::s7track::kTop1RowsCap * sizeof(uint4),
-                                  cudaHostAllocMapped | cudaHostAllocPortable));
+        VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&ts->tp_top1_hbox,
+                                  4 * static_cast<size_t>(world) * gpu::s7track::kTop1RowsCap,
+                                  numa_dev));
       }
       VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&term_top1_ptr), ts->tp_top1_hbox, 0));
     }
@@ -4466,10 +4497,8 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
   }
   a->outgoing = edges.front();
   if (!a->hbox) {
-    VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&a->hbox), 2 * a->slot_floats * sizeof(float),
-                              cudaHostAllocMapped | cudaHostAllocPortable));
-    VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&a->hflag), 2 * kFlagStride * sizeof(uint32_t),
-                              cudaHostAllocMapped | cudaHostAllocPortable));
+    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hbox, 2 * a->slot_floats, from.device()));
+    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hflag, 2 * kFlagStride, from.device()));
   }
   std::memset(a->hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
   float* dd = nullptr;
