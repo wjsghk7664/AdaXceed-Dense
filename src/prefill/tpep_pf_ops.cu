@@ -1900,17 +1900,6 @@ __global__ void __launch_bounds__(160) pf_tpep_pack_ybuf_kernel(
   }
 }
 
-__global__ void __launch_bounds__(256) pf_tpep_push_hyper_kernel(
-    PfTpEpView view, int r0, int r_lo, int n_loc, const float* __restrict__ hyper_base) {
-  const int hch4 = (view.HC * view.H) >> 2;
-  const int idx4 = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int lr = static_cast<int>(blockIdx.y);
-  if (lr >= n_loc || idx4 >= hch4) return;
-  const size_t off4 = static_cast<size_t>(r0 + r_lo + lr) * hch4 + idx4;
-  reinterpret_cast<float4*>(view.peer_hyper[view.rank])[off4] =
-      reinterpret_cast<const float4*>(hyper_base)[off4];
-}
-
 __global__ void __launch_bounds__(256) pf_tpep_pull_logits_kernel(
     PfTpEpView view, int n, float* __restrict__ logits_local) {
   const int off4 = view.tp_head_off >> 2;
@@ -1940,6 +1929,19 @@ __global__ void __launch_bounds__(160) pf_tpep_unpack_f16_to_mixed_kernel(
   if (x_hi_out) reinterpret_cast<uint2*>(x_hi_out)[k4] = hv;
 }
 
+__global__ void __launch_bounds__(160) pf_tpep_unpack_f16_remote_kernel(
+    const uint2* __restrict__ src_f16, int h4, int n, int skip_lo, int skip_hi, float* __restrict__ mixed) {
+  const int r = blockIdx.y;
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= n || i4 >= h4) return;
+  if (r >= skip_lo && r < skip_hi) return;
+  const size_t k4 = static_cast<size_t>(r) * h4 + i4;
+  const uint2 hv = src_f16[k4];
+  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+  reinterpret_cast<float4*>(mixed)[k4] = make_float4(f0.x, f0.y, f1.x, f1.y);
+}
+
 __global__ void __launch_bounds__(160) pf_tpep_local_inject_kernel(
     const float* __restrict__ y_loc, int H, int HC, int r_lo, int n_loc,
     const float* __restrict__ inj_loc, float* __restrict__ hy) {
@@ -1949,6 +1951,50 @@ __global__ void __launch_bounds__(160) pf_tpep_local_inject_kernel(
   if (lr >= n_loc || idx4 >= h4) return;
   const float4 acc = reinterpret_cast<const float4*>(y_loc)[static_cast<size_t>(lr) * h4 + idx4];
   const int gr = r_lo + lr;
+  float4* hyp4 = reinterpret_cast<float4*>(hy + static_cast<size_t>(gr) * HC * H);
+  for (int sc = 0; sc < HC; ++sc) {
+    const float g = inj_loc[static_cast<size_t>(lr) * HC + sc];
+    float4* hp = hyp4 + static_cast<size_t>(sc) * h4 + idx4;
+    float4 hv = *hp;
+    hv.x = fmaf(acc.x, g, hv.x);
+    hv.y = fmaf(acc.y, g, hv.y);
+    hv.z = fmaf(acc.z, g, hv.z);
+    hv.w = fmaf(acc.w, g, hv.w);
+    *hp = hv;
+  }
+}
+
+template <bool OWN_FP16, bool REM_FP16>
+__global__ void __launch_bounds__(160) pf_tpep_local_add_inject_kernel(
+    const float* __restrict__ own_ybuf, const float* __restrict__ rem_sum,
+    int H, int HC, int r_lo, int n_loc,
+    const float* __restrict__ inj_loc, float* __restrict__ hy) {
+  const int lr = blockIdx.y;
+  const int h4 = H >> 2;
+  const int idx4 = blockIdx.x * blockDim.x + threadIdx.x;
+  if (lr >= n_loc || idx4 >= h4) return;
+  const int gr = r_lo + lr;
+  const size_t own_k4 = static_cast<size_t>(gr) * h4 + idx4;
+  const size_t rem_k4 = static_cast<size_t>(lr) * h4 + idx4;
+  float4 own_v;
+  if constexpr (OWN_FP16) {
+    const uint2 hv = reinterpret_cast<const uint2*>(own_ybuf)[own_k4];
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+    own_v = make_float4(f0.x, f0.y, f1.x, f1.y);
+  } else {
+    own_v = reinterpret_cast<const float4*>(own_ybuf)[own_k4];
+  }
+  float4 rem_v;
+  if constexpr (REM_FP16) {
+    const uint2 hv = reinterpret_cast<const uint2*>(rem_sum)[rem_k4];
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&hv.x));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&hv.y));
+    rem_v = make_float4(f0.x, f0.y, f1.x, f1.y);
+  } else {
+    rem_v = reinterpret_cast<const float4*>(rem_sum)[rem_k4];
+  }
+  const float4 acc = make_float4(own_v.x + rem_v.x, own_v.y + rem_v.y, own_v.z + rem_v.z, own_v.w + rem_v.w);
   float4* hyp4 = reinterpret_cast<float4*>(hy + static_cast<size_t>(gr) * HC * H);
   for (int sc = 0; sc < HC; ++sc) {
     const float g = inj_loc[static_cast<size_t>(lr) * HC + sc];
@@ -2084,6 +2130,239 @@ static void pf_host_rs_dispatch(const PfTpEpView& view, int slot, size_t off_ele
       dst[i] = acc;
     }
   }
+}
+
+static inline uint16_t pf_f32_to_f16_scalar(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, 4);
+  const uint32_t sign = (u >> 16) & 0x8000u;
+  const uint32_t exp = (u >> 23) & 0xffu;
+  const uint32_t man = u & 0x7fffffu;
+  if (exp == 0xffu) return static_cast<uint16_t>(sign | 0x7c00u | (man ? 0x0200u : 0u));
+  int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
+  if (e <= 0) {
+    if (e < -10) return static_cast<uint16_t>(sign);
+    uint32_t m = (man | 0x800000u) >> (14 - e);
+    return static_cast<uint16_t>(sign | ((m + 1u) >> 1));
+  }
+  uint32_t m = man + 0x1000u;
+  if (m & 0x800000u) { m = 0; ++e; if (e >= 31) return static_cast<uint16_t>(sign | 0x7c00u); }
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(e) << 10) | (m >> 13));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"))) static void pf_host_rs_other_f32_avx2(
+    float* const peer_ybuf[kPfTpMaxWorld][2], int slot, int world, int skip_rank,
+    size_t off_elems, size_t count_elems, float* dst) {
+  const float* ps[kPfTpMaxWorld];
+  int np = 0;
+  for (int p = 0; p < world; ++p) {
+    if (p != skip_rank) ps[np++] = peer_ybuf[p][slot] + off_elems;
+  }
+  if (np == 3) {
+    const float* p0 = ps[0];
+    const float* p1 = ps[1];
+    const float* p2 = ps[2];
+    size_t i = 0;
+    for (; i + 8 <= count_elems; i += 8) {
+      __m256 v = _mm256_add_ps(_mm256_add_ps(_mm256_loadu_ps(p0 + i), _mm256_loadu_ps(p1 + i)),
+                               _mm256_loadu_ps(p2 + i));
+      _mm256_storeu_ps(dst + i, v);
+    }
+    for (; i < count_elems; ++i) dst[i] = (p0[i] + p1[i]) + p2[i];
+    return;
+  }
+  size_t i = 0;
+  for (; i + 8 <= count_elems; i += 8) {
+    __m256 v = _mm256_loadu_ps(ps[0] + i);
+    for (int k = 1; k < np; ++k) v = _mm256_add_ps(v, _mm256_loadu_ps(ps[k] + i));
+    _mm256_storeu_ps(dst + i, v);
+  }
+  for (; i < count_elems; ++i) {
+    float v = ps[0][i];
+    for (int k = 1; k < np; ++k) v += ps[k][i];
+    dst[i] = v;
+  }
+}
+
+__attribute__((target("avx2,f16c"))) static void pf_host_rs_other_f16_to_f32_f16c(
+    float* const peer_ybuf[kPfTpMaxWorld][2], int slot, int world, int skip_rank,
+    size_t off_elems, size_t count_elems, float* dst) {
+  const uint16_t* ps[kPfTpMaxWorld];
+  int np = 0;
+  for (int p = 0; p < world; ++p) {
+    if (p != skip_rank) ps[np++] = reinterpret_cast<const uint16_t*>(peer_ybuf[p][slot]) + off_elems;
+  }
+  if (np == 3) {
+    const uint16_t* p0 = ps[0];
+    const uint16_t* p1 = ps[1];
+    const uint16_t* p2 = ps[2];
+    size_t i = 0;
+    for (; i + 8 <= count_elems; i += 8) {
+      __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)));
+      __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)));
+      __m256 v2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)));
+      _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_add_ps(v0, v1), v2));
+    }
+    for (; i < count_elems; ++i) {
+      dst[i] = (pf_f16_to_f32_scalar(p0[i]) + pf_f16_to_f32_scalar(p1[i])) + pf_f16_to_f32_scalar(p2[i]);
+    }
+    return;
+  }
+  size_t i = 0;
+  for (; i + 8 <= count_elems; i += 8) {
+    __m256 s = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ps[0] + i)));
+    for (int k = 1; k < np; ++k)
+      s = _mm256_add_ps(s, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ps[k] + i))));
+    _mm256_storeu_ps(dst + i, s);
+  }
+  for (; i < count_elems; ++i) {
+    float s = pf_f16_to_f32_scalar(ps[0][i]);
+    for (int k = 1; k < np; ++k) s += pf_f16_to_f32_scalar(ps[k][i]);
+    dst[i] = s;
+  }
+}
+
+__attribute__((target("avx2,f16c"))) static void pf_host_rs_other_f16_to_f16_f16c(
+    float* const peer_ybuf[kPfTpMaxWorld][2], int slot, int world, int skip_rank,
+    size_t off_elems, size_t count_elems, uint16_t* dst) {
+  const uint16_t* ps[kPfTpMaxWorld];
+  int np = 0;
+  for (int p = 0; p < world; ++p) {
+    if (p != skip_rank) ps[np++] = reinterpret_cast<const uint16_t*>(peer_ybuf[p][slot]) + off_elems;
+  }
+  if (np == 3) {
+    const uint16_t* p0 = ps[0];
+    const uint16_t* p1 = ps[1];
+    const uint16_t* p2 = ps[2];
+    size_t i = 0;
+    for (; i + 8 <= count_elems; i += 8) {
+      __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0 + i)));
+      __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p1 + i)));
+      __m256 v2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p2 + i)));
+      __m256 sum = _mm256_add_ps(_mm256_add_ps(v0, v1), v2);
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_cvtps_ph(sum, _MM_FROUND_TO_NEAREST_INT));
+    }
+    for (; i < count_elems; ++i) {
+      const float s = (pf_f16_to_f32_scalar(p0[i]) + pf_f16_to_f32_scalar(p1[i])) + pf_f16_to_f32_scalar(p2[i]);
+      dst[i] = pf_f32_to_f16_scalar(s);
+    }
+    return;
+  }
+  size_t i = 0;
+  for (; i + 8 <= count_elems; i += 8) {
+    __m256 s = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ps[0] + i)));
+    for (int k = 1; k < np; ++k)
+      s = _mm256_add_ps(s, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ps[k] + i))));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm256_cvtps_ph(s, _MM_FROUND_TO_NEAREST_INT));
+  }
+  for (; i < count_elems; ++i) {
+    float s = pf_f16_to_f32_scalar(ps[0][i]);
+    for (int k = 1; k < np; ++k) s += pf_f16_to_f32_scalar(ps[k][i]);
+    dst[i] = pf_f32_to_f16_scalar(s);
+  }
+}
+#endif
+
+static void pf_host_rs_other_dispatch(const PfTpEpView& view, int slot, size_t off_elems, size_t count_elems,
+                                      bool fp16_in, bool fp16_out, void* dst) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool has_avx2 = __builtin_cpu_supports("avx2");
+  static const bool has_f16c = has_avx2 && __builtin_cpu_supports("f16c");
+  if (fp16_in && fp16_out && has_f16c) {
+    pf_host_rs_other_f16_to_f16_f16c(view.peer_ybuf, slot, view.world, view.rank, off_elems, count_elems,
+                                     reinterpret_cast<uint16_t*>(dst));
+    return;
+  }
+  if (fp16_in && !fp16_out && has_f16c) {
+    pf_host_rs_other_f16_to_f32_f16c(view.peer_ybuf, slot, view.world, view.rank, off_elems, count_elems,
+                                     reinterpret_cast<float*>(dst));
+    return;
+  }
+  if (!fp16_in && !fp16_out && has_avx2) {
+    pf_host_rs_other_f32_avx2(view.peer_ybuf, slot, view.world, view.rank, off_elems, count_elems,
+                               reinterpret_cast<float*>(dst));
+    return;
+  }
+#endif
+  if (fp16_in) {
+    for (size_t i = 0; i < count_elems; ++i) {
+      float acc = 0.f;
+      for (int p = 0; p < view.world; ++p) {
+        if (p == view.rank) continue;
+        acc += pf_f16_to_f32_scalar(reinterpret_cast<const uint16_t*>(view.peer_ybuf[p][slot])[off_elems + i]);
+      }
+      if (fp16_out) reinterpret_cast<uint16_t*>(dst)[i] = pf_f32_to_f16_scalar(acc);
+      else reinterpret_cast<float*>(dst)[i] = acc;
+    }
+  } else {
+    for (size_t i = 0; i < count_elems; ++i) {
+      float acc = 0.f;
+      for (int p = 0; p < view.world; ++p) {
+        if (p == view.rank) continue;
+        acc += view.peer_ybuf[p][slot][off_elems + i];
+      }
+      if (fp16_out) reinterpret_cast<uint16_t*>(dst)[i] = pf_f32_to_f16_scalar(acc);
+      else reinterpret_cast<float*>(dst)[i] = acc;
+    }
+  }
+}
+
+struct PfHostDmaDev {
+  std::mutex mu;
+  bool init = false;
+  cudaStream_t s_d2h = nullptr;
+  cudaStream_t s_h2d = nullptr;
+  cudaEvent_t ev_ready = nullptr;
+  cudaEvent_t ev_d2h[2] = {nullptr, nullptr};
+  cudaEvent_t ev_h2d = nullptr;
+};
+PfHostDmaDev g_host_dma_dev[64];
+
+static PfHostDmaDev* pf_host_dma_ctx() {
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
+  auto& D = g_host_dma_dev[dev];
+  if (!D.init) {
+    std::lock_guard lk(D.mu);
+    if (!D.init) {
+      VX_CK(cudaStreamCreateWithFlags(&D.s_d2h, cudaStreamNonBlocking));
+      VX_CK(cudaStreamCreateWithFlags(&D.s_h2d, cudaStreamNonBlocking));
+      VX_CK(cudaEventCreateWithFlags(&D.ev_ready, cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&D.ev_d2h[0], cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&D.ev_d2h[1], cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&D.ev_h2d, cudaEventDisableTiming));
+      D.init = true;
+    }
+  }
+  return &D;
+}
+
+static int pf_host_pipe_slices(int n, bool is_rs) {
+  static const int env_s = [] {
+    const char* e = std::getenv("VX_PF_TPEP_HOST_PIPE_S");
+    return (e && *e) ? std::atoi(e) : 0;
+  }();
+  if (env_s > 0) return std::clamp(env_s, 1, 16);
+  if (is_rs) {
+    if (n >= 1024) return 8;
+    if (n >= 512) return 4;
+    if (n >= 256) return 2;
+    return 1;
+  }
+  if (n >= 1024) return 4;
+  if (n >= 512) return 2;
+  return 1;
+}
+
+static bool pf_host_rs_fp16_out_enabled(bool fp16_w) {
+  if (!fp16_w) return false;
+  static const int on = [] {
+    const char* e = std::getenv("VX_PF_TPEP_HOST_RS_FP16_OUT");
+    return (e && *e) ? std::atoi(e) : 1;
+  }();
+  return on != 0;
 }
 
 static inline void pf_host_sync_barrier(const PfTpEpView& view, cudaStream_t s) {
@@ -2529,17 +2808,114 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
     pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
     const size_t row_b = static_cast<size_t>(view.H) * (fp16_w ? 2ull : 4ull);
     char* hcat = reinterpret_cast<char*>(view.host_red_buf[slot]);
+    PfHostDmaDev* D = pf_host_dma_ctx();
+    __half* f16_stage = x_hi_out;
+    if (fp16_w && !f16_stage && dev >= 0 && dev < 64) {
+      auto& CD = g_cublas_dev[dev];
+      if (CD.x_hi && CD.x_cap >= static_cast<size_t>(n) * static_cast<size_t>(view.H)) {
+        f16_stage = CD.x_hi;
+        CD.last_raw_x = nullptr;
+      }
+    }
+    const bool can_pipe = (D != nullptr) && (!fp16_w || f16_stage != nullptr);
+    if (can_pipe) {
+      const int S = pf_host_pipe_slices(n, false);
+      VX_CK(cudaEventRecord(D->ev_ready, s));
+      VX_CK(cudaStreamWaitEvent(D->s_d2h, D->ev_ready, 0));
+      // Unpack/copy own n_loc rows on compute stream s (overlaps with D2H on s_d2h, saves 25% H2D)
+      if (n_loc > 0) {
+        if (fp16_w) {
+          pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+              reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n_loc,
+              mixed + static_cast<size_t>(r_lo) * view.H,
+              x_hi_out ? (x_hi_out + static_cast<size_t>(r_lo) * view.H) : nullptr);
+        } else {
+          VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(r_lo) * view.H, view.local_ybuf[slot],
+                                static_cast<size_t>(n_loc) * row_b, cudaMemcpyDeviceToDevice, s));
+        }
+      }
+      char* dst_base = fp16_w ? reinterpret_cast<char*>(f16_stage) : reinterpret_cast<char*>(mixed);
+      for (int k = 0; k <= S; ++k) {
+        if (k < S) {
+          const int k_lo = (n_loc * k) / S;
+          const int k_cnt = (n_loc * (k + 1)) / S - k_lo;
+          if (k_cnt > 0) {
+            VX_CK(cudaMemcpyAsync(hcat + static_cast<size_t>(r_lo + k_lo) * row_b,
+                                  reinterpret_cast<const char*>(view.local_ybuf[slot]) + static_cast<size_t>(k_lo) * row_b,
+                                  static_cast<size_t>(k_cnt) * row_b, cudaMemcpyDeviceToHost, D->s_d2h));
+          }
+          VX_CK(cudaEventRecord(D->ev_d2h[k & 1], D->s_d2h));
+        }
+        if (k > 0) {
+          const int kp = k - 1;
+          VX_CK(cudaEventSynchronize(D->ev_d2h[kp & 1]));
+          view.host_barrier_fn(view.host_barrier_ctx);
+          for (int q = 0; q < view.world; ++q) {
+            if (q == view.rank) continue;
+            int q_lo = 0, q_n = 0;
+            pf_tpep_sp_range(q, view.world, n, q_lo, q_n);
+            const int k_lo = (q_n * kp) / S;
+            const int k_cnt = (q_n * (kp + 1)) / S - k_lo;
+            if (k_cnt > 0) {
+              const size_t off_b = static_cast<size_t>(q_lo + k_lo) * row_b;
+              VX_CK(cudaMemcpyAsync(dst_base + off_b, hcat + off_b,
+                                    static_cast<size_t>(k_cnt) * row_b, cudaMemcpyHostToDevice, D->s_h2d));
+            }
+          }
+        }
+      }
+      VX_CK(cudaEventRecord(D->ev_h2d, D->s_h2d));
+      VX_CK(cudaStreamWaitEvent(s, D->ev_h2d, 0));
+      if (fp16_w) {
+        pf_tpep_unpack_f16_remote_kernel<<<dim3((h4 + bdim - 1) / bdim, n), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(f16_stage), h4, n, r_lo, r_lo + n_loc, mixed);
+      } else if (dev >= 0 && dev < 64) {
+        g_cublas_dev[dev].last_raw_x = nullptr;
+      }
+      VX_CK(cudaGetLastError());
+      return;
+    }
     if (n_loc > 0) {
       VX_CK(cudaMemcpyAsync(hcat + static_cast<size_t>(r_lo) * row_b, view.local_ybuf[slot],
                             static_cast<size_t>(n_loc) * row_b, cudaMemcpyDeviceToHost, s));
     }
     pf_host_sync_barrier(view, s);
     if (fp16_w) {
-      VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat, static_cast<size_t>(n) * row_b, cudaMemcpyHostToDevice, s));
-      pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n), bdim, 0, s>>>(
-          reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n, mixed, x_hi_out);
+      if (n_loc > 0) {
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n_loc,
+            mixed + static_cast<size_t>(r_lo) * view.H,
+            x_hi_out ? (x_hi_out + static_cast<size_t>(r_lo) * view.H) : nullptr);
+      }
+      if (r_lo > 0) {
+        VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat, static_cast<size_t>(r_lo) * row_b, cudaMemcpyHostToDevice, s));
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, r_lo), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, r_lo, mixed, x_hi_out);
+      }
+      const int tail_lo = r_lo + n_loc;
+      const int tail_n = n - tail_lo;
+      if (tail_n > 0) {
+        VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat + static_cast<size_t>(tail_lo) * row_b,
+                              static_cast<size_t>(tail_n) * row_b, cudaMemcpyHostToDevice, s));
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, tail_n), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, tail_n,
+            mixed + static_cast<size_t>(tail_lo) * view.H,
+            x_hi_out ? (x_hi_out + static_cast<size_t>(tail_lo) * view.H) : nullptr);
+      }
     } else {
-      VX_CK(cudaMemcpyAsync(mixed, hcat, static_cast<size_t>(n) * row_b, cudaMemcpyHostToDevice, s));
+      if (n_loc > 0) {
+        VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(r_lo) * view.H, view.local_ybuf[slot],
+                              static_cast<size_t>(n_loc) * row_b, cudaMemcpyDeviceToDevice, s));
+      }
+      if (r_lo > 0) {
+        VX_CK(cudaMemcpyAsync(mixed, hcat, static_cast<size_t>(r_lo) * row_b, cudaMemcpyHostToDevice, s));
+      }
+      const int tail_lo = r_lo + n_loc;
+      const int tail_n = n - tail_lo;
+      if (tail_n > 0) {
+        VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(tail_lo) * view.H, hcat + static_cast<size_t>(tail_lo) * row_b,
+                              static_cast<size_t>(tail_n) * row_b, cudaMemcpyHostToDevice, s));
+      }
       if (dev >= 0 && dev < 64) g_cublas_dev[dev].last_raw_x = nullptr;
     }
     VX_CK(cudaGetLastError());
@@ -2571,6 +2947,83 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
     pf_tpep_sp_range(view.rank, view.world, n, r_lo, n_loc);
     const size_t row_b = static_cast<size_t>(view.H) * (fp16_w ? 2ull : 4ull);
     char* hcat = reinterpret_cast<char*>(view.host_red_buf[slot]);
+    PfHostDmaDev* D = pf_host_dma_ctx();
+    __half* f16_stage = nullptr;
+    if (fp16_w && dev >= 0 && dev < 64) {
+      auto& CD = g_cublas_dev[dev];
+      if (CD.x_hi && CD.x_cap >= static_cast<size_t>(n) * static_cast<size_t>(view.H)) {
+        f16_stage = CD.x_hi;
+        CD.last_raw_x = nullptr;
+      }
+    }
+    const bool can_pipe = (D != nullptr) && (!fp16_w || f16_stage != nullptr);
+    if (can_pipe) {
+      const int S = pf_host_pipe_slices(n, false);
+      VX_CK(cudaEventRecord(D->ev_ready, s));
+      VX_CK(cudaStreamWaitEvent(D->s_d2h, D->ev_ready, 0));
+      if (n_loc > 0) {
+        if (fp16_w) {
+          pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+              reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n_loc,
+              mixed + static_cast<size_t>(r_lo) * view.H, nullptr);
+        } else {
+          VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(r_lo) * view.H, view.local_ybuf[slot],
+                                static_cast<size_t>(n_loc) * row_b, cudaMemcpyDeviceToDevice, s));
+        }
+      }
+      char* dst_base = fp16_w ? reinterpret_cast<char*>(f16_stage) : reinterpret_cast<char*>(mixed);
+      for (int k = 0; k <= S; ++k) {
+        if (k < S) {
+          if (k == 0 && n_loc > 0) {
+            const size_t rstride = static_cast<size_t>((n_loc * k_keep + 31) & ~31);
+            VX_CK(cudaMemcpyAsync(view.host_meta_ch[slot] + static_cast<size_t>(r_lo) * k_keep, view.local_rbuf[slot],
+                                  static_cast<size_t>(n_loc) * k_keep * sizeof(int32_t), cudaMemcpyDeviceToHost, D->s_d2h));
+            VX_CK(cudaMemcpyAsync(view.host_meta_wt[slot] + static_cast<size_t>(r_lo) * k_keep, view.local_rbuf[slot] + rstride,
+                                  static_cast<size_t>(n_loc) * k_keep * sizeof(float), cudaMemcpyDeviceToHost, D->s_d2h));
+            VX_CK(cudaMemcpyAsync(view.host_meta_sg[slot] + static_cast<size_t>(r_lo), view.local_rbuf[slot] + 2 * rstride,
+                                  static_cast<size_t>(n_loc) * sizeof(float), cudaMemcpyDeviceToHost, D->s_d2h));
+          }
+          const int k_lo = (n_loc * k) / S;
+          const int k_cnt = (n_loc * (k + 1)) / S - k_lo;
+          if (k_cnt > 0) {
+            VX_CK(cudaMemcpyAsync(hcat + static_cast<size_t>(r_lo + k_lo) * row_b,
+                                  reinterpret_cast<const char*>(view.local_ybuf[slot]) + static_cast<size_t>(k_lo) * row_b,
+                                  static_cast<size_t>(k_cnt) * row_b, cudaMemcpyDeviceToHost, D->s_d2h));
+          }
+          VX_CK(cudaEventRecord(D->ev_d2h[k & 1], D->s_d2h));
+        }
+        if (k > 0) {
+          const int kp = k - 1;
+          VX_CK(cudaEventSynchronize(D->ev_d2h[kp & 1]));
+          view.host_barrier_fn(view.host_barrier_ctx);
+          if (kp == 0) {
+            VX_CK(cudaMemcpyAsync(chosen, view.host_meta_ch[slot], static_cast<size_t>(n) * k_keep * sizeof(int32_t), cudaMemcpyHostToDevice, D->s_h2d));
+            VX_CK(cudaMemcpyAsync(wts, view.host_meta_wt[slot], static_cast<size_t>(n) * k_keep * sizeof(float), cudaMemcpyHostToDevice, D->s_h2d));
+            VX_CK(cudaMemcpyAsync(sg, view.host_meta_sg[slot], static_cast<size_t>(n) * sizeof(float), cudaMemcpyHostToDevice, D->s_h2d));
+          }
+          for (int q = 0; q < view.world; ++q) {
+            if (q == view.rank) continue;
+            int q_lo = 0, q_n = 0;
+            pf_tpep_sp_range(q, view.world, n, q_lo, q_n);
+            const int k_lo = (q_n * kp) / S;
+            const int k_cnt = (q_n * (kp + 1)) / S - k_lo;
+            if (k_cnt > 0) {
+              const size_t off_b = static_cast<size_t>(q_lo + k_lo) * row_b;
+              VX_CK(cudaMemcpyAsync(dst_base + off_b, hcat + off_b,
+                                    static_cast<size_t>(k_cnt) * row_b, cudaMemcpyHostToDevice, D->s_h2d));
+            }
+          }
+        }
+      }
+      VX_CK(cudaEventRecord(D->ev_h2d, D->s_h2d));
+      VX_CK(cudaStreamWaitEvent(s, D->ev_h2d, 0));
+      if (fp16_w) {
+        pf_tpep_unpack_f16_remote_kernel<<<dim3((h4 + bdim - 1) / bdim, n), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(f16_stage), h4, n, r_lo, r_lo + n_loc, mixed);
+      }
+      VX_CK(cudaGetLastError());
+      return;
+    }
     if (n_loc > 0) {
       const size_t rstride = static_cast<size_t>((n_loc * k_keep + 31) & ~31);
       VX_CK(cudaMemcpyAsync(hcat + static_cast<size_t>(r_lo) * row_b, view.local_ybuf[slot],
@@ -2584,11 +3037,39 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
     }
     pf_host_sync_barrier(view, s);
     if (fp16_w) {
-      VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat, static_cast<size_t>(n) * row_b, cudaMemcpyHostToDevice, s));
-      pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n), bdim, 0, s>>>(
-          reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n, mixed, nullptr);
+      if (n_loc > 0) {
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, n_loc), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, n_loc,
+            mixed + static_cast<size_t>(r_lo) * view.H, nullptr);
+      }
+      if (r_lo > 0) {
+        VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat, static_cast<size_t>(r_lo) * row_b, cudaMemcpyHostToDevice, s));
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, r_lo), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, r_lo, mixed, nullptr);
+      }
+      const int tail_lo = r_lo + n_loc;
+      const int tail_n = n - tail_lo;
+      if (tail_n > 0) {
+        VX_CK(cudaMemcpyAsync(view.local_ybuf[slot], hcat + static_cast<size_t>(tail_lo) * row_b,
+                              static_cast<size_t>(tail_n) * row_b, cudaMemcpyHostToDevice, s));
+        pf_tpep_unpack_f16_to_mixed_kernel<<<dim3((h4 + bdim - 1) / bdim, tail_n), bdim, 0, s>>>(
+            reinterpret_cast<const uint2*>(view.local_ybuf[slot]), h4, tail_n,
+            mixed + static_cast<size_t>(tail_lo) * view.H, nullptr);
+      }
     } else {
-      VX_CK(cudaMemcpyAsync(mixed, hcat, static_cast<size_t>(n) * row_b, cudaMemcpyHostToDevice, s));
+      if (n_loc > 0) {
+        VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(r_lo) * view.H, view.local_ybuf[slot],
+                              static_cast<size_t>(n_loc) * row_b, cudaMemcpyDeviceToDevice, s));
+      }
+      if (r_lo > 0) {
+        VX_CK(cudaMemcpyAsync(mixed, hcat, static_cast<size_t>(r_lo) * row_b, cudaMemcpyHostToDevice, s));
+      }
+      const int tail_lo = r_lo + n_loc;
+      const int tail_n = n - tail_lo;
+      if (tail_n > 0) {
+        VX_CK(cudaMemcpyAsync(mixed + static_cast<size_t>(tail_lo) * view.H, hcat + static_cast<size_t>(tail_lo) * row_b,
+                              static_cast<size_t>(tail_n) * row_b, cudaMemcpyHostToDevice, s));
+      }
     }
     VX_CK(cudaMemcpyAsync(chosen, view.host_meta_ch[slot], static_cast<size_t>(n) * k_keep * sizeof(int32_t), cudaMemcpyHostToDevice, s));
     VX_CK(cudaMemcpyAsync(wts, view.host_meta_wt[slot], static_cast<size_t>(n) * k_keep * sizeof(float), cudaMemcpyHostToDevice, s));
@@ -2610,9 +3091,82 @@ void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k
 
 static void pf_tpep_host_dma_rs_inject(const PfTpEpView& view, int slot, int n, int r_lo, int n_loc,
                                        bool fp16_w, const float* inj_loc, float* hy, cudaStream_t s) {
-  const size_t row_b = static_cast<size_t>(view.H) * (fp16_w ? 2ull : 4ull);
+  const size_t row_in_b = static_cast<size_t>(view.H) * (fp16_w ? 2ull : 4ull);
+  const bool rs_fp16_out = pf_host_rs_fp16_out_enabled(fp16_w);
+  const size_t row_out_b = static_cast<size_t>(view.H) * (rs_fp16_out ? 2ull : 4ull);
+  const size_t rbuf_cap_b = static_cast<size_t>(view.ar_cap_rows) * static_cast<size_t>(view.H / std::max(1, view.world)) * sizeof(float);
+  PfHostDmaDev* D = pf_host_dma_ctx();
+  const bool can_skip_pipe = (D != nullptr) && (view.local_rbuf[slot] != nullptr) && (view.world >= 2) &&
+                             (static_cast<size_t>(n_loc) * row_out_b <= rbuf_cap_b);
+  if (can_skip_pipe) {
+    const int S = pf_host_pipe_slices(n, true);
+    VX_CK(cudaEventRecord(D->ev_ready, s));
+    VX_CK(cudaStreamWaitEvent(D->s_d2h, D->ev_ready, 0));
+    const char* src_y = reinterpret_cast<const char*>(view.local_ybuf[slot]);
+    char* dst_y = reinterpret_cast<char*>(view.peer_ybuf[view.rank][slot]);
+    char* hred = reinterpret_cast<char*>(view.host_red_buf[slot]);
+    char* dev_rem = reinterpret_cast<char*>(view.local_rbuf[slot]);
+    for (int k = 0; k <= S; ++k) {
+      if (k < S) {
+        if (S == 1) {
+          if (r_lo > 0) {
+            VX_CK(cudaMemcpyAsync(dst_y, src_y, static_cast<size_t>(r_lo) * row_in_b, cudaMemcpyDeviceToHost, D->s_d2h));
+          }
+          const int tail_lo = r_lo + n_loc;
+          const int tail_n = n - tail_lo;
+          if (tail_n > 0) {
+            const size_t off_b = static_cast<size_t>(tail_lo) * row_in_b;
+            VX_CK(cudaMemcpyAsync(dst_y + off_b, src_y + off_b, static_cast<size_t>(tail_n) * row_in_b, cudaMemcpyDeviceToHost, D->s_d2h));
+          }
+        } else {
+          for (int q = 0; q < view.world; ++q) {
+            if (q == view.rank) continue;
+            int q_lo = 0, q_n = 0;
+            pf_tpep_sp_range(q, view.world, n, q_lo, q_n);
+            const int k_lo = (q_n * k) / S;
+            const int k_cnt = (q_n * (k + 1)) / S - k_lo;
+            if (k_cnt > 0) {
+              const size_t off_b = static_cast<size_t>(q_lo + k_lo) * row_in_b;
+              VX_CK(cudaMemcpyAsync(dst_y + off_b, src_y + off_b, static_cast<size_t>(k_cnt) * row_in_b, cudaMemcpyDeviceToHost, D->s_d2h));
+            }
+          }
+        }
+        VX_CK(cudaEventRecord(D->ev_d2h[k & 1], D->s_d2h));
+      }
+      if (k > 0) {
+        const int kp = k - 1;
+        VX_CK(cudaEventSynchronize(D->ev_d2h[kp & 1]));
+        view.host_barrier_fn(view.host_barrier_ctx);
+        const int p_lo = (n_loc * kp) / S;
+        const int p_cnt = (n_loc * (kp + 1)) / S - p_lo;
+        if (p_cnt > 0) {
+          const size_t off_e = static_cast<size_t>(r_lo + p_lo) * static_cast<size_t>(view.H);
+          const size_t cnt_e = static_cast<size_t>(p_cnt) * static_cast<size_t>(view.H);
+          char* my_red = hred + static_cast<size_t>(r_lo + p_lo) * row_out_b;
+          pf_host_rs_other_dispatch(view, slot, off_e, cnt_e, fp16_w, rs_fp16_out, my_red);
+          VX_CK(cudaMemcpyAsync(dev_rem + static_cast<size_t>(p_lo) * row_out_b, my_red,
+                                static_cast<size_t>(p_cnt) * row_out_b, cudaMemcpyHostToDevice, D->s_h2d));
+        }
+      }
+    }
+    VX_CK(cudaEventRecord(D->ev_h2d, D->s_h2d));
+    VX_CK(cudaStreamWaitEvent(s, D->ev_h2d, 0));
+    if (n_loc > 0) {
+      const int h4 = view.H >> 2;
+      const int bdim = (h4 % 160 == 0) ? 160 : 128;
+      const dim3 g((h4 + bdim - 1) / bdim, n_loc);
+      if (fp16_w && rs_fp16_out)
+        pf_tpep_local_add_inject_kernel<true, true><<<g, bdim, 0, s>>>(view.local_ybuf[slot], view.local_rbuf[slot], view.H, view.HC, r_lo, n_loc, inj_loc, hy);
+      else if (fp16_w && !rs_fp16_out)
+        pf_tpep_local_add_inject_kernel<true, false><<<g, bdim, 0, s>>>(view.local_ybuf[slot], view.local_rbuf[slot], view.H, view.HC, r_lo, n_loc, inj_loc, hy);
+      else
+        pf_tpep_local_add_inject_kernel<false, false><<<g, bdim, 0, s>>>(view.local_ybuf[slot], view.local_rbuf[slot], view.H, view.HC, r_lo, n_loc, inj_loc, hy);
+    }
+    VX_CK(cudaGetLastError());
+    return;
+  }
   VX_CK(cudaMemcpyAsync(view.peer_ybuf[view.rank][slot], view.local_ybuf[slot],
-                        static_cast<size_t>(n) * row_b, cudaMemcpyDeviceToHost, s));
+                        static_cast<size_t>(n) * row_in_b, cudaMemcpyDeviceToHost, s));
   pf_host_sync_barrier(view, s);
   if (n_loc > 0) {
     const size_t off_e = static_cast<size_t>(r_lo) * static_cast<size_t>(view.H);
