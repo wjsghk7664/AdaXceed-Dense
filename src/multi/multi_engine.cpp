@@ -445,8 +445,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               const int da = cfg_.stages[static_cast<size_t>(a)].device;
               const int db = cfg_.stages[static_cast<size_t>(b)].device;
               if (da == db) continue;
-              int ok = 0;
-              if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok) {
+              int ok = 0, native_atomic = 0;
+              if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
+                  cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+                  !native_atomic) {
                 (void)cudaGetLastError();
                 tp_host = true;
               }
@@ -646,6 +648,15 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
             if (cfg_.link == "p2p") fail("s7: tp_ep device {} cannot access device {} directly (P2P)", da, db);
             host = true;
             break;
+          }
+          if (cfg_.link == "auto") {
+            int native_atomic = 0;
+            if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+                !native_atomic) {
+              (void)cudaGetLastError();
+              host = true;
+              break;
+            }
           }
           VX_S7CK(cudaSetDevice(da));
           const cudaError_t e = cudaDeviceEnablePeerAccess(db, 0);
