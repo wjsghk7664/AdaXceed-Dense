@@ -3,13 +3,13 @@ project(CUDAXceed VERSION 0.1.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
+include(cmake/arch_pack.cmake)
 if(DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH)
   set(VX_CUDA_ARCH "${CX_CUDA_ARCH}")
 endif()
 if(DEFINED CX_NATIVE_ARCH AND NOT DEFINED VX_NATIVE_ARCH)
   set(VX_NATIVE_ARCH "${CX_NATIVE_ARCH}")
 endif()
-include(cmake/arch_pack.cmake)
 
 # VoltaXceed: a 3-tier (VRAM / RAM / SSD) offloading inference engine primarily optimized for NVIDIA V100 (sm_70)
 # with multi-architecture support across Pascal through Blackwell (sm_61 to sm_120a).
