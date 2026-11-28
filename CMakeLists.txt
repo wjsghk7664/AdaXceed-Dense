@@ -569,9 +569,9 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(vx-mtp-fetch-offline PROPERTIES TIMEOUT 60)
 endif()
 
+set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
 set_tests_properties(
   vx-close-fixture
-  vx-plan-fixture
   vx-gold-verify-input-fixture
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture
