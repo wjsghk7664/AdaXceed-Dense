@@ -18,3 +18,7 @@
 build-*/
 /bench_pcie/
 /bench_results/
+
+# Python bytecode (created by ctest vx-mtp-fetch-offline)
+__pycache__/
+*.py[cod]
