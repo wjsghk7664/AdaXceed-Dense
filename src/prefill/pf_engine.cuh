@@ -88,12 +88,14 @@ struct PfPipe {
   struct Stage {
     Prefiller::Impl* ex = nullptr;
     int device = 0;
-    std::vector<cudaEvent_t> out_ready;  // [pass] this stage's hyper holds the pass's output (on its compute stream)
-    std::vector<cudaEvent_t> in_done;    // [pass] this stage has copied the previous stage's output (on its compute stream)
+    float* h_stage[2] = {nullptr, nullptr};  // double-buffered NUMA-local pinned host staging when host_link=true
+    std::vector<cudaEvent_t> out_ready;  // [pass] this stage's hyper (or h_stage[p&1]) holds the pass's output
+    std::vector<cudaEvent_t> in_done;    // [pass] this stage has copied the previous stage's output
     int out_rec = -1, in_rec = -1;       // the last pass whose event is recorded
   };
   std::vector<Stage> st;
   int passes = 0;
+  bool host_link = false;
   std::mutex m;
   std::condition_variable cv;
   bool abort = false;
@@ -1789,7 +1791,7 @@ struct Prefiller::Impl {
     if (p >= pp->passes) fail("prefill pipeline: pass {} of {} planned", p, pp->passes);
     float* hy_dst = pass_hyper(p);
     const int wait_lag = pp_double_buf() ? 2 : 1;
-    if (pp_k + 1 < n && p >= wait_lag) {  // the next stage has copied the previous pass out of this hyper slot
+    if (!pp->host_link && pp_k + 1 < n && p >= wait_lag) {  // P2P: next stage has copied previous pass out of this VRAM hyper slot
       pp->wait_rec(pp_k + 1, false, p - wait_lag);
       VX_CK(cudaStreamWaitEvent(cs, pp->st[pp_k + 1].in_done[p - wait_lag], 0));
     }
@@ -1801,7 +1803,12 @@ struct Prefiller::Impl {
     const auto& prev = pp->st[pp_k - 1];
     pp->wait_rec(pp_k - 1, true, p);
     VX_CK(cudaStreamWaitEvent(cs, prev.out_ready[p], 0));
-    VX_CK(cudaMemcpyPeerAsync(hy_dst, I.cfg.device, prev.ex->pass_hyper(p), prev.device, sizeof(float) * static_cast<size_t>(R.rows) * D.HCH, cs));
+    const size_t xfer_bytes = sizeof(float) * static_cast<size_t>(R.rows) * D.HCH;
+    if (pp->host_link) {
+      VX_CK(cudaMemcpyAsync(hy_dst, prev.h_stage[p & 1], xfer_bytes, cudaMemcpyHostToDevice, cs));
+    } else {
+      VX_CK(cudaMemcpyPeerAsync(hy_dst, I.cfg.device, prev.ex->pass_hyper(p), prev.device, xfer_bytes, cs));
+    }
     VX_CK(cudaEventRecord(pp->st[pp_k].in_done[p], cs));
     pp->mark(pp_k, false, p);
   }
@@ -2609,6 +2616,16 @@ struct Prefiller::Impl {
       if (any_ag) VX_CK(cudaEventRecord(R.evl[R.pi * R.NL + R.NL - 1], cs));
     }
     if (pp && pp_k + 1 < static_cast<int>(pp->st.size())) {  // S7 pipelined: the next stage takes the pass from hyper
+      if (pp->host_link) {
+        const int p = static_cast<int>(R.pi);
+        if (p >= 2) {  // next stage has finished reading h_stage[p & 1] from pass p - 2
+          pp->wait_rec(pp_k + 1, false, p - 2);
+          VX_CK(cudaStreamWaitEvent(cs, pp->st[pp_k + 1].in_done[p - 2], 0));
+        }
+        VX_CK(cudaMemcpyAsync(pp->st[pp_k].h_stage[p & 1], pass_hyper(p),
+                              sizeof(float) * static_cast<size_t>(R.rows) * D.HCH,
+                              cudaMemcpyDeviceToHost, cs));
+      }
       VX_CK(cudaEventRecord(pp->st[pp_k].out_ready[R.pi], cs));
       pp->mark(pp_k, true, static_cast<int>(R.pi));
       return;

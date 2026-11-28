@@ -174,14 +174,39 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
       chunk = std::min(chunk, 8192);
     }
   }
+  bool pp_host_link = false;
+  for (int k = 0; k + 1 < n && !pp_host_link; ++k) {
+    const int da = stages[static_cast<size_t>(k)]->cfg.device;
+    const int db = stages[static_cast<size_t>(k + 1)]->cfg.device;
+    if (da == db) continue;
+    auto it = stages[static_cast<size_t>(k + 1)]->cfg.track_opts.find("s7");
+    if (it != stages[static_cast<size_t>(k + 1)]->cfg.track_opts.end() &&
+        it->second.find("host=1") != std::string::npos) {
+      pp_host_link = true;
+      break;
+    }
+    int ok = 0, native_atomic = 0;
+    if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
+        cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
+        !native_atomic) {
+      (void)cudaGetLastError();
+      pp_host_link = true;
+    }
+  }
   gpu::PfPipe pipe;
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
+  pipe.host_link = pp_host_link;
   pipe.st.resize(static_cast<size_t>(n));
+  const size_t h_elems = static_cast<size_t>(chunk) * static_cast<size_t>(stages[0]->D.HCH);
   for (int k = 0; k < n; ++k) {
     auto& s = pipe.st[static_cast<size_t>(k)];
     s.ex = ex[static_cast<size_t>(k)];
     s.device = stages[static_cast<size_t>(k)]->cfg.device;
     VX_CK(cudaSetDevice(s.device));
+    if (pipe.host_link && k + 1 < n) {
+      VX_CK(gpu::s7track::numa_pinned_alloc_t(&s.h_stage[0], h_elems, s.device));
+      VX_CK(gpu::s7track::numa_pinned_alloc_t(&s.h_stage[1], h_elems, s.device));
+    }
     s.out_ready.assign(static_cast<size_t>(pipe.passes), nullptr);
     s.in_done.assign(static_cast<size_t>(pipe.passes), nullptr);
     for (int p = 0; p < pipe.passes; ++p) {
@@ -240,12 +265,17 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     for (auto ev : s.in_done) cudaEventDestroy(ev);
     s.ex->pp = nullptr, s.ex->pp_k = -1;
   }
+  for (int k = 0; k < n; ++k) {
+    (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[0]);
+    (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[1]);
+  }
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
   if (!clean) fail("prefill pipeline: a stage did not drain");
-  std::fprintf(stderr, "pp prefill: %zu tokens over %d stages, chunk %d, %d passes: wall %.3f s = %.1f tok/s\n", tokens, n, chunk,
-               pipe.passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
+  std::fprintf(stderr, "pp prefill: %zu tokens over %d stages (%s), chunk %d, %d passes: wall %.3f s = %.1f tok/s\n",
+               tokens, n, pipe.host_link ? "host" : "p2p", chunk, pipe.passes, wall,
+               wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
 }
 
 // TP+EP lockstep S4 prefill (VX_PF_TPEP=1): all TP+EP ranks run the same passes/sub-chunks in parallel

@@ -542,11 +542,30 @@
             VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH,
               src_hch, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
             if (tpep && m_tp_active && controller_stages.size() > 1) {
+              std::vector<float> h_pend_tmp;
               for (auto* stg : controller_stages) {
                 if (!stg || stg == this || !stg->m_tp_active) continue;
-                VX_CK(cudaMemcpyPeerAsync(
-                    stg->d_pend + (static_cast<size_t>(req) * static_cast<size_t>(stg->pend_stride()) + prow) * stg->D.HCH,
-                    stg->prepared_device, src_hch, prepared_device, sizeof(float) * D.HCH, st));
+                int native_atomic = 0;
+                const bool use_p2p =
+                    stg->prepared_device == prepared_device ||
+                    (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported,
+                                               prepared_device, stg->prepared_device) == cudaSuccess &&
+                     native_atomic != 0);
+                if (!use_p2p) (void)cudaGetLastError();
+                float* dst_p = stg->d_pend + (static_cast<size_t>(req) * static_cast<size_t>(stg->pend_stride()) + prow) * stg->D.HCH;
+                if (use_p2p) {
+                  VX_CK(cudaMemcpyPeerAsync(dst_p, stg->prepared_device, src_hch, prepared_device, sizeof(float) * D.HCH, st));
+                } else {
+                  if (h_pend_tmp.empty()) {
+                    h_pend_tmp.resize(static_cast<size_t>(D.HCH));
+                    VX_CK(cudaSetDevice(prepared_device));
+                    VX_CK(cudaMemcpyAsync(h_pend_tmp.data(), src_hch, sizeof(float) * D.HCH, cudaMemcpyDeviceToHost, st));
+                    VX_CK(cudaStreamSynchronize(st));
+                  }
+                  VX_CK(cudaSetDevice(stg->prepared_device));
+                  VX_CK(cudaMemcpy(dst_p, h_pend_tmp.data(), sizeof(float) * D.HCH, cudaMemcpyHostToDevice));
+                  VX_CK(cudaSetDevice(prepared_device));
+                }
               }
             }
             // Whole input determines next token: pass boundaries are not unknown tails.
