@@ -126,7 +126,7 @@ A kernel's precision grade is determined **by reference verification results**, 
 
 Before opening a Pull Request, please ensure all items below are satisfied:
 
-- [ ] **CTest 8/8 Pass**: `ctest --test-dir build --output-on-failure` passes with 0 failures.
+- [ ] **CTest 9/9 Pass**: `ctest --test-dir build --output-on-failure` passes with 0 failures.
 - [ ] **Zero Compiler Warnings**:
   - **Linux**: **CUDA 12.9** (`12.9.86`, `GCC 13–14`, `Clang 17–19`; verified end-to-end on `sm_70`), **CUDA 13.0–13.1** (`GCC 13–15`, `Clang 17–20`), or **CUDA 13.2+** (`GCC >= 13` incl. `15+`, `Clang >= 17` incl. `20+`; Linux + CUDA 13 runtime unverified): Compiles with **0 warnings** (`-Wall -Wextra -Wno-unused-parameter` enabled by default; `-DVX_WERROR=ON` enables `-Werror`).
   - **Windows 10**: **CUDA 12.9** (`12.9.86`, `MSVC 19.30–19.44`, verified on `MSVC 19.44` for `vx serve` + `gpu-kcheck`) or **CUDA 13.0 / 13.5** (`13.0.3` on `MSVC 19.30–19.44`, `13.5.0` on `MSVC >= 19.30`, verified on `MSVC 19.44` for `sm_75+` build + `gpu-kcheck`; serving on CUDA 13 unverified): Compiles with **0 warnings** (`/W4` enabled by default; `-DVX_WERROR=ON` enables `/WX`).
@@ -168,7 +168,7 @@ cmake --build build -j
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-8개의 핵심 테스트(`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`)가 모두 통과(8/8 Pass)해야 합니다.
+9개의 핵심 테스트(`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`)가 모두 통과(9/9 Pass)해야 합니다.
 
 #### 3단계: 하드웨어 프로브 및 전체 시스템 정책 시뮬레이터 실행
 ```bash
@@ -265,7 +265,7 @@ VoltaXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, �
 
 Pull Request를 열기 전에 아래 항목을 모두 확인해 주세요:
 
-- [ ] **CTest 8/8 통과**: `ctest --test-dir build --output-on-failure` 실행 시 모든 테스트가 통과해야 합니다.
+- [ ] **CTest 9/9 통과**: `ctest --test-dir build --output-on-failure` 실행 시 모든 테스트가 통과해야 합니다.
 - [ ] **컴파일러 경고 0건 (Zero Warnings)**:
   - **Linux**: **CUDA 12.9** (`12.9.86`, `GCC 13–14`, `Clang 17–19`; `sm_70` 종단간 실측 검증), **CUDA 13.0–13.1** (`GCC 13–15`, `Clang 17–20`), 또는 **CUDA 13.2+** (`GCC >= 13` [`15+` 포함], `Clang >= 17` [`20+` 포함]; Linux + CUDA 13 실기 구동 미검증): 경고 0건으로 컴파일(`-Wall -Wextra -Wno-unused-parameter` 기본 활성; `-DVX_WERROR=ON` 지정 시 `-Werror` 활성).
   - **Windows 10**: **CUDA 12.9** (`12.9.86`, `MSVC 19.30–19.44`, `MSVC 19.44`에서 `vx serve` + `gpu-kcheck` 종단간 검증) 또는 **CUDA 13.0 / 13.5** (`13.0.3`은 `MSVC 19.30–19.44`, `13.5.0`은 `MSVC >= 19.30`; `MSVC 19.44`에서 `sm_75+` 빌드 및 `gpu-kcheck` 검증, CUDA 13 서빙은 미검증): 경고 0건으로 컴파일(`/W4` 기본 활성; `-DVX_WERROR=ON` 지정 시 `/WX` 활성).

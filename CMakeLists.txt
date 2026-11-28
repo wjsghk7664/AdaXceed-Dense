@@ -480,7 +480,7 @@ target_link_libraries(vx PRIVATE vxhost)
 if(VX_CUDA)
   # GPU side of the probe: device inventory (CUDA runtime + NVML loaded at run time) and link measurements.
   # S1 GPU execution skeleton (src/gpu/engine.cu holds every S1 kernel in one translation unit).
-  if(CX_ENABLE_DFLASH2)
+  if(CX_ENABLE_DFLASH2 AND NOT WIN32)
     set(_CX_DFLASH2_SRC src/spec/dflash2_cuda.cu)
   else()
     set(_CX_DFLASH2_SRC src/spec/dflash2_stub.cpp)

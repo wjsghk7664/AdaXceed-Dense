@@ -197,6 +197,26 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   pipe.host_link = pp_host_link;
   pipe.st.resize(static_cast<size_t>(n));
+  struct PfPipeSetupGuard {
+    gpu::PfPipe& pipe;
+    int prev_dev;
+    bool active = true;
+    ~PfPipeSetupGuard() {
+      if (!active) return;
+      for (auto& s : pipe.st) {
+        if (s.ex) {
+          (void)cudaSetDevice(s.device);
+          for (auto ev : s.out_ready) if (ev) (void)cudaEventDestroy(ev);
+          for (auto ev : s.in_done) if (ev) (void)cudaEventDestroy(ev);
+          s.ex->pp = nullptr;
+          s.ex->pp_k = -1;
+        }
+        (void)gpu::s7track::numa_pinned_free_t(s.h_stage[0]);
+        (void)gpu::s7track::numa_pinned_free_t(s.h_stage[1]);
+      }
+      (void)cudaSetDevice(prev_dev);
+    }
+  } setup_guard{pipe, prev_dev, true};
   const size_t h_elems = static_cast<size_t>(chunk) * static_cast<size_t>(stages[0]->D.HCH);
   for (int k = 0; k < n; ++k) {
     auto& s = pipe.st[static_cast<size_t>(k)];
@@ -269,6 +289,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[0]);
     (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[1]);
   }
+  setup_guard.active = false;
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);

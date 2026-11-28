@@ -1895,18 +1895,18 @@ int main(int argc, char** argv) {
       check(vx::multi::select_parallel_mode(pin_pcie_x4_80, {0, 1}) == vx::multi::ParallelMode::Pipeline,
             "PASS 24: Narrow PCIe x4 (3.2 GB/s < 6.0 GB/s) must keep ParallelMode::Pipeline even with 80 GiB VRAM");
 
-      auto pin_epyc2 = make_plan_in(3, 16ULL << 30, 0.0, false);
-      pin_epyc2.cards[0].vram = 16928342016ULL;
-      pin_epyc2.cards[1].vram = 16928342016ULL;
-      pin_epyc2.cards[2].vram = 34072559616ULL;
-      pin_epyc2.mtp_last_bytes = 1'458'256'640ULL;
-      pin_epyc2.requests = 1;
-      pin_epyc2.context = 2048;
-      check(vx::multi::select_parallel_mode(pin_epyc2, {0, 1, 2}) == vx::multi::ParallelMode::Pipeline,
+      auto pin_asym3 = make_plan_in(3, 16ULL << 30, 0.0, false);
+      pin_asym3.cards[0].vram = 16928342016ULL;
+      pin_asym3.cards[1].vram = 16928342016ULL;
+      pin_asym3.cards[2].vram = 34072559616ULL;
+      pin_asym3.mtp_last_bytes = 1'458'256'640ULL;
+      pin_asym3.requests = 1;
+      pin_asym3.context = 2048;
+      check(vx::multi::select_parallel_mode(pin_asym3, {0, 1, 2}) == vx::multi::ParallelMode::Pipeline,
             "PASS 24: 3-card asymmetric PCIe (16+16+32 GB) must keep ParallelMode::Pipeline");
-      const auto epyc2_cands = vx::multi::plan_candidates(pin_epyc2, 1);
-      check(!epyc2_cands.empty() && epyc2_cands.front().fits && epyc2_cands.front().stages.size() == 3 &&
-                epyc2_cands.front().stages.back().card == 2,
+      const auto asym3_cands = vx::multi::plan_candidates(pin_asym3, 1);
+      check(!asym3_cands.empty() && asym3_cands.front().fits && asym3_cands.front().stages.size() == 3 &&
+                asym3_cands.front().stages.back().card == 2,
             "PASS 24: Asymmetric 16+16+32 GB PP-3 must place 32 GB card LAST (Head+MTP+terminal workspace)");
 
       const auto pin_nvlink_16 = make_plan_in(2, 16ULL << 30, 300.0, true);

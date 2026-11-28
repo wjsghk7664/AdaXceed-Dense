@@ -3,7 +3,14 @@
 // Included ONLY by tpep_pf_ops.cu and engine_pf_gemm.cu (never by engine.cu -> fast ~30s compiles).
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <atomic>
 #include <cstdint>
@@ -43,6 +50,33 @@ struct TpCublasApi {
   bool load() {
     if (tried) return ok;
     tried = true;
+#if defined(_WIN32)
+    auto try_open = [&](const char* path) -> bool {
+      if (!path || !*path) return false;
+      lib = reinterpret_cast<void*>(LoadLibraryA(path));
+      return lib != nullptr;
+    };
+    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
+      static constexpr const char* kNames[] = {"cublas64_12.dll", "cublas64_13.dll", "cublas64_12", "cublas64_13"};
+      for (const char* path : kNames) {
+        if (try_open(path)) break;
+      }
+      if (!lib) {
+        for (const char* env_k : {"CUDA_PATH", "CUDA_HOME", "CUDAToolkit_ROOT"}) {
+          const char* base = std::getenv(env_k);
+          if (!base || !*base) continue;
+          for (const char* sub : {"\\bin\\cublas64_12.dll", "\\bin\\cublas64_13.dll"}) {
+            if (try_open((std::string(base) + sub).c_str())) break;
+          }
+          if (lib) break;
+        }
+      }
+    }
+    if (!lib) return false;
+    auto sym = [&](const char* name) -> void* {
+      return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
+    };
+#else
     auto try_open = [&](const char* path) -> bool {
       if (!path || !*path) return false;
       lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
@@ -89,12 +123,14 @@ struct TpCublasApi {
 #endif
     }
     if (!lib) return false;
-    create_fn = reinterpret_cast<decltype(create_fn)>(dlsym(lib, "cublasCreate_v2"));
-    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(dlsym(lib, "cublasDestroy_v2"));
-    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(dlsym(lib, "cublasSetStream_v2"));
-    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(dlsym(lib, "cublasSetMathMode"));
-    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(dlsym(lib, "cublasSetWorkspace_v2"));
-    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(dlsym(lib, "cublasGemmEx"));
+    auto sym = [&](const char* name) -> void* { return dlsym(lib, name); };
+#endif
+    create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));
+    destroy_fn = reinterpret_cast<decltype(destroy_fn)>(sym("cublasDestroy_v2"));
+    set_stream_fn = reinterpret_cast<decltype(set_stream_fn)>(sym("cublasSetStream_v2"));
+    set_math_fn = reinterpret_cast<decltype(set_math_fn)>(sym("cublasSetMathMode"));
+    set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
+    gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
     ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
     return ok;
   }

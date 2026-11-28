@@ -31,7 +31,7 @@ Built with target-SASS optimization and end-to-end quality verification on NVIDI
 #### 1. Model & Memory Regimes
 - **Supported Model Architecture**: **Qwen3.8-Flash-Next** GGUF v2/v3 shards (`general.architecture == "qwen4exp"` only; other GGUF architectures are rejected with an explicit error). Typical 3–4 bpw quantizations (`IQ3_XXS`, `IQ3_S`, `IQ4_XS`) occupy **~50–62 GB** across shards (`~48–56 GB` routed MoE experts + dense/attention/shared tensors).
 - **3-Tier Memory Regimes**:
-  - **`V` (All-VRAM)**: `>= 58–68 GB` aggregate GPU VRAM across 1 or more cards (e.g., an 80 GB+ card or **Experimental** multi-GPU `PP-2+` / `TP+EP`; a single 16/32 GB card runs `VR` / `VRS`).
+  - **`V` (All-VRAM)**: `>= 58–68 GB` aggregate GPU VRAM across 1 or more cards (e.g., an 80 GB+ card or multi-GPU `TP+EP` / `PP-2+`; a single 16/32 GB card runs `VR` / `VRS`).
   - **`VR` (VRAM + Pinned Host RAM)**: e.g., a 16–32 GB GPU with `>= 64 GB` system RAM (experts pinned via `cudaHostRegister`, falling back automatically to 256 MB chunked `cudaHostAlloc` on environments with restricted page locking such as WSL2).
   - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: e.g., an 8–12 GB GPU with 16–32 GB system RAM and `>= 65 GB` SSD space for the GGUF shards. Live SSD offloading rejects rotational HDDs by default unless `--allow-hdd` is explicitly passed.
 - **Default Serving Slots × Context Length**: Automatically sized by VRAM tier (`< 7 GB -> 1 × 4096`, `7..13 GB -> 2 × 4096`, `>= 13 GB -> up to 8 × 8192` via the KV/offload slope solver; override with `--slots` and `--ctx`).
@@ -178,7 +178,7 @@ cmake --install build --prefix /opt/voltaxceed
 Built executables: **`vx`** (unified CLI, chat, planner, simulator, and HTTP server), **`vx-serve`** (standalone HTTP/CLI server binary), and standalone subsystem drivers **`vx-spec`**, **`vx-tier`**, and **`vx-prefill`**.
 
 #### 4. Host-Only Build Without CUDA (`-DVX_CUDA=OFF`)
-To run unit tests (`ctest`, `8/8` including `vx-bench-mock`), the deterministic policy simulator (`vx sim`), GGUF inspection (`vx inspect`), hypothetical memory planning (`vx plan --cards ...`), or mock-backend HTTP server tests (`vx serve --backend mock`, `vx bench --backend mock`) without an NVIDIA GPU or CUDA Toolkit:
+To run unit tests (`ctest`, `9/9` including `vx-bench-mock` and `vx-mtp-fetch-offline`), the deterministic policy simulator (`vx sim`), GGUF inspection (`vx inspect`), hypothetical memory planning (`vx plan --cards ...`), or mock-backend HTTP server tests (`vx serve --backend mock`, `vx bench --backend mock`) without an NVIDIA GPU or CUDA Toolkit:
 
 ```bash
 cmake -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
@@ -210,7 +210,7 @@ ctest --test-dir build-win --output-on-failure
 | **`vx bench`** | Runs multi-request serving benchmarks (`relax` `R=0.30, prose=0.10` default-on in unshaped greedy `default` mode; pass `--no-relax` or `--relax 0` for lossless greedy, or `--backend mock` for GPU-free scheduler tests) from a JSON prompt list (`[{"id":"p1","kind":"en","p":"Hello"}]`; `"prompt"` is also accepted).<br>`./build/vx bench <model.gguf> [--drafter qwen38fn_mtp.vxd] --set prompts.json [--n 1,2,4] [--max-tokens 128] [--out results.json]` |
 | **`vx run`** | Low-level token-ID file runner (`space/newline-separated int32 token IDs`), CPU FP32 KL verification (`--kl-ref`), and batch-invariance check.<br>`./build/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--timing] [--check-invariance]` |
 | **`vx gpu-kcheck`** | Verifies dequantization, 4 runtime KV modes, multi-step GDN, router synchronization, and GEMV accuracy against CPU FP32/FP64 references.<br>`./build/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
-| **`vx stage-plan`**<br>**`vx stage-trial`** | Inspects or benchmarks **Experimental** multi-GPU pipeline layer-split candidates.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)`<br>`./build/vx stage-trial <model.gguf> --cards 0,1 --prompts p1.tok --bench 32` |
+| **`vx stage-plan`**<br>**`vx stage-trial`** | Inspects or benchmarks multi-GPU pipeline layer-split candidates.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)`<br>`./build/vx stage-trial <model.gguf> --cards 0,1 --prompts p1.tok --bench 32` |
 | **`vx inspect`** | Validates GGUF shard layout, tensor bindings, layer pattern (`GDN` vs. `QSA`), and byte breakdown.<br>`./build/vx inspect <model.gguf> [--json inspect.json]` |
 | **`vx ctl`** | Controls a running `vx serve` daemon (`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build/vx ctl status [--url http://127.0.0.1:8080]` |
 | **`vx fetch-mtp`** | Downloads the 31 BF16 MTP drafter tensors (`~5.21 GB`) from Hugging Face (`scripts/vx_mtp_fetch.py`, Python 3.8+, pinned `de4b8e4d` SHA-256 verified, interactive `[y/N]` prompt unless `--yes`), ready for `vx-spec convert`.<br>`./build/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
@@ -305,7 +305,7 @@ NVIDIA Volta(`sm_70`)에서의 목표-SASS 최적화 및 종단간 품질 관문
 #### 1. 지원 모델 및 3계층 메모리 체제
 - **지원 모델 아키텍처**: **Qwen3.8-Flash-Next** GGUF v2/v3 샤드 전용(`general.architecture == "qwen4exp"`만 적재하며, 다른 GGUF 모델은 명확한 오류 메시지와 함께 거부합니다). 일반적인 3~4 bpw 양자화(`IQ3_XXS`, `IQ3_S`, `IQ4_XS`) 기준 전체 모델 크기는 **약 50~62 GB**(라우팅 전문가 약 48~56 GB + 밀집/어텐션/공유 텐서)입니다.
 - **3계층 실행 체제**:
-  - **`V` (전량 VRAM 상주)**: 단일 또는 다중 카드 합산 가용 VRAM `>= 58~68 GB`(예: 80 GB급 이상 단일 카드 또는 **실험적** 다중 카드 `PP-2+` / `TP+EP`; 16/32 GB 단일 카드는 `VR` / `VRS`로 구동).
+  - **`V` (전량 VRAM 상주)**: 단일 또는 다중 카드 합산 가용 VRAM `>= 58~68 GB`(예: 80 GB급 이상 단일 카드 또는 다중 카드 `TP+EP` / `PP-2+`; 16/32 GB 단일 카드는 `VR` / `VRS`로 구동).
   - **`VR` (VRAM + 고정 호스트 RAM)**: 예: 16~32 GB GPU + 시스템 RAM `>= 64 GB` (`cudaHostRegister`로 전문가를 고정하며, WSL2 등 페이지 잠금 제한 환경에서는 256 MB 청크 단위 `cudaHostAlloc`으로 자동 폴백).
   - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: 예: 8~12 GB GPU + 16~32 GB 시스템 RAM + GGUF 샤드가 놓인 NVMe/SATA SSD(`>= 65 GB`). 회전식 HDD에서의 실시간 오프로딩은 기본적으로 차단됩니다(`--allow-hdd`로 우회 가능).
 - **기본 서빙 슬롯 × 문맥 길이**: 가용 VRAM 등급에 따라 자동 산정됩니다(`< 7 GB -> 1 × 4096`, `7..13 GB -> 2 × 4096`, `>= 13 GB -> KV/오프로딩 기울기 솔버에 따라 최대 8 × 8192`; `--slots` 및 `--ctx`로 재정의 가능).
@@ -452,7 +452,7 @@ cmake --install build --prefix /opt/voltaxceed
 생성 실행 파일: **`vx`**(통합 CLI·채팅·계획기·시뮬레이터·HTTP 서버), **`vx-serve`**(독립 HTTP/CLI 서버 실행 파일), 및 독립 서브시스템 드라이버 **`vx-spec`**, **`vx-tier`**, **`vx-prefill`**.
 
 #### 4. CUDA 없는 호스트 전용 빌드 (`-DVX_CUDA=OFF`)
-NVIDIA GPU나 CUDA 툴킷이 없는 환경에서도 단위 테스트(`ctest`, `vx-bench-mock` 포함 `8/8`), 결정론적 정책 시뮬레이터(`vx sim`), GGUF 검사(`vx inspect`), 가상 메모리 계획(`vx plan --cards ...`), 모의 백엔드 HTTP 서버 시험(`vx serve --backend mock`, `vx bench --backend mock`)을 빌드·실행할 수 있습니다:
+NVIDIA GPU나 CUDA 툴킷이 없는 환경에서도 단위 테스트(`ctest`, `vx-bench-mock`·`vx-mtp-fetch-offline` 포함 `9/9`), 결정론적 정책 시뮬레이터(`vx sim`), GGUF 검사(`vx inspect`), 가상 메모리 계획(`vx plan --cards ...`), 모의 백엔드 HTTP 서버 시험(`vx serve --backend mock`, `vx bench --backend mock`)을 빌드·실행할 수 있습니다:
 
 ```bash
 cmake -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF
@@ -484,7 +484,7 @@ ctest --test-dir build-win --output-on-failure
 | **`vx bench`** | JSON 프롬프트 목록(`[{"id":"p1","kind":"ko","p":"안녕"}]`; `"prompt"` 키도 허용)으로 다중 요청 서빙 벤치마크를 실행합니다(비제약 그리디 `default` 모드에서 `relax` `R=0.30, prose=0.10` 기본 활성; 무손실 그리디는 `--no-relax` 또는 `--relax 0`, GPU 없는 스케줄러 시험은 `--backend mock` 지정).<br>`./build/vx bench <model.gguf> [--drafter qwen38fn_mtp.vxd] --set prompts.json [--n 1,2,4] [--max-tokens 128] [--out results.json]` |
 | **`vx run`** | 공백/줄바꿈 구분 토큰 ID 파일 기반 저수준 실행, CPU FP32 참조 KL 검증(`--kl-ref`), 배치 불변성 검사를 수행합니다.<br>`./build/vx run <model.gguf> --prompts p1.tok [--gen 64] [--bench 128] [--timing] [--check-invariance]` |
 | **`vx gpu-kcheck`** | 역양자화, 런타임 KV 모드 4종, 다단계 GDN, 라우터 동기화, GEMV 정확도를 CPU FP32/FP64 참조와 대조합니다.<br>`./build/vx gpu-kcheck <model.gguf> [--device 0] [--rows 64] [--timing]` |
-| **`vx stage-plan`**<br>**`vx stage-trial`** | **실험적(Experimental)** 다중 GPU 파이프라인 층 분할 후보를 조회하거나 실측 비교합니다.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)`<br>`./build/vx stage-trial <model.gguf> --cards 0,1 --prompts p1.tok --bench 32` |
+| **`vx stage-plan`**<br>**`vx stage-trial`** | 다중 GPU 파이프라인 층 분할 후보를 조회하거나 실측 비교합니다.<br>`./build/vx stage-plan <model.gguf> (--cards 0,1 \| --what-if 16x8,32x8)`<br>`./build/vx stage-trial <model.gguf> --cards 0,1 --prompts p1.tok --bench 32` |
 | **`vx inspect`** | GGUF 샤드 무결성, 텐서 바인딩, 층 패턴(`GDN` 대 `QSA`), 바이트 분포를 검사합니다.<br>`./build/vx inspect <model.gguf> [--json inspect.json]` |
 | **`vx ctl`** | 실행 중인 `vx serve` 데몬을 제어합니다(`status`, `sleep`, `wake`, `cancel <id>`).<br>`./build/vx ctl status [--url http://127.0.0.1:8080]` |
 | **`vx fetch-mtp`** | Hugging Face에서 31개 BF16 MTP 드래프터 텐서(`~5.21 GB`)를 다운로드(`scripts/vx_mtp_fetch.py`, Python 3.8+, 고정 `de4b8e4d` SHA-256 검증, `--yes` 미지정 시 대화형 `[y/N]` 확인)합니다(`vx-spec convert` 입력용).<br>`./build/vx fetch-mtp ./mtp_raw [--yes] [--conns 4]` |
