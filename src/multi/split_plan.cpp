@@ -276,7 +276,9 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
     const double min_hr = last ? 1.8e9 : 1.0e9;
     if (free_b < min_hr) {
       const double frac = (min_hr - free_b) / min_hr;
-      pen_ms += 2.5 * frac * frac;
+      // Bounded tie-break (<= 0.15 ms/stage) so headroom guidance balances near-equal-speed
+      // asymmetric rigs (e.g. 16+16+32 GB -> 13+13+22) without distorting steep speed-ratio DP cuts.
+      pen_ms += 0.15 * frac * frac;
     }
   }
   const int sat_layer_cap = (!link_disadvantaged && !last && eff_k == 2) ? 26 : ((has_het_links && !link_disadvantaged && !last) ? 26 : 24);
