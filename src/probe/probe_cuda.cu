@@ -999,7 +999,7 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
         }
         p.nvlink_lanes = std::min(nvlink_lanes[i], nvlink_lanes[j]);
         p.nvlink_active = out.has_nvlink[i] && out.has_nvlink[j] && p.p2p_supported;
-        measure_p2p_pair_bandwidth(devs[i], devs[j], p.p2p_supported, p.p2p_uni_gbs, p.p2p_bi_gbs);
+        measure_p2p_pair_bandwidth(devs[i], devs[j], p.p2p_supported && p.p2p_atomic_supported, p.p2p_uni_gbs, p.p2p_bi_gbs);
         if (p.nvlink_active) {
           p.topo = PairTopo::NvLink;
         } else {
