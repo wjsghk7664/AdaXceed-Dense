@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if ! command -v nvcc >/dev/null 2>&1; then
-  for d in /usr/local/cuda/bin /home/ai/strata-sm70-20260930/cuda129-strata-v1/toolkit/bin; do
+  for d in "${CUDA_HOME:+${CUDA_HOME}/bin}" "${CUDA_PATH:+${CUDA_PATH}/bin}" "${CUDAToolkit_ROOT:+${CUDAToolkit_ROOT}/bin}" /usr/local/cuda/bin; do
     [ -x "$d/nvcc" ] && export PATH="$d:$PATH" && break
   done
 fi

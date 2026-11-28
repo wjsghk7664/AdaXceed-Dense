@@ -16,3 +16,5 @@
 /*.png
 
 build-*/
+/bench_pcie/
+/bench_results/

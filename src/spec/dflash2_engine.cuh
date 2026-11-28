@@ -57,14 +57,50 @@ struct CublasApi {
 
   void load() {
     if (lib) return;
-    const char* paths[] = {
-        "/home/ai/strata-sm70-20260930/cuda129-strata-v1/toolkit/lib64/libcublas.so.12",
-        "libcublas.so.12",
-        "libcublas.so",
+    auto try_open = [&](const char* path) -> bool {
+      if (!path || !*path) return false;
+      lib = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+      return lib != nullptr;
     };
-    for (const char* p : paths) {
-      lib = dlopen(p, RTLD_LAZY | RTLD_LOCAL);
-      if (lib) break;
+    if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
+      static constexpr const char* kNames[] = {
+          "libcublas.so.12",
+          "libcublas.so.13",
+          "libcublas.so",
+          "/usr/local/cuda/lib64/libcublas.so.12",
+          "/usr/local/cuda/lib64/libcublas.so.13",
+          "/usr/local/cuda/lib64/libcublas.so",
+      };
+      for (const char* path : kNames) {
+        if (try_open(path)) break;
+      }
+      if (!lib) {
+        for (const char* env_k : {"CUDA_HOME", "CUDA_PATH", "CUDAToolkit_ROOT"}) {
+          const char* base = std::getenv(env_k);
+          if (!base || !*base) continue;
+          for (const char* sub : {"/lib64/libcublas.so.12", "/lib/libcublas.so.12",
+                                  "/lib64/libcublas.so.13", "/lib/libcublas.so.13",
+                                  "/lib64/libcublas.so", "/lib/libcublas.so"}) {
+            if (try_open((std::string(base) + sub).c_str())) break;
+          }
+          if (lib) break;
+        }
+      }
+#if defined(__linux__)
+      if (!lib) {
+        Dl_info dli{};
+        if (dladdr(reinterpret_cast<const void*>(&cudaGetDevice), &dli) && dli.dli_fname) {
+          std::string dir(dli.dli_fname);
+          const auto slash = dir.rfind('/');
+          if (slash != std::string::npos) {
+            dir.resize(slash);
+            for (const char* suf : {"/libcublas.so.12", "/libcublas.so.13", "/libcublas.so"}) {
+              if (try_open((dir + suf).c_str())) break;
+            }
+          }
+        }
+      }
+#endif
     }
     if (!lib) throw std::runtime_error(std::string("dflash2: failed to dlopen libcublas: ") + (dlerror() ? dlerror() : "unknown"));
     create_fn = reinterpret_cast<decltype(create_fn)>(dlsym(lib, "cublasCreate_v2"));
