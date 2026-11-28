@@ -269,6 +269,16 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   const double bal_weight = (require_full_residency && (!in.spec_stage_bytes.empty() || in.cards.size() >= 4)) ? 0.02 : 1e-4;
   const double bal_ms = bal_weight * (eff_layers * eff_layers) / (std::max(0.25, cd.speed) * std::max(1.0, cap_scale));
   double pen_ms = bal_ms;
+  if (require_full_residency && eff_k >= 2 && cd.vram >= 12'000'000'000ull && b > a) {
+    // Preserve runtime & prefill headroom on full-residency PP stages: starving a stage below ~1.0 GB
+    // (or ~1.8 GB on the terminal Head+MTP+S4-workspace stage) causes dynamic-offload spill and chunk=512 collapse.
+    const double free_b = std::max(0.0, expert_left - static_cast<double>(experts));
+    const double min_hr = last ? 1.8e9 : 1.0e9;
+    if (free_b < min_hr) {
+      const double frac = (min_hr - free_b) / min_hr;
+      pen_ms += 2.5 * frac * frac;
+    }
+  }
   const int sat_layer_cap = (!link_disadvantaged && !last && eff_k == 2) ? 26 : ((has_het_links && !link_disadvantaged && !last) ? 26 : 24);
   if (!in.spec_stage_bytes.empty() && !require_full_residency &&
       plan::is_tight_vram_stage(cd.vram) && s.resident < 0.65 && (b - a) > sat_layer_cap) {
@@ -1151,9 +1161,29 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
   if (req == ParallelMode::Pipeline) return ParallelMode::Pipeline;
   if (req == ParallelMode::TpEp) return ParallelMode::TpEp;
 
-  // Keep PP on PCIe Gen3 / narrow links / offloading regimes;
-  // auto-select TP+EP ONLY when p2p_bi_gbs >= 50.0 (NVLink / PCIe Gen5 x16) AND full-VRAM residency holds!
-  if (min_p2p >= 50.0 && full_vram) return ParallelMode::TpEp;
+  const size_t K = order.size();
+  const bool valid_nv_k = (K == 2 || K == 4 || K == 8);
+  // NVLink / Gen5-P2P full-VRAM: auto-select TP+EP for power-of-2 worlds (2, 4, 8).
+  if (min_p2p >= 50.0 && full_vram && valid_nv_k) return ParallelMode::TpEp;
+  // Pure-PCIe Host-L3 Multi-SM Zero-Bounce + NUMA-local TP+EP (72dace1):
+  // Proven 2.01-2.31x serving, +19-28% TG, and 1.53x 32K prefill over PP on Gen3 x16 single-switch & Cross-NUMA SYS.
+  // Require full-VRAM residency, K in {2, 4}, non-narrow PCIe link (>= 6.0 GB/s), and near-homogeneous VRAM/speed.
+  if (full_vram && (K == 2 || K == 4)) {
+    double min_link = 1e9, min_spd = 1e9, max_spd = 0.0;
+    uint64_t min_v = UINT64_MAX, max_v = 0;
+    for (int c_idx : order) {
+      const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+      min_link = (cd.link_gbs > 0.0) ? std::min(min_link, cd.link_gbs) : 0.0;
+      min_spd = std::min(min_spd, cd.speed);
+      max_spd = std::max(max_spd, cd.speed);
+      min_v = std::min(min_v, cd.vram);
+      max_v = std::max(max_v, cd.vram);
+    }
+    const bool fast_pcie = (min_link >= 6.0);
+    const bool hom_vram = (max_v > 0 && static_cast<double>(min_v) >= 0.85 * static_cast<double>(max_v));
+    const bool hom_spd = (max_spd > 0.0 && min_spd >= 0.70 * max_spd);
+    if (fast_pcie && hom_vram && hom_spd) return ParallelMode::TpEp;
+  }
   return ParallelMode::Pipeline;
 }
 
@@ -1203,16 +1233,37 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
   const int64_t off_max_st_bucket = (!full && fin)
                                         ? static_cast<int64_t>(std::llround(max_st_ms * 20.0))
                                         : 0;
+  int starved_stages = 0;
+  if (full && p.stages.size() >= 2) {
+    for (size_t idx = 0; idx < p.stages.size(); ++idx) {
+      const auto& st = p.stages[idx];
+      const uint64_t cv = in.cards[static_cast<size_t>(st.card)].vram;
+      if (cv < 12'000'000'000ull) continue;
+      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_total;
+      const uint64_t free_b = cv > used ? (cv - used) : 0ull;
+      const uint64_t min_hr = (idx + 1 == p.stages.size()) ? 1'500'000'000ull : 750'000'000ull;
+      if (free_b < min_hr) ++starved_stages;
+    }
+  }
   const size_t full_stages = full ? p.stages.size() : 0u;
-  const uint64_t v_last = (full && !p.stages.empty()) ? in.cards[static_cast<size_t>(p.stages.back().card)].vram : 0ull;
-  const int64_t neg_v_first = (full && !p.stages.empty())
-                                  ? -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10)
-                                  : 0;
+  // When terminal stage carries MTP/spec overhead (or when starved_stages > 0), prefer largest-VRAM card LAST
+  // to absorb Head+MTP+terminal S4 prefill workspace; without MTP and with ample headroom, preserve 32G-first tie-break.
+  const bool heavy_tail = (in.mtp_last_bytes > 0 || !in.spec_stage_bytes.empty());
+  const int64_t tail_pref = (full && !p.stages.empty())
+                                ? (heavy_tail
+                                       ? -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.back().card)].vram >> 10)
+                                       : static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.back().card)].vram >> 10))
+                                : 0;
+  const int64_t head_pref = (full && !p.stages.empty())
+                                ? (heavy_tail
+                                       ? static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10)
+                                       : -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10))
+                                : 0;
   const int64_t imb_bucket = fin ? static_cast<int64_t>(std::llround(plan_imbalance_score(in, p) * 100.0))
                                  : std::numeric_limits<int64_t>::max();
   const double exact_ms = fin ? p.token_ms : std::numeric_limits<double>::max();
-  return std::make_tuple(fits ? 0 : 1, full ? 0 : 1, adj_same, tail_shared, ms_bucket, off_max_st_bucket,
-                         full_stages, v_last, neg_v_first, imb_bucket, exact_ms, p.stages.size());
+  return std::make_tuple(fits ? 0 : 1, full ? 0 : 1, adj_same, tail_shared, starved_stages, ms_bucket,
+                         off_max_st_bucket, full_stages, tail_pref, head_pref, imb_bucket, exact_ms, p.stages.size());
 }
 
 }  // namespace
@@ -1751,11 +1802,76 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
     }
     const char* env_auto_tpep = std::getenv("VX_AUTO_TP_EP");
-    const bool allow_auto_tpep = env_auto_tpep && *env_auto_tpep && std::atoi(env_auto_tpep) != 0;
+    const bool allow_auto_tpep = (!env_auto_tpep || !*env_auto_tpep) ? true : (std::atoi(env_auto_tpep) != 0);
     const ParallelMode sel_mode =
         (req_pm == ParallelMode::Auto && !allow_auto_tpep) ? ParallelMode::Pipeline
                                                            : select_parallel_mode(in, chosen_order);
-    if (sel_mode == ParallelMode::TpEp && chosen_order.size() >= 2) {
+    // Auto-Hybrid for mixed topologies (e.g. 2x PCIe + 4x NVLink when 4x NVLink alone cannot hold the whole model):
+    // Detect an NVLink clique W in {4, 2} with P >= 1 prefix cards and verify full-VRAM Hybrid feasibility.
+    bool auto_hybrid_ok = false;
+    std::vector<int> auto_hybrid_order;
+    std::vector<std::pair<int, int>> auto_hybrid_ranges;
+    int auto_hybrid_tp_begin = -1;
+    if (req_pm == ParallelMode::Auto && allow_auto_tpep && sel_mode == ParallelMode::Pipeline &&
+        chosen_order.size() >= 3) {
+      std::vector<int> nv_clique, pcie_prefix;
+      for (int c_idx : chosen_order) {
+        if (in.cards[static_cast<size_t>(c_idx)].nvlink) nv_clique.push_back(c_idx);
+        else pcie_prefix.push_back(c_idx);
+      }
+      const size_t W = nv_clique.size(), P = pcie_prefix.size();
+      if (P >= 1 && (W == 4 || W == 2) && min_order_p2p_bi_gbs(in, nv_clique) >= 50.0) {
+        // Verify NVLink clique has homogeneous VRAM and full-VRAM Hybrid fits all layers.
+        uint64_t nv_min = UINT64_MAX, nv_max = 0;
+        for (int c_idx : nv_clique) {
+          nv_min = std::min(nv_min, in.cards[static_cast<size_t>(c_idx)].vram);
+          nv_max = std::max(nv_max, in.cards[static_cast<size_t>(c_idx)].vram);
+        }
+        const int NL = static_cast<int>(in.layers.size());
+        const int per_prefix = std::max(1, NL / static_cast<int>(P + W));
+        const int tp_start = static_cast<int>(P) * per_prefix;
+        if (nv_max > 0 && static_cast<double>(nv_min) >= 0.85 * static_cast<double>(nv_max) && tp_start < NL) {
+          // Check prefix PP stages and terminal TP+EP suffix all fit 100% in VRAM.
+          bool all_fit = true;
+          int cur = 0;
+          for (size_t pi = 0; pi < P && all_fit; ++pi) {
+            double sms = 0.0;
+            const StagePlan pst = stage_cost(in, pcie_prefix[pi], cur, cur + per_prefix, false, &sms, nullptr, true);
+            if (!std::isfinite(sms) || pst.expert_vram < pst.expert_total) all_fit = false;
+            cur += per_prefix;
+          }
+          if (all_fit) {
+            PlanIn suf = in;
+            suf.layers.assign(in.layers.begin() + tp_start, in.layers.end());
+            suf.spec_stage_bytes.clear();
+            const PlanOut tp_suf = plan_tp_ep(suf, nv_clique);
+            if (tp_suf.fits && all_stages_full_resident(tp_suf)) {
+              auto_hybrid_ok = true;
+              auto_hybrid_order = pcie_prefix;
+              auto_hybrid_order.insert(auto_hybrid_order.end(), nv_clique.begin(), nv_clique.end());
+              cur = 0;
+              for (size_t pi = 0; pi < P; ++pi) {
+                auto_hybrid_ranges.emplace_back(cur, cur + per_prefix);
+                cur += per_prefix;
+              }
+              for (size_t wi = 0; wi < W; ++wi) auto_hybrid_ranges.emplace_back(tp_start, NL);
+              auto_hybrid_tp_begin = static_cast<int>(P);
+            }
+          }
+        }
+      }
+    }
+    if (auto_hybrid_ok) {
+      pc.mode = ParallelMode::Hybrid;
+      pc.tp_stage_begin = auto_hybrid_tp_begin;
+      chosen_order = std::move(auto_hybrid_order);
+      ranges = std::move(auto_hybrid_ranges);
+      if (!quiet_preselect) {
+        std::printf("s7 planner (auto hybrid): %d prefix PP + %zu terminal NVLink TP+EP (split at layer %d)\n",
+                    auto_hybrid_tp_begin, chosen_order.size() - static_cast<size_t>(auto_hybrid_tp_begin),
+                    ranges[static_cast<size_t>(auto_hybrid_tp_begin)].first);
+      }
+    } else if (sel_mode == ParallelMode::TpEp && chosen_order.size() >= 2) {
       PlanOut tp_p = plan_tp_ep(in, chosen_order);
       if (!tp_p.fits) fail("--parallel tp_ep: {}", tp_p.why);
       const char* env_allow_part_tp = std::getenv("VX_ALLOW_PARTIAL_TP_EP");

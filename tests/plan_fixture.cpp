@@ -1887,8 +1887,27 @@ int main(int argc, char** argv) {
             "PASS 24: plan_tp_ep on 2x80 GiB must replicate [0,48) dense layers and hold 100% sharded experts in VRAM");
 
       const auto pin_pcie_80 = make_plan_in(2, 80ULL << 30, 12.0, false);
-      check(vx::multi::select_parallel_mode(pin_pcie_80, {0, 1}) == vx::multi::ParallelMode::Pipeline,
-            "PASS 24: PCIe Gen3 (12 GB/s < 50 GB/s) must keep ParallelMode::Pipeline even with 80 GiB VRAM");
+      check(vx::multi::select_parallel_mode(pin_pcie_80, {0, 1}) == vx::multi::ParallelMode::TpEp,
+            "PASS 24: Full-VRAM Pure-PCIe Gen3 x16 (12.4 GB/s >= 6.0, K=2) must auto-select Host-L3 ParallelMode::TpEp");
+
+      auto pin_pcie_x4_80 = make_plan_in(2, 80ULL << 30, 0.0, false);
+      for (auto& c : pin_pcie_x4_80.cards) c.link_gbs = 3.2;
+      check(vx::multi::select_parallel_mode(pin_pcie_x4_80, {0, 1}) == vx::multi::ParallelMode::Pipeline,
+            "PASS 24: Narrow PCIe x4 (3.2 GB/s < 6.0 GB/s) must keep ParallelMode::Pipeline even with 80 GiB VRAM");
+
+      auto pin_epyc2 = make_plan_in(3, 16ULL << 30, 0.0, false);
+      pin_epyc2.cards[0].vram = 16928342016ULL;
+      pin_epyc2.cards[1].vram = 16928342016ULL;
+      pin_epyc2.cards[2].vram = 34072559616ULL;
+      pin_epyc2.mtp_last_bytes = 1'458'256'640ULL;
+      pin_epyc2.requests = 1;
+      pin_epyc2.context = 2048;
+      check(vx::multi::select_parallel_mode(pin_epyc2, {0, 1, 2}) == vx::multi::ParallelMode::Pipeline,
+            "PASS 24: 3-card asymmetric PCIe (16+16+32 GB) must keep ParallelMode::Pipeline");
+      const auto epyc2_cands = vx::multi::plan_candidates(pin_epyc2, 1);
+      check(!epyc2_cands.empty() && epyc2_cands.front().fits && epyc2_cands.front().stages.size() == 3 &&
+                epyc2_cands.front().stages.back().card == 2,
+            "PASS 24: Asymmetric 16+16+32 GB PP-3 must place 32 GB card LAST (Head+MTP+terminal workspace)");
 
       const auto pin_nvlink_16 = make_plan_in(2, 16ULL << 30, 300.0, true);
       check(vx::multi::select_parallel_mode(pin_nvlink_16, {0, 1}) == vx::multi::ParallelMode::Pipeline,
