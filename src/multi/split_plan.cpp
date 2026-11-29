@@ -1230,10 +1230,27 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
   }
   double max_st_ms = 0.0;
   for (const auto& st : p.stages) max_st_ms = std::max(max_st_ms, st.dense_ms + st.miss_ms);
+  const bool heavy_tail = (in.mtp_last_bytes > 0 || !in.spec_stage_bytes.empty());
+  // In L1 pipelined speculative decoding (heavy_tail == true, K >= 2), ~65% of windows end with a doomed
+  // overlapped successor: any earlier stage slower than the terminal stage triggers deferred undos and a
+  // settle stall of max(0, max_{k < K-1} T_k - T_{K-1}) before the fresh window enters the pipeline.
+  // Rank candidates by effective L1 cadence (p.token_ms + 0.65 * settle_stall_ms) while keeping
+  // PlanOut::token_ms untouched as pure serial sum_stage_ms + sum_hop_ms.
+  double settle_stall_ms = 0.0;
+  if (fin && heavy_tail && p.stages.size() >= 2) {
+    double prefix_max_ms = 0.0;
+    for (size_t k = 0; k + 1 < p.stages.size(); ++k) {
+      prefix_max_ms = std::max(prefix_max_ms, p.stages[k].dense_ms + p.stages[k].miss_ms);
+    }
+    const double last_ms = p.stages.back().dense_ms + p.stages.back().miss_ms;
+    settle_stall_ms = std::max(0.0, prefix_max_ms - last_ms);
+  }
+  const double rank_ms = fin ? (p.token_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
+  const double off_rank_st_ms = fin ? (max_st_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
   const int64_t ms_bucket = !fin ? std::numeric_limits<int64_t>::max()
-                                 : static_cast<int64_t>(std::llround(p.token_ms * 4.0));
+                                 : static_cast<int64_t>(std::llround(rank_ms * 4.0));
   const int64_t off_max_st_bucket = (!full && fin)
-                                        ? static_cast<int64_t>(std::llround(max_st_ms * 20.0))
+                                        ? static_cast<int64_t>(std::llround(off_rank_st_ms * 20.0))
                                         : 0;
   int starved_stages = 0;
   if (full && p.stages.size() >= 2) {
@@ -1248,22 +1265,22 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
     }
   }
   const size_t full_stages = full ? p.stages.size() : 0u;
-  // When terminal stage carries MTP/spec overhead (or when starved_stages > 0), prefer largest-VRAM card LAST
-  // to absorb Head+MTP+terminal S4 prefill workspace; without MTP and with ample headroom, preserve 32G-first tie-break.
-  const bool heavy_tail = (in.mtp_last_bytes > 0 || !in.spec_stage_bytes.empty());
-  const int64_t tail_pref = (full && !p.stages.empty())
+  // When terminal stage carries MTP/spec overhead, prefer largest-VRAM card LAST (both full-VRAM and
+  // offloading) to absorb Head+MTP+terminal S4 workspace and eliminate front-stage L1 settle stalls;
+  // without MTP and with ample headroom, preserve 32G-first tie-break.
+  const int64_t tail_pref = (!p.stages.empty() && (full || heavy_tail))
                                 ? (heavy_tail
                                        ? -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.back().card)].vram >> 10)
                                        : static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.back().card)].vram >> 10))
                                 : 0;
-  const int64_t head_pref = (full && !p.stages.empty())
+  const int64_t head_pref = (!p.stages.empty() && (full || heavy_tail))
                                 ? (heavy_tail
                                        ? static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10)
                                        : -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10))
                                 : 0;
   const int64_t imb_bucket = fin ? static_cast<int64_t>(std::llround(plan_imbalance_score(in, p) * 100.0))
                                  : std::numeric_limits<int64_t>::max();
-  const double exact_ms = fin ? p.token_ms : std::numeric_limits<double>::max();
+  const double exact_ms = rank_ms;
   return std::make_tuple(fits ? 0 : 1, full ? 0 : 1, adj_same, tail_shared, starved_stages, ms_bucket,
                          off_max_st_bucket, full_stages, tail_pref, head_pref, imb_bucket, exact_ms, p.stages.size());
 }
@@ -1373,6 +1390,18 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
       return in.cards[static_cast<size_t>(a)].vram > in.cards[static_cast<size_t>(b)].vram;
     });
 
+    // Order C4: non-lead sockets first, lead socket last, VRAM ascending within each socket (<=1 cross-socket hop, largest VRAM last)
+    std::vector<int> ord_pkg_vram_asc = ord_pci;
+    std::stable_sort(ord_pkg_vram_asc.begin(), ord_pkg_vram_asc.end(), [&](int a, int b) {
+      const int pa = pkg_of_card(a), pb = pkg_of_card(b);
+      if (pa != pb) {
+        if (pa == lead_pkg) return false;
+        if (pb == lead_pkg) return true;
+        return pa < pb;
+      }
+      return in.cards[static_cast<size_t>(a)].vram < in.cards[static_cast<size_t>(b)].vram;
+    });
+
     // Order D: effective PCIe link bandwidth ascending (accounts for PLX shared upstream cap)
     auto eff_link = [](const CardIn& c) {
       return (c.upstream_group >= 0 && c.upstream_cap_gbs > 0.0)
@@ -1393,7 +1422,7 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
       if (std::find(unique_orders.begin(), unique_orders.end(), o) == unique_orders.end())
         unique_orders.push_back(o);
     };
-    for (auto& cand_ord : {ord_pci, ord_speed, ord_vram, ord_vram_desc, ord_pkg_vram_desc, ord_link}) add_ord(cand_ord);
+    for (auto& cand_ord : {ord_pci, ord_speed, ord_vram, ord_vram_desc, ord_pkg_vram_desc, ord_pkg_vram_asc, ord_link}) add_ord(cand_ord);
     if (base_order.size() <= 3) {
       std::vector<int> perm = base_order;
       std::sort(perm.begin(), perm.end());
@@ -1935,6 +1964,16 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         }
         return in.cards[static_cast<size_t>(a)].vram > in.cards[static_cast<size_t>(b)].vram;
       });
+      std::vector<int> ord_pkg_vram_asc = chosen_order;
+      std::stable_sort(ord_pkg_vram_asc.begin(), ord_pkg_vram_asc.end(), [&](int a, int b) {
+        const int pa = pkg_of_card(a), pb = pkg_of_card(b);
+        if (pa != pb) {
+          if (pa == lead_pkg) return false;
+          if (pb == lead_pkg) return true;
+          return pa < pb;
+        }
+        return in.cards[static_cast<size_t>(a)].vram < in.cards[static_cast<size_t>(b)].vram;
+      });
       auto interleave_by_device = [&](const std::vector<int>& base_ord) {
         std::map<int, int> seen;
         std::vector<std::vector<int>> passes;
@@ -1973,7 +2012,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         return unified_plan_sort_key(in, cand, &dev_share_cnt) < unified_plan_sort_key(in, cur, &dev_share_cnt);
       };
       p = plan_split(in, chosen_order);
-      for (const auto& cand_ord : {ord_vram_asc, ord_vram_desc, ord_pkg_vram_desc, ord_interleaved_desc, ord_interleaved_asc, ord_interleaved_tail}) {
+      for (const auto& cand_ord : {ord_vram_asc, ord_vram_desc, ord_pkg_vram_desc, ord_pkg_vram_asc, ord_interleaved_desc, ord_interleaved_asc, ord_interleaved_tail}) {
         if (cand_ord == chosen_order) continue;
         PlanOut pcand = plan_split(in, cand_ord);
         if (better_explicit(pcand, p)) p = std::move(pcand);

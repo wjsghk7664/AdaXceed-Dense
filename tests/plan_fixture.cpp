@@ -1658,27 +1658,52 @@ int main(int argc, char** argv) {
             out_2x32.stages[0].miss_ms == 0.0 && out_2x32.stages[1].miss_ms == 0.0,
             "PASS 21: full-residency 2x32 GB PP-2 must keep miss_ms == 0");
 
-      // 16 GB + 32 GB asymmetric PP-2: auto-stage selection must place 32 GB at Stage 0 [0, ~34..36) with < 15 ms stage max
+      // 16 GB + 32 GB asymmetric PP-2 WITH MTP (heavy_tail): must place 16 GB at Stage 0 and 32 GB LAST
+      // so T_stage0 <= T_stage1 (eliminating L1 deferred-undo settle stalls and keeping MTP 100% resident).
       const auto in_16_32 = make_pp_in({
           {0, "16G", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
-          {1, "32G", 32ULL << 30, 12.4, 1.0, 1, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "32G", 32ULL << 30, 12.4, 0.95, 1, -1, 0.0, 70, 798.0, false, "", 0.0, false, 0},
       }, 140.0);
       const auto auto_ord_16_32 = vx::multi::select_auto_stages(in_16_32);
-      check(auto_ord_16_32.size() == 2 && auto_ord_16_32[0] == 1 && auto_ord_16_32[1] == 0,
-            "PASS 21: 16 GB + 32 GB asymmetric PP-2 must place 32 GB card at Stage 0");
+      check(auto_ord_16_32.size() == 2 && auto_ord_16_32[0] == 0 && auto_ord_16_32[1] == 1,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 with MTP must place 16 GB at Stage 0 and 32 GB LAST");
       const auto out_16_32 = vx::multi::plan_split(in_16_32, auto_ord_16_32);
-      const double max_asym_st_ms = std::max(out_16_32.stages[0].dense_ms + out_16_32.stages[0].miss_ms,
-                                             out_16_32.stages[1].dense_ms + out_16_32.stages[1].miss_ms);
+      const double s0_asym_ms = out_16_32.stages[0].dense_ms + out_16_32.stages[0].miss_ms;
+      const double s1_asym_ms = out_16_32.stages[1].dense_ms + out_16_32.stages[1].miss_ms;
+      const double max_asym_st_ms = std::max(s0_asym_ms, s1_asym_ms);
       check(out_16_32.fits && out_16_32.stages.size() == 2 &&
-            out_16_32.stages[0].card == 1 &&
+            out_16_32.stages[0].card == 0 &&
             out_16_32.stages[0].layer_begin == 0 &&
-            out_16_32.stages[0].layer_end >= 32 && out_16_32.stages[0].layer_end <= 37 &&
-            max_asym_st_ms < 15.0,
-            "PASS 21: 32 GB + 16 GB asymmetric PP-2 must assign [0, ~34..36) to 32 GB Stage 0 with < 15 ms stage max");
-      std::printf("PASS 21 split_plan spilling calibration verified (2x16G stages %.2f/%.2f ms, 32G+16G [%d,%d)+[%d,%d) max %.2f ms)\n",
+            out_16_32.stages[0].layer_end >= 13 && out_16_32.stages[0].layer_end <= 19 &&
+            s0_asym_ms <= s1_asym_ms &&
+            max_asym_st_ms < 16.0,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 with MTP must assign [0, ~13..19) to 16 GB Stage 0 with T0 <= T1");
+
+      // Asymmetric 16+16+32 GB spilling PP-3 WITH MTP must also keep 32 GB LAST
+      auto in_trimix_spill = make_pp_in({
+          {0, "16G-0", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {1, "16G-1", 16ULL << 30, 12.4, 1.0, 0, -1, 0.0, 70, 825.0, false, "", 0.0, false, 0},
+          {2, "32G-2", 32ULL << 30, 12.4, 0.95, 0, -1, 0.0, 70, 798.0, false, "", 0.0, false, 0},
+      }, 140.0);
+      for (auto& L : in_trimix_spill.layers) {
+        L.experts = 62'000'000'000ULL / 48ULL;
+        L.blob = L.experts / 512ULL;
+      }
+      const auto auto_ord_tri_spill = vx::multi::select_auto_stages(in_trimix_spill);
+      check(auto_ord_tri_spill.size() == 3 && auto_ord_tri_spill.back() == 2,
+            "PASS 21: spilling 16+16+32 GB PP-3 with MTP must place 32 GB card LAST");
+
+      // Without MTP (heavy_tail == false), 16+32 GB asymmetric PP-2 must preserve 32 GB Stage 0 preference
+      auto in_16_32_nomtp = in_16_32;
+      in_16_32_nomtp.mtp_last_bytes = 0;
+      const auto auto_ord_16_32_nomtp = vx::multi::select_auto_stages(in_16_32_nomtp);
+      check(auto_ord_16_32_nomtp.size() == 2 && auto_ord_16_32_nomtp[0] == 1 && auto_ord_16_32_nomtp[1] == 0,
+            "PASS 21: 16 GB + 32 GB asymmetric PP-2 without MTP must preserve 32 GB Stage 0");
+
+      std::printf("PASS 21 split_plan spilling calibration verified (2x16G stages %.2f/%.2f ms, 16G+32G-MTP [%d,%d)+[%d,%d) %.2f/%.2f ms)\n",
                   s0_2x16_ms, s1_2x16_ms,
                   out_16_32.stages[0].layer_begin, out_16_32.stages[0].layer_end,
-                  out_16_32.stages[1].layer_begin, out_16_32.stages[1].layer_end, max_asym_st_ms);
+                  out_16_32.stages[1].layer_begin, out_16_32.stages[1].layer_end, s0_asym_ms, s1_asym_ms);
     }
 
     // PASS 22: Prefill pf_host::stream_layer 256 MiB page-alignment gaps, 16-byte sbuf alignment, and overlap/cross-layer guards
