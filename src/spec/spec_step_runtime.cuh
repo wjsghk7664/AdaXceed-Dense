@@ -2155,6 +2155,278 @@
            std::find(sel.disable.begin(), sel.disable.end(), "*") != sel.disable.end();
   }
 
+  void pp_verify_launch(int lane, const std::vector<VerifyItem>& items) {
+    if (lane < 0 || lane > 1) fail("pp-lane: invalid lane {}", lane);
+    if (!pp_lanes_available()) fail("pp-lane: unavailable on this engine");
+    PpLaneRec& L = pp_lane[lane];
+    PpLaneRec& O = pp_lane[1 - lane];
+    if (L.active) fail("pp-lane: lane {} already active", lane);
+    if (pw_overlap()) pw_require_idle();
+    if (static_cast<int>(items.size()) > nreq_grid())
+      fail_resource(items.back().req, "spec: {} requests in a window, the limit is {}", items.size(), nreq_grid());
+    for (size_t a = 0; a < items.size(); ++a)
+      for (size_t b = a + 1; b < items.size(); ++b)
+        if (items[a].req == items[b].req) fail("spec: request {} twice in one window", items[a].req);
+    for (const auto& item : items) {
+      if (item.allow_pruning) fail_request(item.req, "spec: pipeline Tree requires allow_pruning=false");
+      if (O.active) {
+        for (int oreq : O.reqs)
+          if (oreq == item.req) fail("pp-lane: request {} already in flight on peer lane", item.req);
+      }
+      const float eff_rr = item.relax_r >= 0.f ? item.relax_r : (item.cfg ? item.cfg->relax_r : 0.f);
+      const bool any_rel = eff_rr > 0.f || (item.cfg && item.cfg->relaxed());
+      if (any_rel) {
+        if (E && (sel_is_disabled(E->cfg.sel, "relax") || sel_is_disabled(E->cfg.sel, "spec_relax")))
+          fail_request(item.req, "spec: relaxed acceptance is disabled");
+        if (item.cfg && (item.cfg->grammar != nullptr || !item.cfg->greedy()))
+          fail_request(item.req, "spec: relaxed acceptance requires unshaped greedy sampling without grammar");
+        if (E) E->record_lossy("relax");
+      }
+    }
+    L = {};
+    L.t_start = std::chrono::steady_clock::now();
+    L.items_copy = items;
+    L.row_of.assign(items.size(), {});
+    L.reqs.reserve(items.size());
+    for (const auto& vi : items) L.reqs.push_back(vi.req);
+    std::vector<WRow> rows;
+    std::vector<WReq> wr;
+    int save_next = 0;
+    const int slot_base = lane * Rm;
+    for (size_t it = 0; it < items.size(); ++it) {
+      const VerifyItem& vi = items[it];
+      const DraftTree& t = *vi.tree;
+      SReq& q = rq(vi.req);
+      if (t.root_pos != q.pos) fail_request(vi.req, "spec: tree rooted at {} for a request at {}", t.root_pos, q.pos);
+      const auto order = t.dfs_order();
+      const int first = static_cast<int>(rows.size());
+      if (first + static_cast<int>(order.size()) > Rw)
+        fail_resource(vi.req, "spec: {} window rows over the limit {} (the trees' live nodes and roots together)",
+                      first + order.size(), Rw);
+      L.row_of[it].assign(t.nodes.size(), -1);
+      for (size_t k = 0; k < order.size(); ++k) L.row_of[it][static_cast<size_t>(order[k])] = first + static_cast<int>(k);
+      for (size_t k = 0; k < order.size(); ++k) {
+        const int32_t v = order[k];
+        const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
+        WRow w;
+        w.req = vi.req;
+        w.pos = q.pos + nv.depth;
+        w.parent = v == 0 ? -1 : L.row_of[it][static_cast<size_t>(nv.parent)];
+        w.token = nv.token;
+        w.cert = v == 0;
+        w.want = true;
+        w.base = q.pos;
+        std::vector<int32_t> path;
+        for (int a = v; a >= 0; a = a == 0 ? -1 : t.nodes[static_cast<size_t>(a)].parent) path.push_back(a);
+        std::reverse(path.begin(), path.end());
+        for (int32_t a : path) w.anc.push_back(L.row_of[it][static_cast<size_t>(a)]);
+        const auto tok = [&](int p) {
+          return p < q.pos ? tok_at(q, p) : t.nodes[static_cast<size_t>(path[static_cast<size_t>(p - q.pos)])].token;
+        };
+        w.ngram = ngram_of(w.pos, tok);
+        if (v != 0) {
+          w.slot = slot_base + first + static_cast<int>(k);
+          int live_children = 0;
+          for (int32_t c : nv.children) live_children += t.nodes[static_cast<size_t>(c)].pruned ? 0 : 1;
+          if (live_children >= 2) {
+            if (save_next >= sc.max_save)
+              fail_resource(vi.req, "spec: more than {} branch points in a window (SpecConfig::max_save)", sc.max_save);
+            w.save = save_next++;
+          }
+        }
+        rows.push_back(std::move(w));
+        L.rows.push_back({static_cast<int>(it), v});
+      }
+      wr.push_back({first, static_cast<int>(order.size()), 1, vi.req});
+    }
+    L.n_rows = static_cast<int>(rows.size());
+    L.R = bucket_for(buckets, L.n_rows);
+    L.w.kind = gpu::WindowKind::Tree;
+    L.w.rows.reserve(rows.size());
+    L.tree.rows.reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const auto& r = rows[i];
+      const int base = rq(r.req).base_req;
+      L.w.rows.push_back({base, r.pos, static_cast<int>(i), r.parent, r.token,
+                          (r.cert ? exec::kRowCommit : 0u) | ((!vx_s7_opt_on() && r.want) ? exec::kRowLogits : 0u)});
+      L.tree.rows.push_back({r.base, r.slot, r.save, r.anc});
+    }
+    for (const auto& r : wr) L.tree.requests.push_back({r.first, r.count, r.n_certain, rq(r.req).base_req});
+    L.ws = L.w;
+    for (auto& r : L.ws.rows) r.flags &= ~(exec::kRowLogits | exec::kRowHyper);
+    L.w.track_data = &L.tree;
+    L.ws.track_data = &L.tree;
+    if (ple_ahead_on() && ple_engine()) {
+      std::vector<int64_t> ids;
+      for (const auto& r : rows) ple_row_ids(r.ngram, ids);
+      if (!ids.empty()) ple_prefetch_all(ids.data(), static_cast<int>(ids.size()));
+    }
+    L.active = true;
+    try {
+      // Overlap protocol:
+      // - If peer lane O is already staged at prefix end, release O onto Stage N-1 AND launch L onto Stages 0..N-2 in parallel!
+      // - If peer lane O is not active (ramp-up), launch L onto Stages 0..N-2 now and leave Stage N-1 idle for O's draft().
+      if (O.active && !O.begun_last) {
+        pp_end_prefix(O);
+        last_rows = O.rows;
+        last_row_of = O.row_of;
+        last_reqs = O.reqs;
+        l3_prebuild_tests(O.items_copy, O.R);
+        pp_begin_last(O);
+      }
+      pp_begin_prefix(L);
+    } catch (...) {
+      pp_abort_lanes();
+      throw;
+    }
+  }
+
+  VerifyOut pp_verify_finish(int lane, const std::vector<VerifyItem>& items) {
+    if (lane < 0 || lane > 1) fail("pp-lane: invalid lane {}", lane);
+    PpLaneRec& L = pp_lane[lane];
+    if (!L.active) fail("pp-lane: finish on inactive lane {}", lane);
+    const size_t N = pipeline->n_stages();
+    try {
+      if (!L.begun_last) {
+        pp_end_prefix(L);
+        last_rows = L.rows;
+        last_row_of = L.row_of;
+        last_reqs = L.reqs;
+        l3_prebuild_tests(items, L.R);
+        pp_begin_last(L);
+      }
+      gpu::Engine& el = pipeline->stage(N - 1);
+      VX_CK(cudaSetDevice(el.device()));
+      L.out_last = {};
+      el.end_run(L.w, L.out_last, false);
+    } catch (...) {
+      pp_abort_lanes();
+      throw;
+    }
+    VX_CK(cudaSetDevice(prepared_device));
+    last_rows = L.rows;
+    last_row_of = L.row_of;
+    last_reqs = L.reqs;
+    main_last_R = L.R;
+    main_logits_deferred = false;
+    if (L.out_last.next.size() != static_cast<size_t>(L.n_rows)) fail("spec: incomplete pipeline output (pp-lane)");
+    std::copy(L.out_last.next.begin(), L.out_last.next.end(), h_out);
+    std::fill(h_pruned, h_pruned + L.R, 0);
+    VerifyOut vo;
+    vo.rows = L.n_rows;
+    vo.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - L.t_start).count();
+    const auto t_post = std::chrono::steady_clock::now();
+    size_t sb = 0;
+    const auto before = stats_valid ? stats_after : read_stats(&sb);
+    const auto after = read_stats(&sb);
+    stats_after = after;
+    stats_valid = true;
+    vo.d2h_bytes = 2 * sizeof(int32_t) * static_cast<size_t>(L.R) + sb;
+    vo.misses = after.misses >= before.misses ? (after.misses - before.misses) : 0;
+    vo.miss_bytes = after.miss_bytes >= before.miss_bytes ? (after.miss_bytes - before.miss_bytes) : 0;
+    vo.overflow = after.overflow >= before.overflow ? (after.overflow - before.overflow) : 0;
+    vo.pruned_rows = 0;
+    vo.cells = after.cells >= before.cells ? (after.cells - before.cells) : 0;
+    wstats.windows++;
+    wstats.rows += L.n_rows;
+    wstats.ms += vo.ms;
+    wstats.misses += vo.misses;
+    wstats.miss_bytes += vo.miss_bytes;
+    wstats.overflow += vo.overflow;
+    wstats.cells += vo.cells;
+    vo.nodes.assign(items.size(), {});
+    for (size_t it = 0; it < items.size(); ++it) vo.nodes[it].assign(items[it].tree->nodes.size(), {});
+    for (int r = 0; r < L.n_rows; ++r) {
+      const VRow& vr = L.rows[static_cast<size_t>(r)];
+      RowOut& o = vo.nodes[static_cast<size_t>(vr.item)][static_cast<size_t>(vr.node)];
+      o.argmax = h_out[r];
+      o.pruned = false;
+      if (items[static_cast<size_t>(vr.item)].want_logits) {
+        ensure_main_logits();
+        o.logits.resize(static_cast<size_t>(D.vocab));
+        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab,
+                         cudaMemcpyDeviceToHost));
+        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
+      }
+    }
+    if (dsamp) device_walk(items, vo);
+    if (l3_htests) l3_htests->n = 0;
+    l3_graph_ready = false;
+    vo.post_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post).count();
+    return vo;
+  }
+
+  void pp_commit_lane(int lane, const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths,
+                      const std::vector<int32_t>& finals, bool more = false) {
+    (void)more;
+    if (lane < 0 || lane > 1) fail("pp-lane: invalid lane {}", lane);
+    PpLaneRec& L = pp_lane[lane];
+    PpLaneRec& O = pp_lane[1 - lane];
+    if (!L.active) fail("pp-lane: commit on inactive lane {}", lane);
+    if (items.size() != L.row_of.size() || paths.size() != items.size() || finals.size() != items.size())
+      fail("pp-lane: commit mismatch for lane {}", lane);
+    for (size_t it = 0; it < items.size(); ++it) {
+      if (it >= L.reqs.size() || items[it].req != L.reqs[it]) fail("pp-lane: commit item {} mismatch", it);
+      const DraftTree& t = *items[it].tree;
+      int32_t prev = 0;
+      for (int32_t v : paths[it]) {
+        if (v <= 0 || v >= static_cast<int32_t>(t.nodes.size()) || t.nodes[static_cast<size_t>(v)].parent != prev)
+          fail("pp-lane: commit path of request {} invalid (node {})", items[it].req, v);
+        prev = v;
+      }
+      if (finals[it] < 0 || finals[it] >= D.vocab)
+        fail_request(items[it].req, "spec: final token {} outside the vocabulary", finals[it]);
+      if (rq(items[it].req).pos + static_cast<int>(paths[it].size()) >= E->cfg.max_context)
+        fail_request(items[it].req, "spec: commit of request {} would pass the context ({} + {} >= {})", items[it].req,
+                     rq(items[it].req).pos, paths[it].size(), E->cfg.max_context);
+    }
+    try {
+      // Drain peer lane's prefix stages before committing L on stages 0..N-2 (O ran in parallel with L on Stage N-1).
+      if (O.active) pp_end_prefix(O);
+      last_rows = L.rows;
+      last_row_of = L.row_of;
+      last_reqs = L.reqs;
+      const size_t N = pipeline->n_stages();
+      // Restore L's attached window descriptors on prefix stages 0..N-2 (O overwrote them during its prefix pass).
+      // Stage N-1 already holds L's attached_rows, attached_tree, and E->hyper.
+      for (size_t k = 0; k + 1 < N; ++k) {
+        Impl* stg = controller_stages[k];
+        stg->attached_rows = L.ws.rows;
+        stg->attached_tree = L.tree;
+        stg->attached_window_live = true;
+        stg->attached_window_done = true;
+      }
+      std::vector<internal::AcceptedPath> accepted;
+      accepted.reserve(items.size());
+      for (size_t i = 0; i < items.size(); ++i) {
+        internal::AcceptedPath p;
+        p.base_req = rq(items[i].req).base_req;
+        p.next_token = finals[i];
+        p.rows.push_back(L.row_of[i][0]);
+        for (int node : paths[i]) {
+          const int row = L.row_of[i].at(static_cast<size_t>(node));
+          if (row < 0) fail("pp-lane: accepted node absent from window");
+          p.rows.push_back(row);
+        }
+        accepted.push_back(std::move(p));
+      }
+      if (vx_s7_opt_on()) {
+        for (auto* stage : controller_stages) {
+          if (stage && stage->E && stage->s3) stage->s3->flush_deferred();
+        }
+      }
+      commit_pipeline(accepted, /*pass0=*/false);
+      L = {};
+      if (!O.active) {
+        for (size_t k = 0; k < N; ++k) multi::set_stage_wavefront(pipeline->stage(k), false);
+      }
+      VX_CK(cudaSetDevice(prepared_device));
+    } catch (...) {
+      pp_abort_lanes();
+      throw;
+    }
+  }
+
   VerifyOut verify(const std::vector<VerifyItem>& items) {
     // Check request count and duplicates at the entry, rows against the window limit below, both before any host
     // table (gain / subtree / last_row_of) is written
@@ -3800,7 +4072,7 @@ std::string SpecEngine::report() const { impl_->require_open();
   return s;
 }
 int SpecEngine::open_request() { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->open_request(); }
-bool SpecEngine::has_inflight_overlap() const { return impl_ && impl_->pw_has_inflight(); }
+bool SpecEngine::has_inflight_overlap() const { return impl_ && (impl_->pw_has_inflight() || impl_->pp_has_inflight()); }
 void SpecEngine::suppress_next_overlap() {
   if (!impl_) return;
   impl_->require_open();
@@ -3810,6 +4082,9 @@ void SpecEngine::abort_inflight_overlap() {
   if (!impl_) return;
   impl_->require_open();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  if (pipeline_ && impl_->pp_has_inflight()) {
+    impl_->pp_abort_lanes();
+  }
   if (pipeline_ && impl_->pw_has_inflight()) {
     impl_->pw_abort_inflight();
   }
@@ -3905,6 +4180,28 @@ void SpecEngine::commit(const std::vector<VerifyItem>& items, const std::vector<
                         const std::vector<int32_t>& finals, bool more) { impl_->require_open();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   impl_->commit(items, paths, finals, more);
+}
+bool SpecEngine::pp_lanes_available() const {
+  return impl_ && impl_->pp_lanes_available();
+}
+void SpecEngine::pp_verify_launch(int lane, const std::vector<VerifyItem>& items) {
+  impl_->require_open();
+  VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  impl_->pp_verify_launch(lane, items);
+}
+VerifyOut SpecEngine::pp_verify_finish(int lane, const std::vector<VerifyItem>& items) {
+  impl_->require_open();
+  VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  return impl_->pp_verify_finish(lane, items);
+}
+void SpecEngine::pp_commit_lane(int lane, const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths,
+                                const std::vector<int32_t>& finals, bool more) {
+  impl_->require_open();
+  VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  impl_->pp_commit_lane(lane, items, paths, finals, more);
+}
+void SpecEngine::pp_abort_lanes() {
+  if (impl_) impl_->pp_abort_lanes();
 }
 std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
 SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }

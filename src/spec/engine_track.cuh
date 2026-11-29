@@ -542,6 +542,124 @@ using namespace vx::kern;
   };
   std::vector<PwEval> pw_evals;
 
+  // ---- Async 2-lane micro-batch pipelining on multi-stage PP (Default mode, disjoint requests per lane) ----
+  struct PpLaneRec {
+    bool active = false;
+    bool begun_prefix = false;
+    bool ended_prefix = false;
+    bool begun_last = false;
+    int R = 0;
+    int n_rows = 0;
+    uint32_t epoch_prefix = 0;
+    std::chrono::steady_clock::time_point t_start;
+    gpu::WindowIn w;
+    gpu::WindowIn ws;
+    internal::TreeWindow tree;
+    std::vector<VRow> rows;
+    std::vector<std::vector<int>> row_of;
+    std::vector<int> reqs;
+    std::vector<VerifyItem> items_copy;
+    gpu::StepOut out_last;
+  };
+  PpLaneRec pp_lane[2];
+
+  bool pp_has_inflight() const {
+    return pp_lane[0].active || pp_lane[1].active;
+  }
+
+  bool pp_lanes_available() const {
+    static const bool env_on = [] {
+      const char* s = std::getenv("VX_PP_LANES");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    if (!env_on || !pipeline || pipeline->is_tp_ep() || pipeline->is_hybrid() || pipeline->n_stages() < 2)
+      return false;
+    if (!pw_alloc_overlap() || scr.n_slots < 2 * Rm) return false;
+    if (!E || E->cfg.sel.mode != gpu::Mode::Default || E->cfg.sel.require_batch_invariance) return false;
+    return true;
+  }
+
+  void pp_end_prefix(PpLaneRec& L) {
+    if (!L.begun_prefix || L.ended_prefix) return;
+    const size_t N = pipeline->n_stages();
+    gpu::StepOut tmp;
+    for (size_t k = 0; k + 1 < N; ++k) {
+      gpu::Engine& ek = pipeline->stage(k);
+      VX_CK(cudaSetDevice(ek.device()));
+      ek.end_run(L.ws, tmp, false);
+    }
+    VX_CK(cudaSetDevice(prepared_device));
+    L.ended_prefix = true;
+  }
+
+  void pp_begin_prefix(PpLaneRec& L) {
+    const size_t N = pipeline->n_stages();
+    L.ws.track_data = &L.tree;
+    L.w.track_data = &L.tree;
+    for (size_t k = 0; k + 1 < N; ++k) {
+      gpu::Engine& ek = pipeline->stage(k);
+      VX_CK(cudaSetDevice(ek.device()));
+      multi::set_stage_wavefront(ek, true);
+      controller_stages[k]->attached_window_live = false;
+      controller_stages[k]->attached_window_done = false;
+      ek.prepare_window(L.ws, false);
+    }
+    for (size_t k = 0; k + 1 < N; ++k) {
+      gpu::Engine& ek = pipeline->stage(k);
+      VX_CK(cudaSetDevice(ek.device()));
+      ek.begin_run(L.ws, false);
+      controller_stages[k]->ple_finish();
+    }
+    VX_CK(cudaSetDevice(prepared_device));
+    L.begun_prefix = true;
+    L.ended_prefix = false;
+    L.epoch_prefix = pipeline->stage(0).impl().epoch;
+  }
+
+  void pp_begin_last(PpLaneRec& L) {
+    if (L.begun_last) return;
+    const size_t N = pipeline->n_stages();
+    L.w.track_data = &L.tree;
+    gpu::Engine& el = pipeline->stage(N - 1);
+    VX_CK(cudaSetDevice(el.device()));
+    multi::set_stage_wavefront(el, true);
+    el.prepare_window(L.w, false);
+    el.begin_run(L.w, false);
+    controller_stages[N - 1]->ple_finish();
+    if (el.impl().epoch != L.epoch_prefix)
+      fail("pp-lane: terminal stage epoch {} != prefix epoch {}", el.impl().epoch, L.epoch_prefix);
+    L.begun_last = true;
+  }
+
+  void pp_abort_lanes() noexcept {
+    if (!pipeline) return;
+    const size_t N = pipeline->n_stages();
+    for (int l = 0; l < 2; ++l) {
+      PpLaneRec& L = pp_lane[l];
+      if (!L.active) continue;
+      try {
+        if (L.begun_prefix && !L.ended_prefix) pp_end_prefix(L);
+      } catch (...) {}
+      try {
+        if (L.begun_last) {
+          gpu::Engine& el = pipeline->stage(N - 1);
+          (void)cudaSetDevice(el.device());
+          gpu::StepOut tmp;
+          el.end_run(L.w, tmp, false);
+        }
+      } catch (...) {}
+      L = {};
+    }
+    for (size_t k = 0; k < N; ++k) {
+      multi::set_stage_wavefront(pipeline->stage(k), false);
+      if (k < controller_stages.size() && controller_stages[k]) {
+        controller_stages[k]->attached_window_live = false;
+        controller_stages[k]->attached_window_done = false;
+      }
+    }
+    (void)cudaSetDevice(prepared_device);
+  }
+
   void pw_note_draft(const TreePolicy& pol, Decider* dec, const std::vector<int32_t>& tok, const std::vector<float>& p, bool ok) {
     pw_pol = pol;
     pw_dec = dec ? dec : &pw_fallback_dec;

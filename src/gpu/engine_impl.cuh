@@ -2134,19 +2134,22 @@ struct Engine::Impl {
           for (const auto& w : L) stage_exp_b += static_cast<double>(w.blob) * D.n_expert;
           const bool has_explicit_chunk = (std::getenv("VX_PF_CHUNK") && std::atoi(std::getenv("VX_PF_CHUNK")) > 0);
           if (!has_explicit_chunk && stage_exp_b > 0 && stage_exp_b + 0.35e9 < static_cast<double>(free_b)) {
+            const bool is_s7_stage = cfg.track_opts.count("s7") != 0;
+            const int min_avs_c = (is_s7_stage && cfg.max_context >= 16384) ? 1024 : 256;
+            const double avs_guard = (is_s7_stage || cfg.max_requests > 1) ? 0.35e9 : 0.20e9;
             PfConfig pc_avs = pc;
             double ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
             while (ws_avs + stage_exp_b + 0.40e9 > static_cast<double>(free_b)) {
               const int eff = std::min(pc_avs.chunk, cfg.max_context);
-              if (eff > 256) {
-                pc_avs.chunk = std::max(256, eff / 2);
+              if (eff > min_avs_c) {
+                pc_avs.chunk = std::max(min_avs_c, eff / 2);
                 pc_avs.sub = std::min(pc_avs.sub, pc_avs.chunk);
               } else {
                 break;
               }
               ws_avs = pf_host::pf_workspace_bytes(mb, pc_avs, cfg.max_context, cfg.max_requests, 0.0);
             }
-            if (ws_avs + stage_exp_b + 0.15e9 <= static_cast<double>(free_b)) {
+            if (ws_avs + stage_exp_b + avs_guard <= static_cast<double>(free_b)) {
               pc = pc_avs;
               stage_layer_max = 0.0;
               bytes = ws_avs;

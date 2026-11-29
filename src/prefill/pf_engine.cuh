@@ -3838,6 +3838,26 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
         const PfSize picked = pick_chunk_sub(reserve_budget_b, link_s_per_pass, stream_layers, 85.0, max_c, ws_fn);
         cfg.chunk = picked.chunk;
         cfg.sub = picked.sub;
+        if (stream_layers == 0 && e.cfg.track_opts.count("s7")) {
+          const int step = std::max(512, cfg.sub);
+          for (int try_c = cfg.chunk + step; try_c <= max_c; try_c += step) {
+            if (ws_fn(try_c, cfg.sub) <= reserve_budget_b) cfg.chunk = try_c;
+            else break;
+          }
+          // If static s7 stage is still stuck below chunk 4096 at sub=1024 (e.g. tight 16GB terminal stage),
+          // check sub=512 which frees ~200 MB of per-subrow scratch so sibling streaming stages avoid 33-pass PCIe thrash.
+          if (cfg.chunk < 4096 && cfg.sub > 512) {
+            int best_c = cfg.chunk;
+            for (int try_c = 1024; try_c <= max_c; try_c += 512) {
+              if (ws_fn(try_c, 512) <= reserve_budget_b) best_c = try_c;
+              else break;
+            }
+            if (best_c >= cfg.chunk * 2) {
+              cfg.chunk = best_c;
+              cfg.sub = 512;
+            }
+          }
+        }
       } else {
         cfg.chunk = min_s;
         cfg.sub = min_s;
@@ -3889,6 +3909,13 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
   } else {
+    VX_CK(cudaSetDevice(e.cfg.device));
+    size_t cur_free = 0, cur_total = 0;
+    if (Prefiller::Impl::pf_mem_get_info(e, &cur_free, &cur_total) == cudaSuccess &&
+        cur_free > (160ULL << 20)) {
+      const double live_cap = static_cast<double>(cur_free - (144ULL << 20));
+      if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
+    }
     while (e.prefill_reserve_bytes > 0 &&
            pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max) > reserve_budget_b) {
       if (!pf_smaller_workspace(cfg, e.cfg.max_context)) break;

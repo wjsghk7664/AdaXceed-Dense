@@ -1260,8 +1260,16 @@ class GpuBackend final : public Backend {
   }
 
   const BackendInfo& info() const override { return info_; }
-  bool has_inflight_overlap() const override { return se_ && se_->has_inflight_overlap(); }
-  void abort_inflight_overlap() override { if (se_) se_->abort_inflight_overlap(); }
+  int max_lanes() const override { return (se_ && se_->pp_lanes_available()) ? 2 : 1; }
+  // Scheduler manages async lanes directly via drain_lanes(); has_inflight_overlap() tracks single-request L1 PW only.
+  bool has_inflight_overlap() const override {
+    if (lane_ctx_[0].active || lane_ctx_[1].active) return false;
+    return se_ && se_->has_inflight_overlap();
+  }
+  void abort_inflight_overlap() override {
+    if (lane_ctx_[0].active || lane_ctx_[1].active) return;
+    if (se_) se_->abort_inflight_overlap();
+  }
   int kv_free_pages() const override { return se_ ? query_spec_kv_free_pages(*se_) : -1; }
   int kv_total_pages() const override { return se_ ? query_spec_kv_total_pages(*se_) : -1; }
   int kv_pages_needed(int slot, size_t cur_len, size_t add_len) const override {
@@ -1538,6 +1546,194 @@ class GpuBackend final : public Backend {
     st_.misses += vo.misses;
     st_.miss_bytes += vo.miss_bytes;
     st_.decode_ms += ms_since(t0);
+  }
+
+  void decode_launch(int lane, std::vector<DecodeItem>& items) override {
+    if (lane < 0 || lane > 1 || !se_ || !se_->pp_lanes_available()) {
+      decode(items);
+      return;
+    }
+    require_awake();
+    LaneCtx& lc = lane_ctx_[lane];
+    lc = {};
+    lc.active = true;
+    lc.items_ptr = &items;
+    lc.t0 = std::chrono::steady_clock::now();
+    const size_t N = items.size();
+    lc.rs.resize(N);
+    lc.roots.resize(N);
+    lc.pols.resize(N);
+    lc.cfgs.resize(N);
+    lc.draft_cfgs.resize(N);
+    lc.sts.resize(N);
+    lc.decs.reserve(N);
+    lc.host_decs.reserve(N);
+    lc.dps.resize(N);
+    lc.greedy.resize(N);
+    lc.host.resize(N);
+    lc.any_suppress_overlap = false;
+    const bool pph_active = !scfg_.draft_pph.empty();
+    const int ds_cap = std::max(scfg_.max_req, 1);
+    int ds_used = 0;
+    for (size_t k = 0; k < N; ++k) {
+      const DecodeItem& it = items[k];
+      lc.rs[k] = it.slot;
+      lc.roots[k] = it.root;
+      lc.pols[k] = it.policy;
+      lc.cfgs[k] = it.cfg;
+      lc.draft_cfgs[k] = it.cfg;
+      lc.sts[k] = it.st;
+      lc.decs.emplace_back(it.seed);
+      lc.dps[k] = &lc.decs.back();
+      const auto& c = *it.cfg;
+      const bool shaped = c.grammar || c.repeat_penalty != 1.f || c.presence_penalty != 0.f ||
+                          c.frequency_penalty != 0.f || c.dry_multiplier > 0.f || !c.logit_bias.empty();
+      if (pph_active && (shaped || lc.pols[k].kind == spec::ProposalMode::Sampled)) {
+        lc.pols[k].kind = spec::ProposalMode::Deterministic;
+        lc.pols[k].max_nodes = 0;
+        lc.pols[k].max_depth = 0;
+        lc.draft_cfgs[k] = &lc.unshaped_draft_cfg;
+      }
+      if (it.suppress_overlap) lc.any_suppress_overlap = true;
+      lc.greedy[k] = c.greedy() && (!c.relaxed() || lc.pols[k].max_nodes <= 0) && !shaped;
+      lc.host[k] = !lc.greedy[k] && (host_sampler_ || !spec::device_sampler_supports(c));
+      if (!lc.greedy[k] && !lc.host[k] && ++ds_used > ds_cap) lc.host[k] = 1;
+      if (lc.host[k] != 0) {
+        lc.host_decs.emplace_back(lc.decs.back());
+        lc.dps[k] = &lc.host_decs.back();
+      }
+    }
+    lc.trees = se_->draft(lc.rs, lc.roots, lc.pols, lc.draft_cfgs, lc.sts, lc.dps);
+    lc.vi.resize(N);
+    for (size_t k = 0; k < N; ++k) {
+      lc.vi[k].req = lc.rs[k];
+      lc.vi[k].tree = &lc.trees[k];
+      lc.vi[k].want_logits = lc.host[k];
+      set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
+      if (!lc.greedy[k] && !lc.host[k]) {
+        lc.vi[k].cfg = lc.cfgs[k];
+        lc.vi[k].st = lc.sts[k];
+        lc.dps[k]->philox_seed(&lc.vi[k].seed);
+        if (lc.cfgs[k]->relaxed()) lc.vi[k].relax_r = items[k].relax_r;
+      }
+    }
+    se_->pp_verify_launch(lane, lc.vi);
+  }
+
+  void decode_wait(int lane) override {
+    if (lane < 0 || lane > 1 || !lane_ctx_[lane].active) return;
+    LaneCtx& lc = lane_ctx_[lane];
+    auto& items = *lc.items_ptr;
+    const size_t N = items.size();
+    struct LaneCleanupGuard {
+      LaneCtx (&ctx)[2];
+      bool ok = false;
+      ~LaneCleanupGuard() {
+        if (!ok) {
+          ctx[0] = {};
+          ctx[1] = {};
+        }
+      }
+    } lane_guard{lane_ctx_, false};
+    const spec::VerifyOut vo = se_->pp_verify_finish(lane, lc.vi);
+    std::vector<std::vector<int32_t>> paths(N);
+    std::vector<int32_t> finals(N, 0);
+    std::vector<spec::SamplerState> next_states(N);
+    std::vector<std::vector<int32_t>> next_tokens(N);
+    std::vector<uint32_t> next_flags(N, 0);
+    bool any_item_error = false;
+    auto record_item_error = [&](size_t k, int status, std::string msg) {
+      items[k].error_status = status > 0 ? status : 500;
+      items[k].error_msg = std::move(msg);
+      items[k].out.clear();
+      paths[k].clear();
+      finals[k] = (!vo.nodes[k].empty() && vo.nodes[k][0].argmax >= 0 && vo.nodes[k][0].argmax < info_.n_vocab)
+                      ? vo.nodes[k][0].argmax
+                      : 0;
+      any_item_error = true;
+    };
+    for (size_t k = 0; k < N; ++k) {
+      items[k].error_status = 0;
+      items[k].error_msg.clear();
+      try {
+        spec::DraftTree& t = lc.trees[k];
+        const spec::SamplerConfig& cfg = *lc.cfgs[k];
+        spec::AcceptResult ar;
+        if (lc.vi[k].cfg) {
+          const spec::WalkResult& w = vo.walk[k];
+          if (!w.done)
+            fail_request(lc.rs[k], "sampler: every token is masked or device sampler limit exceeded (flags {})", w.flags);
+          ar.path = w.path;
+          for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
+          ar.tokens.push_back(w.bonus);
+          next_flags[k] = w.flags;
+        } else if (!lc.greedy[k] && cfg.relaxed()) {
+          const spec::SamplerState& base = *lc.sts[k];
+          const double R = items[k].relax_r >= 0.f ? static_cast<double>(items[k].relax_r) : static_cast<double>(cfg.relax_r);
+          ar = spec::verify_relaxed(t, [&](int32_t v) {
+            const spec::RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
+            if (ro.logits.empty()) fail_request(lc.rs[k], "serve: verify missing logits for host-sampled request");
+            std::vector<float> z = ro.logits;
+            std::vector<int32_t> path;
+            for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
+            spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
+            for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
+            spec::apply_mask_and_penalties(z, cfg, s);
+            return z;
+          }, R, resolve_mtp3_runner_up_host());
+        } else {
+          std::vector<spec::Dist> pd(t.nodes.size());
+          const spec::SamplerState& base = *lc.sts[k];
+          const spec::TargetFn tgt = [&](int32_t v) -> const spec::Dist& {
+            const spec::RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
+            if (lc.greedy[k]) {
+              pd[static_cast<size_t>(v)] = spec::point_mass(ro.argmax);
+            } else {
+              std::vector<int32_t> path;
+              for (int32_t a = v; a > 0; a = t.nodes[static_cast<size_t>(a)].parent) path.push_back(t.nodes[static_cast<size_t>(a)].token);
+              spec::SamplerState s = spec::advance(base, cfg, t.nodes[0].token);
+              for (size_t a = path.size(); a-- > 0;) s = spec::advance(s, cfg, path[a]);
+              pd[static_cast<size_t>(v)] = spec::make_dist(ro.logits.data(), static_cast<int32_t>(ro.logits.size()), cfg, s);
+            }
+            return pd[static_cast<size_t>(v)];
+          };
+          ar = spec::verify_tree(t, tgt, *lc.dps[k]);
+        }
+        paths[k] = ar.path;
+        finals[k] = ar.tokens.back();
+        spec::SamplerState s = spec::advance(*items[k].st, cfg, t.nodes[0].token);
+        for (int32_t v : ar.path) s = spec::advance(s, cfg, t.nodes[static_cast<size_t>(v)].token);
+        if (s.base.use_count() > 2 || s.base->size() != s.nbase)
+          s.base = std::make_shared<std::vector<int32_t>>(s.base->begin(), s.base->begin() + static_cast<std::ptrdiff_t>(s.nbase));
+        s.base->reserve(s.nbase + s.tail.size());
+        next_states[k] = std::move(s);
+        next_tokens[k] = std::move(ar.tokens);
+      } catch (const ResourceExhaustedError& re) {
+        record_item_error(k, re.http_status, re.what());
+      } catch (const RequestError& re) {
+        record_item_error(k, re.http_status, re.what());
+      } catch (const std::bad_alloc& ba) {
+        record_item_error(k, 503, ba.what());
+      }
+    }
+    se_->pp_commit_lane(lane, lc.vi, paths, finals, !lc.any_suppress_overlap && !any_item_error);
+    for (size_t k = 0; k < N; ++k) {
+      if (items[k].error_status != 0) continue;
+      auto& s = next_states[k];
+      s.base->insert(s.base->end(), s.tail.begin(), s.tail.end());
+      s.nbase = s.base->size();
+      s.tail.clear();
+      *items[k].st = std::move(s);
+      items[k].out.swap(next_tokens[k]);
+      items[k].flags = next_flags[k];
+    }
+    st_.windows++;
+    st_.decode_rows += vo.rows;
+    st_.misses += vo.misses;
+    st_.miss_bytes += vo.miss_bytes;
+    st_.decode_ms += ms_since(lc.t0);
+    lane_guard.ok = true;
+    lc = {};
   }
 
   SnapshotId snapshot(int slot) override {
@@ -1919,6 +2115,36 @@ class GpuBackend final : public Backend {
   std::map<PrefixId, spec::SpecEngine::PrefixCheckpoint> prefixes_;
   SnapshotId next_ = 1;
   PrefixId next_prefix_ = 1;
+  struct LaneHostOnlyDecider final : public spec::Decider {
+    explicit LaneHostOnlyDecider(spec::Decider& d) : d_(d) {}
+    bool coin(double a, int32_t p, int32_t n, int32_t r) override { return d_.coin(a, p, n, r); }
+    int32_t pick(const spec::Dist& dist, int32_t p, int32_t n, int32_t r, spec::Draw k) override {
+      return d_.pick(dist, p, n, r, k);
+    }
+    bool philox_seed(uint64_t*) const override { return false; }
+   private:
+    spec::Decider& d_;
+  };
+  struct LaneCtx {
+    bool active = false;
+    std::vector<DecodeItem>* items_ptr = nullptr;
+    std::chrono::steady_clock::time_point t0;
+    std::vector<int> rs;
+    std::vector<int32_t> roots;
+    std::vector<spec::TreePolicy> pols;
+    std::vector<const spec::SamplerConfig*> cfgs;
+    std::vector<const spec::SamplerConfig*> draft_cfgs;
+    spec::SamplerConfig unshaped_draft_cfg{};
+    std::vector<const spec::SamplerState*> sts;
+    std::vector<spec::PhiloxDecider> decs;
+    std::vector<LaneHostOnlyDecider> host_decs;
+    std::vector<spec::Decider*> dps;
+    std::vector<uint8_t> greedy, host;
+    bool any_suppress_overlap = false;
+    std::vector<spec::DraftTree> trees;
+    std::vector<spec::VerifyItem> vi;
+  };
+  LaneCtx lane_ctx_[2];
   std::vector<int> pos_hint_;
 };
 

@@ -2059,10 +2059,32 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   int used = 0, taken = 0;
   const bool check_kv = b_.kv_total_pages() >= 0;
   int reserved_kv_pages = 0;
+  const bool offload = b_.info().expert_residency < 0.999;
+  const int multi_mode = [] {
+    const char* s = std::getenv("VX_SCHED_MULTI_MODE");
+    return (s && *s) ? std::atoi(s) : -1;
+  }();
   for (int i = 0; i < m; ++i) {
     Req* r = dec[static_cast<size_t>(i)];
     if (taken >= share || used >= rows) break;
-    const int fair = (rows - used) / (m - i);
+    int fair = (rows - used) / (m - i);
+    if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
+      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+      const double f_res = b_.info().expert_residency;
+      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
+        static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
+        static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
+        const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
+        if (cap > 0) fair = std::min(fair, cap);
+      } else if (m >= 3) {
+        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+        fair = allow_d1 ? std::min(fair, 2) : 1;
+      }
+    }
     const int64_t want = 1 + std::max<int64_t>(0, static_cast<int64_t>(r->g.draft_nodes));
     int need = static_cast<int>(std::min<int64_t>({want, static_cast<int64_t>(rows - used), static_cast<int64_t>(std::max(1, fair))}));
     if (need < 1) continue;

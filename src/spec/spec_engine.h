@@ -222,6 +222,14 @@ class SpecEngine {
   void commit(const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths,
               const std::vector<int32_t>& final_tokens, bool more = false);
 
+  // Async 2-lane micro-batch pipelining for multi-stage PP serving (Default mode; disjoint request slots per lane).
+  bool pp_lanes_available() const;
+  void pp_verify_launch(int lane, const std::vector<VerifyItem>& items);
+  VerifyOut pp_verify_finish(int lane, const std::vector<VerifyItem>& items);
+  void pp_commit_lane(int lane, const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths,
+                      const std::vector<int32_t>& final_tokens, bool more = false);
+  void pp_abort_lanes();
+
   // T = 1 decode of `token` through the tree path (one certain row) - for tests against the S1 path.
   std::vector<float> step_certain(int req, int32_t token);
 

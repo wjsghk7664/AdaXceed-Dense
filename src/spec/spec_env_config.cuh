@@ -1506,6 +1506,9 @@ struct SpecEngine::Impl {
 
   void begin_close() {
     if (E) E->before_sync = nullptr;
+    if (pipeline && pp_has_inflight()) {
+      pp_abort_lanes();
+    }
     if (pipeline && pw_overlap()) {
       try { pw_abort_inflight(); } catch (...) {}
     }

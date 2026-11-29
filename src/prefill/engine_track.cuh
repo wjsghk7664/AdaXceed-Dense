@@ -146,12 +146,14 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n));
   int chunk = INT_MAX;
   int stream_stages = 0;
+  int ram_stream_stages = 0;
   for (int k = 0; k < n; ++k) {
     VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
     ex[static_cast<size_t>(k)] = &gpu::pf_executor(*stages[static_cast<size_t>(k)]);  // admission failure has submitted no run
     if (ex[static_cast<size_t>(k)]->pp) fail("prefill pipeline: stage {} executor is in another pipelined run", k);
     chunk = std::min(chunk, ex[static_cast<size_t>(k)]->C);
     if (!ex[static_cast<size_t>(k)]->sbuf.empty() || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++stream_stages;
+    if (stages[static_cast<size_t>(k)]->n_ram > 0 || ex[static_cast<size_t>(k)]->tier_owner != nullptr) ++ram_stream_stages;
   }
   size_t tokens = 0;
   for (const auto& r : *requests[0]) tokens += r.tokens.size();
@@ -162,7 +164,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     chunk = std::min(chunk, std::atoi(env_pp_chunk));
   } else if (!(env_pf_chunk && std::atoi(env_pf_chunk) > 0) &&
              stages[0]->cfg.sel.mode == gpu::Mode::Default && !stages[0]->cfg.sel.require_batch_invariance) {
-    if (stream_stages <= 1 && n >= 3) {
+    if (ram_stream_stages == 0 && stream_stages <= 1 && n >= 3) {
       // V regime (all weights in VRAM across pipeline stages; at most terminal MTP stage has pre-grow sbuf):
       // adaptive smaller chunks reduce pipeline fill/drain bubble and enable zero-extra-VRAM P2P double buffering.
       const int target = tokens <= 24576 ? 1024 : (tokens <= 65536 ? 1536 : 2048);

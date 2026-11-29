@@ -521,8 +521,9 @@ namespace vx::offload {
     if (cfg.uma_zerocopy) {
       budget = 0;
     } else if (reserve && budget + reserve + extra + margin_b > free_b) {
-      if (!cfg.tier && cfg.vram_budget_gb < 0 && total_experts + reserve + 120000000ull <= free_b)
-        budget = std::min<uint64_t>(budget, static_cast<uint64_t>(free_b - reserve - 120000000ull));
+      const uint64_t avs_tail_b = cfg.ws_lend ? 240000000ull : 140000000ull;
+      if (!cfg.tier && cfg.vram_budget_gb < 0 && total_experts + reserve + avs_tail_b <= free_b)
+        budget = std::min<uint64_t>(budget, static_cast<uint64_t>(free_b - reserve - avs_tail_b));
       else
         budget = free_b > reserve + extra + margin_b ? static_cast<uint64_t>(free_b - reserve + 0 - extra - margin_b) : 0;
     }
