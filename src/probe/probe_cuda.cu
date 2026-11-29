@@ -157,6 +157,17 @@ std::string normalize_pci_bus_id(std::string id) {
   return id;
 }
 
+std::string arch_mismatch_message(int cc_major, int cc_minor) {
+  std::string msg = "no compiled CUDA kernel image for this GPU architecture in current binary (found sm_" +
+                    std::to_string(cc_major) + std::to_string(cc_minor);
+#if defined(VX_COMPILED_CUDA_ARCHS)
+  msg += ", compiled: ";
+  msg += VX_COMPILED_CUDA_ARCHS;
+#endif
+  msg += "; rebuild CUDAXceed with -DCX_NATIVE_ARCH=ON for this GPU)";
+  return msg;
+}
+
 bool compiled_arch_list_supports(int cc_major, int cc_minor) {
 #if defined(VX_COMPILED_CUDA_ARCHS)
   const std::string csv(VX_COMPILED_CUDA_ARCHS);
@@ -510,7 +521,7 @@ void probe_gpus(Result& r, const Options& o) {
       if (fa_err != cudaSuccess) {
         (void)cudaGetLastError();
         g.error += (g.error.empty() ? "" : "; ") +
-                   std::string("no compiled CUDA kernel image for this GPU architecture in current binary");
+                   arch_mismatch_message(g.cc_major, g.cc_minor);
       }
     }
     if (nvml_h) {
@@ -576,7 +587,7 @@ void probe_gpus(Result& r, const Options& o) {
       }
     }
     if (g.error.empty() && !compiled_arch_list_supports(g.cc_major, g.cc_minor)) {
-      g.error = "no compiled CUDA kernel image for this GPU architecture in current binary";
+      g.error = arch_mismatch_message(g.cc_major, g.cc_minor);
     } else if (g.error.empty() && !kernel_checked && o.measure_links && dev_selected) {
       // Only create a CUDA context for runtime kernel-image verification when actively probing links on a selected GPU.
       const cudaError_t se = dev_set ? cudaSuccess : cudaSetDevice(d);
@@ -587,7 +598,7 @@ void probe_gpus(Result& r, const Options& o) {
         if (fa_err != cudaSuccess) {
           (void)cudaGetLastError();
           g.error += (g.error.empty() ? "" : "; ") +
-                     std::string("no compiled CUDA kernel image for this GPU architecture in current binary");
+                     arch_mismatch_message(g.cc_major, g.cc_minor);
         }
       } else {
         (void)cudaGetLastError();

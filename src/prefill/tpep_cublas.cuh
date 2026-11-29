@@ -72,7 +72,10 @@ struct TpCublasApi {
         }
       }
     }
-    if (!lib) return false;
+    if (!lib) {
+      std::fprintf(stderr, "vx: note: cublas64_12/13.dll not found; using built-in CUDA Tensor Core prefill kernels (install CUDA Toolkit or set VX_CUBLAS_LIB for faster TP+EP prefill)\n");
+      return false;
+    }
     auto sym = [&](const char* name) -> void* {
       return reinterpret_cast<void*>(GetProcAddress(reinterpret_cast<HMODULE>(lib), name));
     };
@@ -122,7 +125,10 @@ struct TpCublasApi {
       }
 #endif
     }
-    if (!lib) return false;
+    if (!lib) {
+      std::fprintf(stderr, "vx: note: libcublas.so.12/13 not found; using built-in CUDA Tensor Core prefill kernels (install CUDA runtime libcublas or set VX_CUBLAS_LIB=/path/to/libcublas.so.12 for faster TP+EP prefill)\n");
+      return false;
+    }
     auto sym = [&](const char* name) -> void* { return dlsym(lib, name); };
 #endif
     create_fn = reinterpret_cast<decltype(create_fn)>(sym("cublasCreate_v2"));

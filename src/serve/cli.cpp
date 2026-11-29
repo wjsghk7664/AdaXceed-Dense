@@ -780,7 +780,8 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       else if (c == '-') s.push_back('_');
       else s.push_back(c);
     }
-    return s == "auto" || s == "pp" || s == "pipeline" || s == "tp_ep" || s == "tpep" || s == "tp+ep";
+    return s == "auto" || s == "pp" || s == "pipeline" || s == "tp_ep" || s == "tpep" || s == "tp+ep" ||
+           s == "hybrid" || s == "pp_tpep" || s == "hybrid_tpep";
   };
   const bool has_num_parallel = a.has("parallel") && !is_parallel_mode_str(a.get("parallel"));
   int num_parallel = a.geti("max-active", 1);
@@ -791,7 +792,7 @@ ReplicaPlan resolve_replica_plan(const Args& a, const ModelCtx& m, const GpuHook
       if (i == 0 && (pv[i] == '+' || pv[i] == '-')) continue;
       if (pv[i] < '0' || pv[i] > '9') { ok_num = false; break; }
     }
-    if (!ok_num) fail("--parallel {}: expected auto, pp, tp_ep, or positive integer", pv);
+    if (!ok_num) fail("--parallel {}: expected auto, pp, tp_ep, hybrid, or positive integer", pv);
     num_parallel = std::stoi(pv);
   }
   int eff_conc = par_override > 0 ? par_override : std::max(1, num_parallel);
@@ -1270,6 +1271,10 @@ int cmd_serve(const Args& a, const GpuHooks* gpu) {
   http.start();
   std::printf("listening on http://%s:%d/v1 (%s)%s\n", hc.host.c_str(), http.port(), hc.api_key.empty() ? "no API key, localhost only" : "API key required",
               a.has("port-file") ? "" : "");
+  if (want_gpu && !backend->info().drafter && !a.has("no-drafter") &&
+      !a.has("reproducible") && a.get("mode", "default") != "reproducible") {
+    std::printf("tip: running without MTP speculative drafter — run `vx fetch-mtp ./mtp` and pass `--drafter ./mtp/<file>.vxd` for 2-3x faster decode\n");
+  }
   if (a.has("port-file")) {
     std::ofstream pf(utf8_path(a.get("port-file")));
     pf << http.port() << "\n";
