@@ -320,7 +320,8 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
                                              uint64_t kv_b_per_tok, uint64_t state_b_per_slot, double link_gbs,
                                              double cpu_lane_gbs, int req_slots_hint, int ctx_hint,
                                              double hbm_gbs = 0.0, bool pin_slots = false, bool pin_ctx = false,
-                                             uint64_t extra_fixed_b = 0, uint64_t phys_vram_b = 0) {
+                                             uint64_t extra_fixed_b = 0, uint64_t phys_vram_b = 0,
+                                             bool full_residency_cliff = false) {
   ServeKvBudget out{};
   const uint64_t tier_vram_b = phys_vram_b > 0 ? phys_vram_b : free_vram_b;
   const int base_slots = req_slots_hint > 0 ? req_slots_hint : recommended_serve_slots(tier_vram_b);
@@ -337,16 +338,17 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
            (static_cast<uint64_t>(std::max(512, c)) * eff_kv_tok + eff_state_slot);
   };
 
-  out.kv_total_bytes = calc_kv_bytes(out.slots, out.ctx);
-  if (free_vram_b == 0 || free_vram_b >= dense_b + eff_exp_b + out.kv_total_bytes || (pin_slots && pin_ctx)) {
-    out.fv_with_budget = 1.0;
-    return out;
-  }
-
   const uint64_t runtime_reserve_b =
       extra_fixed_b > 0 ? extra_fixed_b : std::min<uint64_t>(free_vram_b / 4, 3'600'000'000ULL);
   const uint64_t fixed_b = dense_b + runtime_reserve_b;
   const uint64_t post_dense_b = (free_vram_b > fixed_b) ? (free_vram_b - fixed_b) : 0ULL;
+
+  out.kv_total_bytes = calc_kv_bytes(out.slots, out.ctx);
+  const uint64_t early_base_b = full_residency_cliff ? fixed_b : dense_b;
+  if (free_vram_b == 0 || free_vram_b >= early_base_b + eff_exp_b + out.kv_total_bytes || (pin_slots && pin_ctx)) {
+    out.fv_with_budget = 1.0;
+    return out;
+  }
 
   auto eval_fv = [&](uint64_t kv_b) -> double {
     if (post_dense_b <= kv_b) return 0.0;
@@ -369,30 +371,36 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
   out.fv_with_budget = fv_base;
   out.delta_miss_ms = base_delta_ms;
 
-  if (post_dense_b > out.kv_total_bytes && base_headroom_frac <= 0.15 && base_delta_ms <= 2.0) {
+  const bool cliff_active = full_residency_cliff && fv_min_kv >= 1.0 - 1e-6;
+  if (post_dense_b > out.kv_total_bytes && base_headroom_frac <= 0.15 && base_delta_ms <= 2.0 &&
+      (!cliff_active || fv_base >= 1.0 - 1e-6)) {
     return out;
   }
 
   struct Cand {
     int slots;
     int ctx;
+    bool cliff_only;
   };
   const Cand cands[] = {
-      {base_slots, base_ctx},
-      {base_slots, std::min(base_ctx, 8192)},
-      {std::min(base_slots, 4), base_ctx},
-      {std::min(base_slots, 4), std::min(base_ctx, 8192)},
-      {std::min(base_slots, 4), std::min(base_ctx, 4096)},
-      {std::min(base_slots, 2), base_ctx},
-      {std::min(base_slots, 2), std::min(base_ctx, 4096)},
-      {1, base_ctx},
-      {1, std::min(base_ctx, 4096)},
-      {1, std::min(base_ctx, 2048)},
-      {1, std::min(base_ctx, 1024)},
-      {1, std::min(base_ctx, 512)},
+      {base_slots, base_ctx, false},
+      {base_slots, std::min(base_ctx, 8192), false},
+      {base_slots, std::min(base_ctx, 4096), true},
+      {base_slots, std::min(base_ctx, 2048), true},
+      {std::min(base_slots, 4), base_ctx, false},
+      {std::min(base_slots, 4), std::min(base_ctx, 8192), false},
+      {std::min(base_slots, 4), std::min(base_ctx, 4096), false},
+      {std::min(base_slots, 2), base_ctx, false},
+      {std::min(base_slots, 2), std::min(base_ctx, 4096), false},
+      {1, base_ctx, false},
+      {1, std::min(base_ctx, 4096), false},
+      {1, std::min(base_ctx, 2048), false},
+      {1, std::min(base_ctx, 1024), false},
+      {1, std::min(base_ctx, 512), false},
   };
   double best_obj_ms = std::numeric_limits<double>::infinity();
   for (const auto& cd : cands) {
+    if (cd.cliff_only && !cliff_active) continue;
     if (pin_slots && cd.slots != base_slots) continue;
     if (pin_ctx && cd.ctx != base_ctx) continue;
     const uint64_t kv_b = calc_kv_bytes(cd.slots, cd.ctx);
@@ -412,7 +420,10 @@ inline ServeKvBudget optimal_serve_kv_budget(uint64_t free_vram_b, uint64_t dens
     const double cap_pen_ms = (hr_frac > 0.35) ? (hr_frac - 0.35) * 30.0 : 0.0;
     const double overcommit_pen_ms =
         (kv_b > post_dense_b) ? (static_cast<double>(kv_b - post_dense_b) / 1e7) : 0.0;
-    const double obj_ms = win_ms + conc_pen_ms + ctx_pen_ms + cap_pen_ms + overcommit_pen_ms;
+    // TP+EP lacks an async S3 offload lane: any partial VRAM spill forces synchronous pinned-RAM barrier stalls
+    // across all TP ranks (+8..12 ms/win measured even at 2% cold experts). Preserve 100% residency when reachable.
+    const double cliff_pen_ms = (cliff_active && fv < 1.0 - 1e-6) ? (8.5 + (1.0 - fv) * 80.0) : 0.0;
+    const double obj_ms = win_ms + conc_pen_ms + ctx_pen_ms + cap_pen_ms + overcommit_pen_ms + cliff_pen_ms;
     if (obj_ms + 1e-9 < best_obj_ms) {
       best_obj_ms = obj_ms;
       out.slots = cd.slots;

@@ -389,6 +389,7 @@ class GpuBackend final : public Backend {
     uint64_t min_stage_eff_vram = 0;
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
+    bool planned_tp_ep = false;
     const auto default_engine_max_rows = [](bool multi_stages, uint64_t vram_b, int req_slots) -> int {
       return plan::recommended_engine_max_rows(multi_stages, vram_b, req_slots);
     };
@@ -491,6 +492,7 @@ class GpuBackend final : public Backend {
               eff_opts["device"] = std::to_string(c.device);
             } else if (!pre_pc.stages.empty()) {
               n_planned_stages = pre_pc.stages.size();
+              planned_tp_ep = (pre_pc.mode == multi::ParallelMode::TpEp);
               for (const auto& stg : pre_pc.stages) {
                 for (const auto& g : pr.gpus) {
                   if (g.index == stg.device && g.error.empty()) {
@@ -544,6 +546,15 @@ class GpuBackend final : public Backend {
         }
         stages_str = norm_stages;
         eff_opts["stages"] = norm_stages;
+        if (n_planned_stages >= 2) {
+          try {
+            Opt pre_opts = eff_opts;
+            pre_opts["vx_quiet_preselect"] = "1";
+            const auto pre_pc = multi::pipeline_from_options(pre_opts, c, mf, mb, nullptr);
+            planned_tp_ep = (pre_pc.mode == multi::ParallelMode::TpEp);
+          } catch (...) {
+          }
+        }
       }
       c.max_rows = align_bucket(explicit_rows ? std::stoi(get(eff_opts, "engine-rows", get(eff_opts, "rows", "8")))
                                               : default_engine_max_rows(has_multi_stages, 0, slots));
@@ -697,11 +708,40 @@ class GpuBackend final : public Backend {
               has_multi_stages ? ((mb.bytes.dense / n_planned_stages) + 550'000'000ULL) : mb.bytes.dense;
           const uint64_t stg_exp =
               has_multi_stages ? (mb.bytes.routed_expert / n_planned_stages) : mb.bytes.routed_expert;
+          uint64_t bgt_kv_tok = kv_b_per_tok;
+          uint64_t bgt_state_slot = state_b_per_slot;
+          uint64_t bgt_extra_fixed = 0;
+          const bool tp_ep_cliff = has_multi_stages && planned_tp_ep && n_planned_stages >= 2;
+          if (tp_ep_cliff) {
+            const auto shape = plan::state_shape(mb);
+            const KvMode km = gpu::resolve_kv_mode(c);
+            plan::StateConfig kc;
+            kc.kv_k_bytes = kv_k_bytes(km);
+            kc.kv_v_bytes = kv_v_bytes(km);
+            kc.kv_group_scale_bytes = kv_group_scale_bytes(km);
+            const plan::StateBytes sb = plan::state_bytes(shape, kc);
+            const uint64_t K = static_cast<uint64_t>(n_planned_stages);
+            const uint64_t kv_div = std::min<uint64_t>(K, static_cast<uint64_t>(std::max(1, shape.kv_heads)));
+            const uint64_t q = static_cast<uint64_t>(shape.n_qsa);
+            const uint64_t ix_tok =
+                kc.indexer == plan::IndexerStore::PooledF32
+                    ? (q * static_cast<uint64_t>(shape.ix_dim) * 4 / static_cast<uint64_t>(std::max(1, shape.ix_ratio)))
+                    : (q * static_cast<uint64_t>(shape.ix_dim) * 2);
+            const uint64_t kv_only_tok = sb.kv_per_token > ix_tok ? (sb.kv_per_token - ix_tok) : 0ULL;
+            bgt_kv_tok = (kv_only_tok + kv_div - 1) / kv_div + ix_tok;
+            bgt_state_slot = (sb.gdn_per_request + K - 1) / K + (sb.conv_per_request + K - 1) / K +
+                             sb.ple_per_request + sb.ring_per_request;
+            // TP+EP per-rank fixed beyond kPreCtxMargin: S2 Tree+MTP (~0.78 GB) + graphs/buffers/allocator margin (~0.90 GB).
+            bgt_extra_fixed = std::min<uint64_t>(bgt_vram / 4, 1'680'000'000ULL);
+          }
+          const int prev_slots = slots;
+          const int prev_ctx = c.max_context;
           const auto kv_bgt =
-              plan::optimal_serve_kv_budget(bgt_vram, stg_dense, stg_exp, kv_b_per_tok,
-                                            state_b_per_slot, card_h2d_gbs, cpu_lane_gbs,
+              plan::optimal_serve_kv_budget(bgt_vram, stg_dense, stg_exp, bgt_kv_tok,
+                                            bgt_state_slot, card_h2d_gbs, cpu_lane_gbs,
                                             pin_slots ? slots : 0, pin_ctx ? c.max_context : 0,
-                                            card_hbm_gbs, pin_slots, pin_ctx, 0, bgt_tier_vram);
+                                            card_hbm_gbs, pin_slots, pin_ctx, bgt_extra_fixed, bgt_tier_vram,
+                                            tp_ep_cliff);
           if (!pin_slots) {
             slots = kv_bgt.slots;
             c.max_requests = slots;
@@ -712,6 +752,11 @@ class GpuBackend final : public Backend {
           std::printf("serve: [KV-BUDGET] slots=%d ctx=%d kv_total=%.2f GB fv=%.3f delta_miss=%.2f ms (scaled=%d)\n",
                       c.max_requests, c.max_context, static_cast<double>(kv_bgt.kv_total_bytes) / 1e9,
                       kv_bgt.fv_with_budget, kv_bgt.delta_miss_ms, kv_bgt.scaled_back ? 1 : 0);
+          if (tp_ep_cliff && kv_bgt.scaled_back && (c.max_requests != prev_slots || c.max_context != prev_ctx)) {
+            std::fprintf(stderr,
+                         "[vx serve] note: auto-sized TP+EP KV budget %dx%d -> %dx%d to keep 100%% VRAM expert residency (0 misses); pass --kv i8 --opt-in kv_int8 or explicit --ctx to override\n",
+                         prev_slots, prev_ctx, c.max_requests, c.max_context);
+          }
         } else if (bgt_tier_vram > 0 && plan::is_small_vram_card(bgt_tier_vram)) {
           if (!pin_slots) {
             slots = plan::recommended_serve_slots(bgt_tier_vram);

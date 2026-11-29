@@ -1450,6 +1450,33 @@ int main(int argc, char** argv) {
       check(bud_12g.slots <= 2 && bud_12g.ctx <= 4096,
             "PASS 19: <13 GB card must use compact <=2x4096 serving KV budget");
 
+      // TP+EP full-residency cliff guard: preserve 100% VRAM residency (0 sync misses) on 4x16GB IQ3_S by
+      // trimming unpinned ctx (8x8192 -> 8x4096), while keeping 8x8192 on IQ3_XXS or INT8 KV, and respecting --ctx pin.
+      const auto bud_tpep_iq3s = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3s_pinctx = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 8192,
+          817.0, false, true, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3s_i8 = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'603'000'000ULL, 12'573'000'000ULL, 7680ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      const auto bud_tpep_iq3xxs = vx::plan::optimal_serve_kv_budget(
+          16'678'000'000ULL, 1'532'000'000ULL, 10'730'000'000ULL, 13824ULL, 29'900'000ULL, 12.6, 8.0, 0, 0,
+          817.0, false, false, 1'680'000'000ULL, 16'928'000'000ULL, true);
+      check(bud_tpep_iq3s.scaled_back && bud_tpep_iq3s.slots == 8 && bud_tpep_iq3s.ctx == 4096 &&
+            bud_tpep_iq3s.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S must auto-trim 8x8192 -> 8x4096 to keep 100% VRAM residency (0 misses)");
+      check(bud_tpep_iq3s_pinctx.scaled_back && bud_tpep_iq3s_pinctx.slots == 4 && bud_tpep_iq3s_pinctx.ctx == 8192 &&
+            bud_tpep_iq3s_pinctx.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S with pinned --ctx 8192 must trim slots 8->4 to keep 100% VRAM residency");
+      check(!bud_tpep_iq3s_i8.scaled_back && bud_tpep_iq3s_i8.slots == 8 && bud_tpep_iq3s_i8.ctx == 8192 &&
+            bud_tpep_iq3s_i8.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_S with INT8 KV must keep full 8x8192 at 100% VRAM residency");
+      check(!bud_tpep_iq3xxs.scaled_back && bud_tpep_iq3xxs.slots == 8 && bud_tpep_iq3xxs.ctx == 8192 &&
+            bud_tpep_iq3xxs.fv_with_budget >= 1.0 - 1e-6,
+            "PASS 19: TP+EP 4x16GB IQ3_XXS must keep full 8x8192 at 100% VRAM residency");
+
       // Single-binary runtime KvMode resolution and StateBytes verification across f16 / k32 / f32 / i8
       check(vx::parse_kv_mode("f16") == vx::KvMode::F16 &&
             vx::parse_kv_mode("k32") == vx::KvMode::K32V16 &&
