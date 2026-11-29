@@ -51,6 +51,25 @@ set_source_files_properties(
   src/platform/platform_common.cpp
   PROPERTIES COMPILE_DEFINITIONS "VX_BUILD_ID=\"${VX_GIT_SHA}-${VX_KV_MODE}\""
 )
+if(CX_ARCH_PACK STREQUAL "volta")
+  set(CX_BRAND_NAME "VoltaXceed")
+  set(CX_BRAND_SLUG "voltaxceed")
+elseif(CX_ARCH_PACK STREQUAL "ampere")
+  set(CX_BRAND_NAME "AmpereXceed")
+  set(CX_BRAND_SLUG "amperexceed")
+elseif(CX_ARCH_PACK STREQUAL "blackwell")
+  set(CX_BRAND_NAME "BlackwellXceed")
+  set(CX_BRAND_SLUG "blackwellxceed")
+else()
+  set(CX_BRAND_NAME "CUDAXceed")
+  set(CX_BRAND_SLUG "cudaxceed")
+endif()
+set_source_files_properties(
+  src/cli/vx_main.cpp
+  src/serve/ollama.cpp
+  PROPERTIES COMPILE_DEFINITIONS
+    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
+)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

@@ -1903,7 +1903,13 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "gpu-kcheck" || cmd == "stage-plan" || cmd == "stage-trial") return vx::gpu_command(cmd, a.pos, a.opt);
 #endif
     if (cmd == "version") {
-      std::printf("VoltaXceed 0.0.1 (%s)\n", vx::platform::build_id());
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
+#ifndef VX_VERSION_STR
+#define VX_VERSION_STR "0.1.0"
+#endif
+      std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
       return 0;
     }
     usage();

@@ -384,7 +384,13 @@ HttpReply ollama_tags(const std::string& model_id) {
   return HttpReply{200, "application/json", dumps(json{{"models", json::array({m})}})};
 }
 
-HttpReply ollama_version() { return HttpReply{200, "application/json", R"({"version":"0.0.1-voltaxceed"})"}; }
+#ifndef VX_VERSION_STR
+#define VX_VERSION_STR "0.1.0"
+#endif
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+HttpReply ollama_version() { return HttpReply{200, "application/json", "{\"version\":\"" VX_VERSION_STR "-" CX_BRAND_SLUG "\"}"}; }
 
 HttpReply ollama_show(const std::string& model_id) {
   return HttpReply{200, "application/json", dumps(json{{"details", {{"format", "gguf"}, {"family", "qwen4exp"}}}, {"model_info", {{"general.name", model_id}}},
