@@ -3486,10 +3486,23 @@ class DFlash2Engine {
           D2_CK(cudaStreamSynchronize(st));
           cudaGraph_t g = nullptr;
           D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-          enqueue_ingest_body(chunk);
-          D2_CK(cudaStreamEndCapture(st, &g));
-          D2_CK(cudaGraphInstantiate(&ingest_graph_exec[chunk], g, nullptr, nullptr, 0));
-          cudaGraphDestroy(g);
+          try {
+            enqueue_ingest_body(chunk);
+            D2_CK(cudaStreamEndCapture(st, &g));
+            D2_CK(cudaGraphInstantiate(&ingest_graph_exec[chunk], g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            g = nullptr;
+          } catch (...) {
+            cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+              cudaGraph_t abandoned = nullptr;
+              (void)cudaStreamEndCapture(st, &abandoned);
+              if (abandoned) cudaGraphDestroy(abandoned);
+            }
+            (void)cudaGetLastError();
+            if (g) cudaGraphDestroy(g);
+            throw;
+          }
         } else {
           D2_CK(cudaGraphLaunch(ingest_graph_exec[chunk], st));
         }
@@ -3634,10 +3647,23 @@ class DFlash2Engine {
       D2_CK(cudaStreamSynchronize(st));
       cudaGraph_t g = nullptr;
       D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-      enqueue_draft_body(B, true);
-      D2_CK(cudaStreamEndCapture(st, &g));
-      D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
-      cudaGraphDestroy(g);
+      try {
+        enqueue_draft_body(B, true);
+        D2_CK(cudaStreamEndCapture(st, &g));
+        D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
+        cudaGraphDestroy(g);
+        g = nullptr;
+      } catch (...) {
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+          cudaGraph_t abandoned = nullptr;
+          (void)cudaStreamEndCapture(st, &abandoned);
+          if (abandoned) cudaGraphDestroy(abandoned);
+        }
+        (void)cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        throw;
+      }
     } else {
       D2_CK(cudaGraphLaunch(graph_exec[B], st));
     }
@@ -3663,10 +3689,23 @@ class DFlash2Engine {
         D2_CK(cudaStreamSynchronize(st));
         cudaGraph_t g = nullptr;
         D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
-        enqueue_draft_body(B, true);
-        D2_CK(cudaStreamEndCapture(st, &g));
-        D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
-        cudaGraphDestroy(g);
+        try {
+          enqueue_draft_body(B, true);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          throw;
+        }
       } else {
         D2_CK(cudaGraphLaunch(graph_exec[B], st));
         D2_CK(cudaStreamSynchronize(st));

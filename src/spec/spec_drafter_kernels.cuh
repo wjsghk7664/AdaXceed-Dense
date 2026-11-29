@@ -1425,17 +1425,19 @@
       return (e && *e) ? (*e != '0' ? 1 : 0) : -1;
     }();
     const int rb_m = std::min(R, kGemvRows);
-    const auto* m_gu_e = E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(m_t_gu))), rb_m);
-    const auto* m_dn_e = E->need("expert_down", m_t_down, rb_m);
+    // Speculative drafter experts never alter the target distribution (drafter_file.h): in Exact/Reproducible or
+    // verify mode (mtp_s1 == true) run S1 directly without demanding a target-model Exact verdict on drafter formats.
+    const bool mtp_s1 = mtp_s1_env >= 0 ? (mtp_s1_env != 0) : (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.verify);
+    const auto* m_gu_e = mtp_s1 ? nullptr : E->pick("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(m_t_gu))), rb_m);
+    const auto* m_dn_e = mtp_s1 ? nullptr : E->pick("expert_down", m_t_down, rb_m);
     Dims dm = D;
     if (m_exp_ff > 0) dm.ff = m_exp_ff;
-    const bool mtp_s1 = mtp_s1_env >= 0 ? (mtp_s1_env != 0) : (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.verify);
     if (!mtp_s1 && (m_gu_e && m_gu_e->impl == "dense2") &&
         dense::expert_gate_up2_supported(static_cast<int>(m_t_gu), dm, m_slab_gu))
       dense::launch_expert_gate_up2(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st);
     else
       launch_expert_gate_up(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st);
-    if (!mtp_s1 && m_dn_e->impl == "dense2" &&
+    if (!mtp_s1 && (m_dn_e && m_dn_e->impl == "dense2") &&
         dense::expert_down2_supported(static_cast<int>(m_t_down), dm, m_down_row))
       dense::launch_expert_down2(static_cast<int>(m_t_down), d_hdr, cell_ptr, m_slab_gu, m_down_row, hbuf, dm, dbuf, C, st);
     else
@@ -1602,6 +1604,34 @@
         std::fprintf(stderr, "qsa long: VX_QSA_LONG_FROM=%s overrides the measured first positions\n", f);
       }
     }
+    // Exception-safe CUDA graph capture helper: always terminates stream capture on unwind so a fallback path
+    // never inherits a stream stuck in capture mode ("capturing stream has unjoined work").
+    auto capture_spec_graph = [&](auto&& fn, bool keep_for_s3) -> cudaGraphExec_t {
+      cudaGraph_t g = nullptr;
+      cudaGraphExec_t ge = nullptr;
+      VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+      try {
+        fn();
+        VX_CK(cudaStreamEndCapture(st, &g));
+        VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
+        if (keep_for_s3) E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
+        else VX_CK(cudaGraphDestroy(g));
+        g = nullptr;
+        return ge;
+      } catch (...) {
+        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+          cudaGraph_t abandoned = nullptr;
+          (void)cudaStreamEndCapture(st, &abandoned);
+          if (abandoned) cudaGraphDestroy(abandoned);
+        }
+        (void)cudaGetLastError();
+        if (g) cudaGraphDestroy(g);
+        if (ge) cudaGraphExecDestroy(ge);
+        throw;
+      }
+    };
+    struct ResetCap { bool& s; bool& l; ~ResetCap() { s = false; l = false; } } reset_cap{cap_short, cap_long};
     for (int sv = 0; sv < 3; ++sv) {
       if ((sv == 1 && !short_graphs) || (sv == 2 && long_from.empty())) continue;
       cap_short = sv == 1;
@@ -1609,18 +1639,12 @@
       const int key = sv == 1 ? kShortKey : sv == 2 ? kLongKey : 0;
       if (!attached_steps) for (int R : buckets) {
         if (sv == 2 && !long_from.count(R)) continue;
-        cudaGraph_t g;
         FloorGraphUse floor_use;
-        VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-        {
+        cudaGraphExec_t ge = capture_spec_graph([&] {
           struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
           floor_capture = &floor_use;
           enqueue_main(R);
-        }
-        VX_CK(cudaStreamEndCapture(st, &g));
-        cudaGraphExec_t ge;
-        VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-        E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
+        }, true);
         g_main[R + key] = ge;
         floor_main_use[R + key] = floor_use;
       } else if (vx_s7_opt_on() && (sv == 1 || (sv == 2 && n_qsa > 0)) && E) {
@@ -1636,36 +1660,17 @@
       if (mtp)
         for (int R : mbuckets) {
           if (sv == 2 && !long_from.count(R)) continue;
-          cudaGraph_t g;
-          VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-          enqueue_mtp(R);
-          VX_CK(cudaStreamEndCapture(st, &g));
-          cudaGraphExec_t ge;
-          VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-          VX_CK(cudaGraphDestroy(g));
-          g_mtp[R + key] = ge;
+          g_mtp[R + key] = capture_spec_graph([&] { enqueue_mtp(R); }, false);
           if (mtp_prefix_supported()) {
             // Keep every Full graph for continuation/root/draft and unsupported modes.
             // This map does not use main-only FloorGraphUse/capture metadata.
-            VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            enqueue_mtp(R, MtpStepKind::PrefixCacheOnly);
-            VX_CK(cudaStreamEndCapture(st, &g));
-            VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-            VX_CK(cudaGraphDestroy(g));
-            g_mtp_prefix[R + key] = ge;
+            g_mtp_prefix[R + key] = capture_spec_graph([&] { enqueue_mtp(R, MtpStepKind::PrefixCacheOnly); }, false);
           }
           if (side_mtp_worker && R == 1) {
-            VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            enqueue_mtp(R, MtpStepKind::NoHead);
-            VX_CK(cudaStreamEndCapture(st, &g));
-            VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-            VX_CK(cudaGraphDestroy(g));
-            g_mtp_nohead[R + key] = ge;
+            g_mtp_nohead[R + key] = capture_spec_graph([&] { enqueue_mtp(R, MtpStepKind::NoHead); }, false);
           }
         }
     }
-    cap_short = false;
-    cap_long = false;
   }
   void upload_graphs() {
     if (!gpu::Engine::Impl::prewarm_graphs_on() || !st) return;
