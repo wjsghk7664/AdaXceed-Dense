@@ -60,6 +60,9 @@ bool pf_tpep_fp16_wire_enabled(bool hilo);
 bool pf_tpep_cublas_fmt_supported(uint32_t type);
 bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t max_w_elems,
                                  bool all_supported, cudaStream_t s);
+void pf_tpep_cublas_set_active(int dev, bool active);
+void pf_tpep_cublas_invalidate_x(int dev);
+void pf_tpep_clear_moe_ntiles(int dev);
 
 // Patch 15e 16B-aligned Split-Q8_0 (Q8S) Volta TC GEMM (bit-identical to pf_gemm_kernel<T_Q8_0>)
 void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);

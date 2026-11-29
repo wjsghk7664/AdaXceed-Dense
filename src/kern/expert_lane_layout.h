@@ -127,6 +127,58 @@ VX_LANE_HD inline void canonical_row(int type, const uint8_t* lane_mat, int r, u
     for_each_piece(type, i, t, [&](int co, int lo, int n) { copy_bytes(row_out + co, gb + lo, n); });
 }
 #if defined(__CUDACC__)
+// Fast vectorized device staging of one 4-row L4 lane group (gb, 16B-aligned) for superblock ch into canonical shared memory
+// row dst = sw + (r0 + li) * NWS. Bit-identical to for_item_pieces + copy_bytes, but uses coalesced 8B/4B/2B __ldg loads.
+template <int T>
+__device__ __forceinline__ void stage_l4_group_smem(const uint8_t* gb, int li, int lu, int lt, int lj, uint8_t* dst) {
+  static_assert(T == 18 || T == 21 || T == 22, "L4 staging only defined for IQ3_XXS/IQ3_S/IQ2_S");
+  const int h = lt >> 3;
+  constexpr int nwv = nw(T);
+  auto chunk = [&](int o) { return ((li * nwv + (o >> 4)) * 16 + lt) * 16 + (o & 15); };
+  if (lu == 0) {
+    *reinterpret_cast<uint16_t*>(dst) = __ldg(reinterpret_cast<const uint16_t*>(gb + dd(T) + li * 20 + h * 10 + 2 * lj));
+  }
+  if constexpr (T == 18) {  // IQ3_XXS: qs 8B @ 2+8u, aux 4B @ 66+4u
+    const uint64_t qv = __ldg(reinterpret_cast<const uint64_t*>(gb + chunk(8 * lj)));
+    const int aux_lo = lj < 2 ? chunk(40 + 4 * lj) : (lj < 4 ? kA2 + li * 128 + 8 * lt + 4 * (lj - 2) : kA4 + li * 64 + 4 * lt);
+    const uint32_t av = __ldg(reinterpret_cast<const uint32_t*>(gb + aux_lo));
+    uint8_t* qd = dst + 2 + 8 * lu;
+    *reinterpret_cast<uint16_t*>(qd + 0) = static_cast<uint16_t>(qv);
+    *reinterpret_cast<uint32_t*>(qd + 2) = static_cast<uint32_t>(qv >> 16);
+    *reinterpret_cast<uint16_t*>(qd + 6) = static_cast<uint16_t>(qv >> 48);
+    uint8_t* ad = dst + 66 + 4 * lu;
+    *reinterpret_cast<uint16_t*>(ad + 0) = static_cast<uint16_t>(av);
+    *reinterpret_cast<uint16_t*>(ad + 2) = static_cast<uint16_t>(av >> 16);
+  } else if constexpr (T == 21) {  // IQ3_S: qs 8B @ 2+8u, signs 4B @ 74+4u, qh 1B @ 66+u, scales 1B @ 106+(u>>1)
+    const uint64_t qv = __ldg(reinterpret_cast<const uint64_t*>(gb + chunk(8 * lj)));
+    const uint32_t sv = __ldg(reinterpret_cast<const uint32_t*>(gb + chunk(40 + 4 * lj)));
+    const uint8_t qh = __ldg(gb + (lj < 4 ? chunk(60 + lj) : kQh4 + li * 16 + lt));
+    const uint8_t sc = ((lu & 1) == 0) ? __ldg(gb + kSc + li * 40 + 5 * (4 * h + (lu >> 1)) + lj) : 0u;
+    uint8_t* qd = dst + 2 + 8 * lu;
+    *reinterpret_cast<uint16_t*>(qd + 0) = static_cast<uint16_t>(qv);
+    *reinterpret_cast<uint32_t*>(qd + 2) = static_cast<uint32_t>(qv >> 16);
+    *reinterpret_cast<uint16_t*>(qd + 6) = static_cast<uint16_t>(qv >> 48);
+    uint8_t* sd = dst + 74 + 4 * lu;
+    *reinterpret_cast<uint16_t*>(sd + 0) = static_cast<uint16_t>(sv);
+    *reinterpret_cast<uint16_t*>(sd + 2) = static_cast<uint16_t>(sv >> 16);
+    dst[66 + lu] = qh;
+    if ((lu & 1) == 0) dst[106 + (lu >> 1)] = sc;
+  } else {  // IQ2_S (22): qs 4B @ 2+4u, signs 4B @ 34+4u, qh 1B @ 66+u, scales 1B @ 74+u
+    const uint32_t qv = __ldg(reinterpret_cast<const uint32_t*>(gb + chunk(4 * lj)));
+    const uint32_t sv = __ldg(reinterpret_cast<const uint32_t*>(gb + chunk(20 + 4 * lj)));
+    const uint8_t qh = __ldg(gb + (lj < 4 ? chunk(40 + lj) : kQ4 + li * 32 + 2 * lt));
+    const uint8_t sc = __ldg(gb + (lj < 4 ? chunk(44 + lj) : kQ4 + li * 32 + 2 * lt + 1));
+    uint8_t* qd = dst + 2 + 4 * lu;
+    *reinterpret_cast<uint16_t*>(qd + 0) = static_cast<uint16_t>(qv);
+    *reinterpret_cast<uint16_t*>(qd + 2) = static_cast<uint16_t>(qv >> 16);
+    uint8_t* sd = dst + 34 + 4 * lu;
+    *reinterpret_cast<uint16_t*>(sd + 0) = static_cast<uint16_t>(sv);
+    *reinterpret_cast<uint16_t*>(sd + 2) = static_cast<uint16_t>(sv >> 16);
+    dst[66 + lu] = qh;
+    dst[74 + lu] = sc;
+  }
+}
+
 // nn rows (nn % 4 == 0) of a lane matrix (lane_rows = their first group) back to canonical rows of rb bytes in dst, by the
 // thread block (block-strided over (row, lane); no barrier inside - the caller syncs). dst must be global memory if a
 // reader of the rows uses __ldg (deq32 does; local memory is invalid for __ldg). For the S3

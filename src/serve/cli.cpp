@@ -1885,8 +1885,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
     const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
     const bool ms = (s_ms && *s_ms && std::atoi(s_ms) != 0);
     if (mm != 0) {
-      std::printf("spec policy: active decoders >=3 cap draft depth (3..4 -> <=1, >=5 or residency<0.45 -> %s; VX_SCHED_MULTI_MODE=0 disables)\n",
-                  ms ? "<=1 up to 8" : "0");
+      const bool ms_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+      const bool full_vram = backends[0]->info().tp_ep || (backends[0]->info().expert_residency >= 0.95 && !ms_off);
+      if (full_vram) {
+        std::printf("spec policy: full-VRAM batch-MTP (m=2..4 -> fair<=4, m>=5 -> fair<=2; VX_SCHED_MULTI_MODE=0 disables)\n");
+      } else {
+        std::printf("spec policy: active decoders >=3 cap draft depth (3..4 -> <=1, >=5 or residency<0.45 -> %s; VX_SCHED_MULTI_MODE=0 disables)\n",
+                    ms ? "<=1 up to 8" : "0");
+      }
     }
   }
   auto sched = std::make_unique<Scheduler>(*backends[0], sched_config(a, *backends[0], &m));

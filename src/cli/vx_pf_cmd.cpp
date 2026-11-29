@@ -203,12 +203,15 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   return c;
 }
 
-gpu::PfConfig pf_config(const Opt& o) {
+gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   gpu::PfConfig p;
   p.chunk = std::stoi(get(o, "chunk", "16384"));
   p.sub = std::stoi(get(o, "sub", "4096"));
   p.bufs = std::stoi(get(o, "bufs", "2"));
-  p.hilo = !has(o, "single");
+  const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
+  const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
+                          !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
+  p.hilo = !has(o, "single") && !opt_pf_hi;
   p.timing = has(o, "timing");
   p.logit_rows = std::stoi(get(o, "logit-rows", "64"));
   p.sel_rows = std::stoi(get(o, "sel-rows", "256"));
@@ -257,7 +260,7 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   const auto mf = gguf::ModelFiles::open(pos[0]);
   const auto mb = model::bind_qwen4exp(mf);
   gpu::Config c = engine_config(o, 256, 1);
-  gpu::PfConfig pc = pf_config(o);
+  gpu::PfConfig pc = pf_config(o, c.sel);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
   reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests));
@@ -296,7 +299,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     ps.push_back(std::move(p));
   }
   gpu::Config c = engine_config(o, longest, ps.size());
-  gpu::PfConfig pc = pf_config(o);
+  gpu::PfConfig pc = pf_config(o, c.sel);
   if (!has(o, "bufs")) {
     double layer_max = 0.0;
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));

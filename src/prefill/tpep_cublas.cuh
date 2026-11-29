@@ -169,7 +169,9 @@ TpCublasDev& pf_tpep_cublas_dev(int dev);
 bool pf_tpep_cublas_enabled(bool hilo);
 void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_cublas_mark_tpep_active(int dev);
+void pf_tpep_cublas_set_active(int dev, bool active);
 bool pf_tpep_cublas_is_tpep_active(int dev);
+void pf_tpep_clear_moe_ntiles(int dev);
 bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
                                        bool hilo, cudaStream_t s, float alpha = 1.0f);

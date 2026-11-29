@@ -387,6 +387,7 @@ class GpuBackend final : public Backend {
     uint64_t eff_vram = 0;
     uint64_t card_tier_vram = 0;
     uint64_t min_stage_eff_vram = 0;
+    uint64_t sum_stage_eff_vram = 0;
     uint64_t min_stage_tier_vram = 0;
     size_t n_planned_stages = 1;
     bool planned_tp_ep = false;
@@ -499,6 +500,7 @@ class GpuBackend final : public Backend {
                     const uint64_t sv = effective_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
                     const uint64_t tv = tier_vram_for_device(g.vram_total, g.index);
                     min_stage_eff_vram = (min_stage_eff_vram == 0) ? sv : std::min(min_stage_eff_vram, sv);
+                    sum_stage_eff_vram += sv;
                     min_stage_tier_vram = (min_stage_tier_vram == 0) ? tv : std::min(min_stage_tier_vram, tv);
                   }
                 }
@@ -530,6 +532,7 @@ class GpuBackend final : public Backend {
         std::string norm_stages;
         n_planned_stages = std::max<size_t>(1, raw_toks.size());
         min_stage_eff_vram = 0;
+        sum_stage_eff_vram = 0;
         min_stage_tier_vram = 0;
         for (size_t si = 0; si < raw_toks.size(); ++si) {
           const int sdev = resolve_gpu_token(raw_toks[si], pr.gpus);
@@ -540,6 +543,7 @@ class GpuBackend final : public Backend {
               const uint64_t sv = effective_vram_budget(g.vram_total, g.vram_free, g.driver_model, g.index);
               const uint64_t tv = tier_vram_for_device(g.vram_total, g.index);
               min_stage_eff_vram = (min_stage_eff_vram == 0) ? sv : std::min(min_stage_eff_vram, sv);
+              sum_stage_eff_vram += sv;
               min_stage_tier_vram = (min_stage_tier_vram == 0) ? tv : std::min(min_stage_tier_vram, tv);
             }
           }
@@ -704,10 +708,17 @@ class GpuBackend final : public Backend {
           const int n_phys = ci_host.physical_cores > 0 ? ci_host.physical_cores : 8;
           const double cpu_lane_gbs =
               plan::estimate_stage_cpu_lane_gbs(host_dram_bw_gbs, n_phys, static_cast<int>(n_planned_stages));
+          const double min_stage_share =
+              (has_multi_stages && !planned_tp_ep && sum_stage_eff_vram > 0)
+                  ? std::clamp(static_cast<double>(min_stage_eff_vram) / static_cast<double>(sum_stage_eff_vram),
+                               0.25 / static_cast<double>(std::max<size_t>(1, n_planned_stages)), 1.0)
+                  : (1.0 / static_cast<double>(std::max<size_t>(1, n_planned_stages)));
           const uint64_t stg_dense =
-              has_multi_stages ? ((mb.bytes.dense / n_planned_stages) + 550'000'000ULL) : mb.bytes.dense;
+              has_multi_stages ? (static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * min_stage_share) + 550'000'000ULL)
+                               : mb.bytes.dense;
           const uint64_t stg_exp =
-              has_multi_stages ? (mb.bytes.routed_expert / n_planned_stages) : mb.bytes.routed_expert;
+              has_multi_stages ? static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * min_stage_share)
+                               : mb.bytes.routed_expert;
           uint64_t bgt_kv_tok = kv_b_per_tok;
           uint64_t bgt_state_slot = state_b_per_slot;
           uint64_t bgt_extra_fixed = 0;
@@ -1149,7 +1160,7 @@ class GpuBackend final : public Backend {
         const int tpep_d = (env_tpep_d && *env_tpep_d) ? std::atoi(env_tpep_d) : 7;
         const char* env_tpep_c = std::getenv("VX_TPEP_AUTO_CONF");
         const float tpep_c = (env_tpep_c && *env_tpep_c) ? static_cast<float>(std::atof(env_tpep_c)) : 0.4f;
-        if (multi_tpep && !sr_dr.tier && fv_ap >= 0.95 && tpep_d > 3 &&
+        if ((multi_tpep || multi_pp) && !sr_dr.tier && fv_ap >= 0.95 && tpep_d > 3 &&
             c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance && !c.sel.verify) {
           info_.auto_draft_nodes = tpep_d;
           info_.auto_draft_conf = tpep_c;
@@ -1158,8 +1169,12 @@ class GpuBackend final : public Backend {
           info_.auto_draft_conf = 0.5f;
         }
       }
+      const std::string ap_lbl =
+          (info_.auto_draft_nodes > 3)
+              ? std::format("chain{}c{:.1f}", info_.auto_draft_nodes, info_.auto_draft_conf)
+              : ap;
       draft_policy_note = std::format("draft policy auto -> {} (nodes={} conf={:.2f}; {})\n",
-                                      ap, info_.auto_draft_nodes, info_.auto_draft_conf, why);
+                                      ap_lbl, info_.auto_draft_nodes, info_.auto_draft_conf, why);
       const std::string dr_opt = get(eff_opts, "depth-rule", "");
       if (!dr_opt.empty()) {
         if (dr_opt != "none" && dr_opt != "0" && dr_opt != "off") {

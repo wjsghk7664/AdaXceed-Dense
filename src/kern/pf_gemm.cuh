@@ -1514,19 +1514,32 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_kernel(const
         if (!live) continue;
       }
 #endif
-      // L4 lane layout (VX_EXP_LANE_LAYOUT=1): 4-row lane group at wrow0 + r0 * a.row_bytes; reconstruct superblock ch into sw + (r0 + i) * ST::NWS
+      // L4 lane layout (VX_EXP_LANE_LAYOUT=1): 4-row lane group at wrow0 + r0 * a.row_bytes; vectorized staging into sw
       const int li = lane >> 3, lu = lane & 7, lt = ((ch & 1) << 3) | lu, lj = ((ch >> 1) * 3) % 5;
-      const int cb0 = ch * ST::CB;
-      for (int r0 = 0; r0 < 32; r0 += 4) {
-        uint8_t* dst = reinterpret_cast<uint8_t*>(sw + (r0 + li) * ST::NWS);
-        if (r0 + li < nrows) {
-          const uint8_t* gb = wrow0 + static_cast<int64_t>(r0) * a.row_bytes;
-          lane::for_item_pieces(T, li, lt, lj, [&](int co, int lo, int n) {
-            if ((co == cb0 && lu != 0) || (T == 21 && co >= cb0 + 106 && (lu & 1) != 0)) return;
-            lane::copy_bytes(dst + (co - cb0), gb + lo, n);
-          });
-        } else {
-          if (lu == 0) *reinterpret_cast<uint16_t*>(dst) = 0;
+      if constexpr (T == T_IQ3_XXS || T == T_IQ3_S || T == T_IQ2_S) {
+#pragma unroll 1
+        for (int r0 = 0; r0 < 32; r0 += 4) {
+          uint8_t* dst = reinterpret_cast<uint8_t*>(sw + (r0 + li) * ST::NWS);
+          if (r0 + li < nrows) {
+            const uint8_t* gb = wrow0 + static_cast<int64_t>(r0) * a.row_bytes;
+            lane::stage_l4_group_smem<T>(gb, li, lu, lt, lj, dst);
+          } else {
+            if (lu == 0) *reinterpret_cast<uint16_t*>(dst) = 0;
+          }
+        }
+      } else {
+        const int cb0 = ch * ST::CB;
+        for (int r0 = 0; r0 < 32; r0 += 4) {
+          uint8_t* dst = reinterpret_cast<uint8_t*>(sw + (r0 + li) * ST::NWS);
+          if (r0 + li < nrows) {
+            const uint8_t* gb = wrow0 + static_cast<int64_t>(r0) * a.row_bytes;
+            lane::for_item_pieces(T, li, lt, lj, [&](int co, int lo, int n) {
+              if ((co == cb0 && lu != 0) || (T == 21 && co >= cb0 + 106 && (lu & 1) != 0)) return;
+              lane::copy_bytes(dst + (co - cb0), gb + lo, n);
+            });
+          } else {
+            if (lu == 0) *reinterpret_cast<uint16_t*>(dst) = 0;
+          }
         }
       }
     } else {

@@ -1954,18 +1954,19 @@ void Scheduler::decode_window_sync() {
     if (used >= rows) break;
     int fair = (rows - used) / (m - i);
     if (!c_.reproducible && (multi_mode == 1 || (multi_mode < 0 && b_.info().drafter)) && m >= 2) {
-      if (b_.info().tp_ep && !offload) {
+      const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
+      const bool ms_explicit_off = (s_ms && *s_ms && std::atoi(s_ms) == 0);
+      const bool ms_explicit_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
+      const double f_res = b_.info().expert_residency;
+      if (!offload && (b_.info().tp_ep || (f_res >= 0.95 && !ms_explicit_off))) {
         static const int env_f2 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M2"); return (s && *s) ? std::atoi(s) : 4; }();
         static const int env_f4 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M4"); return (s && *s) ? std::atoi(s) : 4; }();
         static const int env_f8 = [] { const char* s = std::getenv("VX_TPEP_FAIR_M8"); return (s && *s) ? std::atoi(s) : 2; }();
         const int cap = (m == 2) ? env_f2 : (m <= 4 ? env_f4 : env_f8);
         if (cap > 0) fair = std::min(fair, cap);
       } else if (m >= 3) {
-        const char* s_ms = std::getenv("VX_SERVE_MULTI_SPEC");
-        const bool multi_spec_on = (s_ms && *s_ms && std::atoi(s_ms) != 0);
-        const double f_res = b_.info().expert_residency;
-        const bool allow_d1 = (!offload && ((multi_spec_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
-                              (multi_spec_on && f_res >= 0.80 && m <= 4 && rows >= 8);
+        const bool allow_d1 = (!offload && ((ms_explicit_on ? m <= 8 : m <= 4) && rows >= 2 * m)) ||
+                              (ms_explicit_on && f_res >= 0.80 && m <= 4 && rows >= 8);
         fair = allow_d1 ? std::min(fair, 2) : 1;
       }
     }

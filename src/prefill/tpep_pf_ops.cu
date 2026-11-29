@@ -2470,8 +2470,19 @@ void pf_tpep_cublas_mark_tpep_active(int dev) {
   if (dev >= 0 && dev < 64) g_tpep_active_by_dev[dev].store(true, std::memory_order_relaxed);
 }
 
+void pf_tpep_cublas_set_active(int dev, bool active) {
+  if (dev >= 0 && dev < 64) g_tpep_active_by_dev[dev].store(active, std::memory_order_relaxed);
+}
+
 bool pf_tpep_cublas_is_tpep_active(int dev) {
   return (dev >= 0 && dev < 64) && g_tpep_active_by_dev[dev].load(std::memory_order_relaxed);
+}
+
+void pf_tpep_clear_moe_ntiles(int dev) {
+  if (dev >= 0 && dev < 64) {
+    g_tpep_ntiles_by_dev[dev].store(nullptr, std::memory_order_relaxed);
+    g_tpep_t64_ntiles_by_dev[dev].store(nullptr, std::memory_order_relaxed);
+  }
 }
 
 bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s) {
@@ -2495,8 +2506,12 @@ bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool n
           if (g_cublas_api.create_fn(&D.handle) == 0) {
             if (g_cublas_api.set_math_fn) g_cublas_api.set_math_fn(D.handle, TpCublasApi::MATH_TC);
             const size_t ws_b = (free_b >= (64ull << 20)) ? (4ull << 20) : ((free_b >= (36ull << 20)) ? (2ull << 20) : (1ull << 20));
-            if (g_cublas_api.set_ws_fn && cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
-              g_cublas_api.set_ws_fn(D.handle, D.ws, ws_b);
+            if (g_cublas_api.set_ws_fn) {
+              if (cudaMalloc(&D.ws, ws_b) == cudaSuccess) {
+                g_cublas_api.set_ws_fn(D.handle, D.ws, ws_b);
+              } else {
+                (void)cudaGetLastError();
+              }
             }
             D.usable = true;
           }
@@ -2506,8 +2521,10 @@ bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool n
     }
   }
   if (!D.usable) return false;
-  constexpr size_t kGuardB = (2ull << 20);
+  constexpr size_t kGuardB = (32ull << 20);
   constexpr size_t kMinSliceE = 128ull * 2560ull;  // 640 KB min row-slice buffer (128+ rows @ K=2560)
+  constexpr size_t kMaxXSliceE = (8ull << 20);     // cap X_hi / X_lo at 16 MB each (row-sliced cleanly for sub=4096)
+  if (x_elems > kMaxXSliceE) x_elems = kMaxXSliceE;
   if (w_elems > D.w_cap) {
     size_t free_b = 0, tot_b = 0;
     cudaMemGetInfo(&free_b, &tot_b);
@@ -2696,8 +2713,8 @@ void pf_launch_hc_q8s(const PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s
   const bool hilo = (a.hilo != 0) && (a.xl != nullptr);
   int dev = 0;
   if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
-    pf_tpep_cublas_mark_tpep_active(dev);
-    if (pf_tpep_cublas_enabled(hilo) && a.raw_x && a.n_tok >= 16 && (a.K & 7) == 0 && (a.raw_ldx & 3) == 0) {
+    if (pf_tpep_cublas_is_tpep_active(dev) && pf_tpep_cublas_enabled(hilo) && a.raw_x && a.n_tok >= 16 &&
+        (a.K & 7) == 0 && (a.raw_ldx & 3) == 0) {
       const size_t w_e = static_cast<size_t>(a.M) * static_cast<size_t>(a.K);
       const size_t x_e = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K);
       if (pf_tpep_cublas_ensure_ready(dev, w_e, x_e, hilo, s)) {

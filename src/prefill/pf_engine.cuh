@@ -882,7 +882,7 @@ struct Prefiller::Impl {
                  o_iq = carve(qsa, s * D.ix_heads * D.ix_dim), o_rk = carve(qsa, s * D.ix_dim), o_qo = carve(qsa, s * qq),
                  o_io = carve(qsa, s * D.ix_heads * D.ix_dim), o_att = carve(qsa, s * qq);
     const size_t o_g = carve(moe, cpos * D.ff), o_u = carve(moe, cpos * D.ff),
-                 o_h = I.tp_dense_active ? o_g : carve(moe, cpos * D.ff),
+                 o_h = o_g,
                  o_gs = carve(moe, s * fs), o_us = carve(moe, s * fs), o_hs = carve(moe, s * fs), o_ds = carve(moe, s * D.H);
     const size_t o_normed = I.tp_dense_active ? carve(hc_ple, s * D.HCH) : 0;
     const size_t o_mw = I.tp_dense_active ? carve(hc_ple, s * D.HCH) : 0;
@@ -1013,9 +1013,13 @@ struct Prefiller::Impl {
     pf_prep_x_kernel<<<n, 256, 0, cs>>>(x, ldx, K, n, pb.h, need_lo ? pb.l : nullptr, pb.s, pb.sum);
     VX_CK(cudaGetLastError());
   }
+  bool pf_fast_sm70() const {
+    return I.cfg.card.cc_major >= 7 && I.cfg.sel.mode == Mode::Default &&
+           !I.cfg.sel.require_batch_invariance && !I.cfg.sel.verify;
+  }
   void prep_dense(const float* x, int64_t ldx, int K, int n, PrepBuf& pb, size_t max_w_elems, bool all_supported) {
     if (K % 32) fail("prefill: GEMM input width {} not a multiple of 32", K);
-    if (tpep && all_supported &&
+    if ((tpep || pf_fast_sm70()) && all_supported &&
         pf_tpep_can_skip_prep_dense(I.cfg.device, eff_hilo(), n, K, max_w_elems, true, cs)) {
       pb.raw_x = x;
       pb.raw_ldx = ldx;
@@ -1317,6 +1321,10 @@ struct Prefiller::Impl {
       for (const auto& r : reqs) R.saved.push_back({r.req, I.reqs[r.req].pos, I.reqs[r.req].hist.size(), I.reqs[r.req].last_eos});
     R.t_start = static_cast<double>(platform::now_ns()) * 1e-9;
     if (tier_owner) R.tier_start = tier_owner->stats();
+    const bool fast_cublas_on = (tpep != nullptr) || pf_fast_sm70();
+    pf_tpep_cublas_set_active(I.cfg.device, fast_cublas_on);
+    pf_tpep_cublas_invalidate_x(I.cfg.device);
+    if (!fast_cublas_on) pf_tpep_clear_moe_ntiles(I.cfg.device);
     // Engine::open_request zeroes the request state with cudaMemset on the legacy stream, which has no order with the
     // non-blocking compute stream: wait for it
     VX_CK(cudaDeviceSynchronize());
@@ -1353,14 +1361,16 @@ struct Prefiller::Impl {
     }
     {
       int pass_lim = R.CR;
-      if (I.tp_dense_active && R.CR > 0) {
+      if ((I.tp_dense_active || pf_fast_sm70()) && R.CR > 0) {
         size_t total_toks = 0;
         for (const auto& rq : reqs) total_toks += rq.tokens.size();
         if (total_toks > static_cast<size_t>(R.CR)) {
           const size_t np = (total_toks + static_cast<size_t>(R.CR) - 1) / static_cast<size_t>(R.CR);
           const size_t bal = (total_toks + np - 1) / np;
           const size_t bal8 = (bal + 7) & ~size_t(7);
-          pass_lim = static_cast<int>(std::min<size_t>(static_cast<size_t>(R.CR), std::max<size_t>(bal, bal8)));
+          const size_t cand = std::min<size_t>(static_cast<size_t>(R.CR), std::max<size_t>(bal, bal8));
+          if (!pp || ((total_toks + cand - 1) / cand == np)) pass_lim = static_cast<int>(cand);
+          else if ((total_toks + bal - 1) / bal == np) pass_lim = static_cast<int>(bal);
         }
       }
       std::vector<Piece> cur;
@@ -2152,10 +2162,16 @@ struct Prefiller::Impl {
         pf_moe_route_kernel<<<n_f, 512, 0, cs>>>(hk_f, rlog, shl, D, k_keep, far_renorm, chosen, wts, sg, fast_fp32_math());
       }
       const int cells = n_f * k_keep;
-      if (tpep) {
-        pf_tpep_moe_plan(chosen, cells, I.tp_ep_lo, I.tp_ep_hi, eptr, cnt, off, fill, tiles, n_tiles,
+      static const int env_pf_t64_moe = [] {
+        const char* s = std::getenv("VX_PF_T64_MOE");
+        return (s && *s) ? std::atoi(s) : 1;
+      }();
+      const bool use_t64_moe = (tpep != nullptr) || (pf_fast_sm70() && env_pf_t64_moe != 0 && D.n_expert <= 512);
+      if (use_t64_moe) {
+        pf_tpep_moe_plan(chosen, cells, tpep ? I.tp_ep_lo : 0, tpep ? I.tp_ep_hi : D.n_expert, eptr, cnt, off, fill, tiles, n_tiles,
                          d_route + static_cast<size_t>(l) * D.n_expert, d_flags, order, cs);
       } else {
+        pf_tpep_clear_moe_ntiles(I.cfg.device);
         pf_moe_hist_kernel<<<(cells + 255) / 256, 256, 0, cs>>>(chosen, cells, cnt);
         pf_moe_plan_kernel<<<1, 512, 0, cs>>>(cnt, eptr, off, fill, tiles, n_tiles, d_route + static_cast<size_t>(l) * D.n_expert,
                                               D.n_expert, d_flags, order);
@@ -2220,7 +2236,7 @@ struct Prefiller::Impl {
           a.w_off = w.slab_gu;
           a.y = ubuf;
           pf_launch(w.t_gu, a, gu_grid, cs);
-          if (tpep) {
+          if (use_t64_moe) {
             pf_tpep_silu_mul_dyn(gbuf, ubuf, D.ff, hbuf, npos, n_tiles, order, cs);
             PB.raw_x = hbuf;
             PB.raw_ldx = D.ff;
@@ -3769,8 +3785,16 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   } else if (pf_host::pf_should_auto_1buf(stage_layer_max, e.cfg.card.vram)) {
     cfg.bufs = 1;
   }
-  const double reserve_budget_b =
+  double reserve_budget_b =
       static_cast<double>(e.prefill_reserve_bytes) + static_cast<double>(16ULL << 20);
+  if (!e.tp_dense_active && e.n_ram == 0 && source == nullptr && e.cfg.track_opts.count("s7")) {
+    VX_CK(cudaSetDevice(e.cfg.device));
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (300ULL << 20)) {
+      const double free_budget = static_cast<double>(free_b - (256ULL << 20));
+      if (free_budget > reserve_budget_b) reserve_budget_b = free_budget;
+    }
+  }
   if (!explicit_chunk && allow_lossy_pf) {
     const char* env_auto_chunk = std::getenv("VX_AUTO_PF_CHUNK");
     const bool auto_chunk_on = !(env_auto_chunk && env_auto_chunk[0] == '0');
