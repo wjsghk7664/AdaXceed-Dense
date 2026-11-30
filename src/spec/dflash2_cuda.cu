@@ -163,7 +163,15 @@ int pin_thread_to_device_numa(int dev, const char* env_name) {
       if (req_cpu == -2) return -1; // explicitly disabled
     }
   }
-  if (req_cpu < 0) {
+  cpu_set_t cs;
+  CPU_ZERO(&cs);
+  int first_cpu = -1;
+  int count = 0;
+  if (req_cpu >= 0 && req_cpu < CPU_SETSIZE) {
+    CPU_SET(req_cpu, &cs);
+    first_cpu = req_cpu;
+    count = 1;
+  } else {
     char bus_id[64] = {};
     if (cudaDeviceGetPCIBusId(bus_id, sizeof(bus_id), dev) == cudaSuccess) {
       std::string pci(bus_id);
@@ -172,17 +180,38 @@ int pin_thread_to_device_numa(int dev, const char* env_name) {
       std::ifstream f("/sys/bus/pci/devices/" + pci + "/local_cpulist");
       std::string line;
       if (f && std::getline(f, line) && !line.empty()) {
-        req_cpu = std::atoi(line.c_str());
+        // Pin to the entire NUMA-local CPU mask (e.g. "24-31,88-95") rather than only the
+        // first core, so an IRQ thread (e.g. PCIe aerdrv) on core 0 of the node cannot starve
+        // the DFlash2 worker thread.
+        const char* p = line.c_str();
+        while (*p) {
+          while (*p == ' ' || *p == ',' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+          if (!*p) break;
+          char* end1 = nullptr;
+          long lo = std::strtol(p, &end1, 10);
+          if (end1 == p) break;
+          long hi = lo;
+          p = end1;
+          if (*p == '-') {
+            ++p;
+            char* end2 = nullptr;
+            long v = std::strtol(p, &end2, 10);
+            if (end2 != p) { hi = v; p = end2; }
+          }
+          if (hi < lo) std::swap(lo, hi);
+          for (long c = lo; c <= hi; ++c) {
+            if (c >= 0 && c < CPU_SETSIZE) {
+              CPU_SET(static_cast<int>(c), &cs);
+              if (first_cpu < 0) first_cpu = static_cast<int>(c);
+              ++count;
+            }
+          }
+        }
       }
     }
   }
-  if (req_cpu >= 0 && req_cpu < CPU_SETSIZE) {
-    cpu_set_t cs;
-    CPU_ZERO(&cs);
-    CPU_SET(req_cpu, &cs);
-    if (pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) == 0) {
-      return req_cpu;
-    }
+  if (count > 0 && pthread_setaffinity_np(pthread_self(), sizeof(cs), &cs) == 0) {
+    return first_cpu;
   }
   return -1;
 }
@@ -1145,7 +1174,11 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (const char* aw = std::getenv("VX_DFLASH2_A1_WAIT_US"); aw && *aw) s->a1_wait_us = std::max(0, std::atoi(aw));
   if (const char* ww = std::getenv("VX_DFLASH2_W0_WAIT_US"); ww && *ww) s->w0_wait_us = std::max(0, std::atoi(ww));
   if (const char* wwd = std::getenv("VX_DFLASH2_W0_WAIT_D"); wwd && *wwd) s->w0_wait_d = std::max(2, std::atoi(wwd));
-  if (const char* nb = std::getenv("VX_DFLASH2_NONBLOCK"); nb && *nb) s->nonblock_handoff = (std::atoi(nb) != 0);
+  bool nb_explicit = false;
+  if (const char* nb = std::getenv("VX_DFLASH2_NONBLOCK"); nb && *nb) {
+    s->nonblock_handoff = (std::atoi(nb) != 0);
+    nb_explicit = true;
+  }
   if (const char* ap = std::getenv("VX_DFLASH2_ASYNC"); ap && *ap) s->async_prefetch = (std::atoi(ap) != 0);
   if (const char* wk = std::getenv("VX_DFLASH2_WORKER"); wk && *wk) s->worker_on = (std::atoi(wk) != 0);
   if (const char* el = std::getenv("VX_DFLASH2_EARLY_L45"); el && *el) s->early_l45_on = (std::atoi(el) != 0);
@@ -1192,6 +1225,10 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
       if (v2 >= 0 && v2 < ndev && v2 != s->draft_device && v2 != target_device) {
         s->draft_device2 = v2;
       }
+    }
+    if (!nb_explicit && s->draft_device2 < 0) {
+      // Single-drafter (4+1) hybrid mode: ~0.33 ms wait at d=2 captures 100% of d=2 handoffs (+8.5 tok/s).
+      s->nonblock_handoff = false;
     }
     std::string gguf_shard1 = mf.shards().empty() ? "" : mf.shards()[0].path.string();
     if (const auto* te = mf.tensor("token_embd.weight"); te && te->shard >= 0 &&
