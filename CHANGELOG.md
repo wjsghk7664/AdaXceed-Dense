@@ -4,6 +4,34 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 
 ---
 
+## [0.1.1] - 2026-11-30
+
+### Core Engine & Multi-GPU Serving (`CUDAXceed`)
+- **Async 2-Lane `PP` Concurrent Serving (`VX_PP_LANES`, zero-flag auto-probed)**:
+  - Enabled `max_lanes() == 2` (`decode_launch` / `decode_wait` with disjoint scratch slots) across `SpecEngine`, `GpuBackend`, and `Scheduler`, overlapping `Stage 0..N-2` and drafter execution behind `Stage N-1` in multi-GPU Pipeline Parallelism (`PP`) serving (`N >= 2`).
+  - Automatic 1-lane / 2-lane prober prevents host-CPU contention regressions on NUMA-constrained offload topologies while unlocking large `N=2..8` speedups (`+19%` to `+71%`) with unchanged `TTFT`.
+- **Variable-bpw Tightest-Stage `PP` Prefill & OOM Guard**:
+  - Raised `pc_avs` safety reserve (`0.35 GB` for multi-request/PP), raised `ws_lend` all-VRAM reserve tail (`240 MB`), capped `Prefiller` workspace allocation via live `cudaMemGetInfo` (`cur_free - 144 MiB`) to eliminate `check_link` `probe_alloc` OOMs, and allowed `sub = 512` on tight static-VRAM `PP` stages to unlock `chunk 4096+` (`3.99×` 32K prefill recovery on `3×16 GB` `IQ3_XXS`).
+- **Single-GPU & `PP` Prefill Acceleration & Full-VRAM `PP` `KV-BUDGET`**:
+  - Enabled runtime `libcublas` dense prefill GEMM on single-GPU and `PP` paths, vectorized `L4` staging, balanced prefill chunk pass splitting, fixed asymmetric `PP` `KV-BUDGET` residency sizing, and enabled `100% VRAM` batch-MTP scheduling.
+- **Exception Safety & Exact-Mode Speculative Compatibility**:
+  - Added RAII `cudaStreamEndCapture` unwind guards to all CUDA graph capture sites in `spec_drafter_kernels.cuh` and `dflash2_engine.cuh` so fallback paths never inherit a stream stuck in capture mode.
+  - Fixed `enqueue_mtp()` in `--mode exact` / `--mode reproducible` to dispatch `S1` drafter experts directly without falsely rejecting `IQ4_NL` drafter weights.
+- **Brand, Install & Hygiene Unification**:
+  - Propagated `CX_BRAND_NAME` / `CX_BRAND_SLUG` consistently across `vx --help`, `vx probe`, `vx plan --notice`, `vx serve`, `/v1/models` (`owned_by`), `/api/version`, CMake diagnostics, and `cmake --install` (`share/${CX_BRAND_SLUG}/` with `share/voltaxceed/` lookup fallback).
+  - Normalized repository line endings to LF and stripped UTF-8 BOM from `src/prefill/tpep_pf_ops.cu`.
+
+### Volta `sm_70` Verified 9-Topology Roofline Milestones (`VoltaXceed`)
+- **`T5` (`16+16+32 GB` Pure-PCIe `PP-3`, `NL3-CNY256`, stock `877.5 MHz`)**: `N=8` concurrent serving **`192.4 → 329.7 tok/s` (`+71.4%`, forced 2L `334.7 tok/s`, `TTFT 704 ms`)**; 32K `pf_hi` **`2,667 tok/s` (`+63.0%`)**.
+- **`T3` (`2×16 GB` Pure-PCIe `PP-2`)**: `N=4 172.4 (+68.3%)` / `N=8 160.1 (+42.2%)`, overtaking `1×32 GB` (`135.3`) across every workload.
+- **`iq3_n3` (`3×16 GB` NVLink `IQ3_XXS`)**: 32K `pf_hi` **`764 → 3,052 tok/s` (`3.99×`)**; `vx-serve 8×8192` OOM resolved (`N=4 209.9`, `N=8 187.5`, forced 2L `200.0 tok/s`).
+- **`T9` (`4×16 GB` NVLink `TP-4+EP-4`)**: 32K `pf_hi` **`5,437 tok/s`** (`IQ3_XXS` `5,611 tok/s`), `N=8` **`527.8 tok/s`** (`TTFT 324 ms`).
+
+### 한국어 요약 (`v0.1.1`)
+- **무플래그 비동기 2-레인 `PP` 동시 서빙 (`VX_PP_LANES`)**, **가변 비트폭 최밀 스테이지 `PP` 프리필·OOM 가드**, **단일/`PP` `cuBLAS`·L4 벡터화·균등 패스 프리필**, **CUDA 그래프 캡처 RAII 예외 안전성 및 `--mode exact` MTP 호환 수정**, **전역 브랜드(`CUDAXceed`/`VoltaXceed`) 통일 및 LF/BOM 위생 정리** 완료.
+
+---
+
 ## [0.1.0] - 2026-11-29
 
 First public release of **CUDAXceed** (`sm_61`–`sm_121a` portable upstream base) and **VoltaXceed** (`sm_70` Tesla V100-SXM2 / V100-PCIe architecture pack).

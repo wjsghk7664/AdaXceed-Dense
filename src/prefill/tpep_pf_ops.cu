@@ -1,4 +1,4 @@
-﻿// Fast-compiling CUDA translation unit for 4x V100 NVLink TP+EP S4 prefill.
+// Fast-compiling CUDA translation unit for 4x V100 NVLink TP+EP S4 prefill.
 // Stage 2 optimizations:
 // - Coalesced SMEM-staged Q8S (16B-aligned Split-Q8_0) Volta TC GEMM for HC down/up
 // - TP-4 GDN WY 32-row chunked TC recurrence (<4, 12, 2560>)

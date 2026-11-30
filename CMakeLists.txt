@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.1.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.1.1 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
 # Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
@@ -11,10 +11,10 @@ if(DEFINED CX_NATIVE_ARCH AND NOT DEFINED VX_NATIVE_ARCH)
   set(VX_NATIVE_ARCH "${CX_NATIVE_ARCH}")
 endif()
 
-# VoltaXceed: a 3-tier (VRAM / RAM / SSD) offloading inference engine primarily optimized for NVIDIA V100 (sm_70)
-# with multi-architecture support across Pascal through Blackwell (sm_61 to sm_120a).
+# CUDAXceed (portable CUDA base; architecture forks: VoltaXceed / AmpereXceed / BlackwellXceed):
+# a 3-tier (VRAM / RAM / SSD) offloading inference engine across Pascal through Blackwell (sm_61 to sm_121a).
 # Host code is portable C++20 (Linux and Windows); GPU code builds fatbinaries (SASS + PTX) or single-arch native targets.
-option(VX_CUDA "Build the CUDA parts (sm_61..sm_120a, primary optimization V100 sm_70)" ON)
+option(VX_CUDA "Build the CUDA parts (sm_61..sm_121a)" ON)
 if(APPLE AND VX_CUDA)
   message(FATAL_ERROR "CUDA builds are supported on Linux and Windows only; configure with -DVX_CUDA=OFF for host-only build/tests on macOS.")
 endif()
@@ -66,7 +66,13 @@ else()
 endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
+  src/probe/probe_host.cpp
+  src/serve/notice.cpp
+  src/serve/cli.cpp
+  src/serve/openai.cpp
   src/serve/ollama.cpp
+  src/serve/gpu_backend.cpp
+  src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
 )
@@ -81,18 +87,18 @@ set(_VX_CUDA12_COMPILER_HINT "Pass -DCMAKE_CXX_COMPILER=g++-14 -DCMAKE_CUDA_HOST
 set(_VX_CUDA13_COMPILER_HINT "Pass -DCMAKE_CXX_COMPILER=g++-15 -DCMAKE_CUDA_HOST_COMPILER=g++-15 (Linux, GCC 13-15 / Clang 17-20) or -T v143 (Visual Studio 2022) when building with CUDA 13.0-13.1, or upgrade to CUDA 13.2+")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 13)
-    message(FATAL_ERROR "VoltaXceed needs GCC >= 13 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+    message(FATAL_ERROR "${CX_BRAND_NAME} needs GCC >= 13 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
   endif()
 elseif(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   if(CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
-    message(FATAL_ERROR "VoltaXceed needs Clang >= 17 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
+    message(FATAL_ERROR "${CX_BRAND_NAME} needs Clang >= 17 for C++20 <format> (found ${CMAKE_CXX_COMPILER_VERSION})")
   endif()
 elseif(MSVC)
   if(MSVC_VERSION LESS 1930)
-    message(FATAL_ERROR "VoltaXceed needs MSVC >= 1930 (Visual Studio 2022+) for C++20 <format> (found ${MSVC_VERSION})")
+    message(FATAL_ERROR "${CX_BRAND_NAME} needs MSVC >= 1930 (Visual Studio 2022+) for C++20 <format> (found ${MSVC_VERSION})")
   endif()
 else()
-  message(FATAL_ERROR "VoltaXceed supports GCC, Clang and MSVC only (found ${CMAKE_CXX_COMPILER_ID})")
+  message(FATAL_ERROR "${CX_BRAND_NAME} supports GCC, Clang and MSVC only (found ${CMAKE_CXX_COMPILER_ID})")
 endif()
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -369,7 +375,7 @@ if(VX_CUDA)
     endif()
   endif()
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "12.8")
-    message(FATAL_ERROR "VoltaXceed requires CUDA >= 12.8 (CUDA 12.9 recommended for sm_61..sm_121a including Volta sm_70; CUDA 13.x+ supported for sm_75+; found nvcc ${CMAKE_CUDA_COMPILER_VERSION})")
+    message(FATAL_ERROR "${CX_BRAND_NAME} requires CUDA >= 12.8 (CUDA 12.9 recommended for sm_61..sm_121a including Volta sm_70; CUDA 13.x+ supported for sm_75+; found nvcc ${CMAKE_CUDA_COMPILER_VERSION})")
   endif()
   set(_VX_CUDA_HOST_ID "${CMAKE_CXX_COMPILER_ID}")
   set(_VX_CUDA_HOST_VER "${CMAKE_CXX_COMPILER_VERSION}")
@@ -609,5 +615,5 @@ if(TARGET vx-prefill)
   list(APPEND _VX_INSTALL_BINS vx-prefill)
 endif()
 install(TARGETS ${_VX_INSTALL_BINS} RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(DIRECTORY assets/ DESTINATION "${CMAKE_INSTALL_DATADIR}/voltaxceed/assets")
-install(PROGRAMS scripts/vx_mtp_fetch.py DESTINATION "${CMAKE_INSTALL_DATADIR}/voltaxceed/scripts")
+install(DIRECTORY assets/ DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/assets")
+install(PROGRAMS scripts/vx_mtp_fetch.py DESTINATION "${CMAKE_INSTALL_DATADIR}/${CX_BRAND_SLUG}/scripts")

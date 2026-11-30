@@ -2180,6 +2180,10 @@ int cmd_fetch_mtp(const Args& a) {
       tool_cands.push_back(edir / "scripts" / "vx_mtp_fetch.py");
       if (edir.has_parent_path()) {
         tool_cands.push_back(edir.parent_path() / "scripts" / "vx_mtp_fetch.py");
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+        tool_cands.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "scripts" / "vx_mtp_fetch.py");
         tool_cands.push_back(edir.parent_path() / "share" / "voltaxceed" / "scripts" / "vx_mtp_fetch.py");
       }
     }
@@ -2335,9 +2339,12 @@ int cmd_export_tokenizer(const Args& a) {
 
 }  // namespace
 
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
 void usage() {
   std::printf(
-      "VoltaXceed serving\n"
+      CX_BRAND_NAME " serving\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--api-key K] [--cors-allow-origin O] [--max-active N]\n"
       "           [--max-queue N] [--queue-timeout-s S] [--ram-guard-gb GB] [--repeat-stop 0] [--max-think-tokens N]\n"
       "           [--mix interleave|separate] [--decode-gap-ms 200] [--no-reuse] [--park N] [--snapshots N] [--idle-sleep S]\n"

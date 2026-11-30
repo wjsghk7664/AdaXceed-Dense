@@ -1304,9 +1304,12 @@ std::string Api::render_chat(const std::string& body) const {
 
 const std::string& Api::model_id() const { return impl_->c.model_id; }
 
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
 HttpReply Api::models() const {
   json m = {{"object", "list"},
-            {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", "voltaxceed"}}})}};
+            {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};
   return HttpReply{200, "application/json", m.dump()};
 }
 

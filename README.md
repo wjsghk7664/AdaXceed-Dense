@@ -1,4 +1,4 @@
-# VoltaXceed
+# CUDAXceed
 
 [English](#english) · [한국어](#한국어)
 
@@ -8,11 +8,11 @@
 
 ## English
 
-**VoltaXceed** is a standalone 3-tier (`VRAM <-> RAM <-> SSD`) offloading LLM inference engine written from scratch in C++20 and CUDA to run **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`) at 3–4 bits per weight across single or multiple GPUs, pinned host RAM, and NVMe/SATA SSD storage.
+**CUDAXceed** is a standalone 3-tier (`VRAM <-> RAM <-> SSD`) offloading LLM inference engine (the portable CUDA upstream base for per-architecture optimization forks such as **VoltaXceed**) written from scratch in C++20 and CUDA to run **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`) at 3–4 bits per weight across single or multiple GPUs, pinned host RAM, and NVMe/SATA SSD storage.
 
-Built with target-SASS optimization and end-to-end quality verification on NVIDIA Volta (`sm_70`), hardware execution verification on NVIDIA Blackwell (`sm_120a`) and Ampere (`sm_86`), and 11 native SASS targets plus PTX from Pascal (`sm_61`) to Blackwell (`sm_100a`, `sm_120a`, `sm_121a`), VoltaXceed probes installed GPUs, PCIe/NVLink/PLX links, NUMA RAM bandwidth, and storage media at startup to size memory budgets and work splits automatically.
+Built with target-SASS optimization and end-to-end quality verification on NVIDIA Volta (`sm_70`), hardware execution verification on NVIDIA Blackwell (`sm_120a`) and Ampere (`sm_86`), and 11 native SASS targets plus PTX from Pascal (`sm_61`) to Blackwell (`sm_100a`, `sm_120a`, `sm_121a`), CUDAXceed probes installed GPUs, PCIe/NVLink/PLX links, NUMA RAM bandwidth, and storage media at startup to size memory budgets and work splits automatically.
 
-📖 **[Architecture Guide](docs/ARCHITECTURE.md)** · 🤝 **[Contributing & Hardware Tuning Guide](CONTRIBUTING.md)** · 📜 **[Third-Party Notices](THIRD_PARTY_NOTICES.md)**
+📖 **[Architecture Guide](docs/ARCHITECTURE.md)** · 🔀 **[Architecture Fork Guide](docs/ARCH_FORK_GUIDE.md)** · 📋 **[Changelog](CHANGELOG.md)** · 🤝 **[Contributing & Hardware Tuning Guide](CONTRIBUTING.md)** · 📜 **[Third-Party Notices](THIRD_PARTY_NOTICES.md)**
 
 ---
 
@@ -36,11 +36,11 @@ Built with target-SASS optimization and end-to-end quality verification on NVIDI
   - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: e.g., an 8–12 GB GPU with 16–32 GB system RAM and `>= 65 GB` SSD space for the GGUF shards. Live SSD offloading rejects rotational HDDs by default unless `--allow-hdd` is explicitly passed.
 - **Default Serving Slots × Context Length**: Automatically sized by VRAM tier (`< 7 GB -> 1 × 4096`, `7..13 GB -> 2 × 4096`, `>= 13 GB -> up to 8 × 8192` via the KV/offload slope solver; override with `--slots` and `--ctx`).
 - **Bundled Assets & Relocation**:
-  - `assets/qwen38fn_popularity.txt` (`24,560` non-zero `(layer, expert, count)` entries across `48 × 512 = 24,576` routed experts, with the `16` zero-hit tail experts receiving uniform floor weight; profiled from Qwen3.8-Flash-Next routing traces across multilingual prose, code, math, and reasoning prompts) and `assets/qwen38fn_vocab64k_ids.txt` (top `65,536` token IDs ranked by corpus frequency from the 248,320-token Qwen3.8-Flash-Next tokenizer for compact `.vxd` MTP head projection) are bundled in this repository and auto-detected from the build or `cmake --install` prefix (`share/voltaxceed/assets/`). Set `VX_ASSETS_DIR` if moving standalone binaries without the install tree.
+  - `assets/qwen38fn_popularity.txt` (`24,560` non-zero `(layer, expert, count)` entries across `48 × 512 = 24,576` routed experts, with the `16` zero-hit tail experts receiving uniform floor weight; profiled from Qwen3.8-Flash-Next routing traces across multilingual prose, code, math, and reasoning prompts) and `assets/qwen38fn_vocab64k_ids.txt` (top `65,536` token IDs ranked by corpus frequency from the 248,320-token Qwen3.8-Flash-Next tokenizer for compact `.vxd` MTP head projection) are bundled in this repository and auto-detected from the build or `cmake --install` prefix (`share/cudaxceed/assets/`, with `share/voltaxceed/assets/` fallback). Set `VX_ASSETS_DIR` if moving standalone binaries without the install tree.
   - `.vxd` drafter lookup order: `--drafter <file.vxd>`, `VX_DRAFTER`, then `mtp.vxd`, `qwen38fn_mtp.vxd`, and `qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd` in the model directory.
 
 #### 2. Optional 2-Step Speculative MTP Drafter Setup (`qwen38fn_mtp.vxd`)
-VoltaXceed runs target-only decoding out of the box, and achieves higher single- and low-concurrency decode throughput when paired with the 1-layer Multi-Token Prediction (MTP) speculative drafter (`~5.21 GB` raw BF16 download $\rightarrow$ compact `.vxd` quantized drafter; requires **Python 3.8+**, verifies all 31 files against pinned `de4b8e4d` SHA-256 digests, and prompts `[y/N]` interactively unless `--yes` is passed):
+CUDAXceed runs target-only decoding out of the box, and achieves higher single- and low-concurrency decode throughput when paired with the 1-layer Multi-Token Prediction (MTP) speculative drafter (`~5.21 GB` raw BF16 download $\rightarrow$ compact `.vxd` quantized drafter; requires **Python 3.8+**, verifies all 31 files against pinned `de4b8e4d` SHA-256 digests, and prompts `[y/N]` interactively unless `--yes` is passed):
 
 ```bash
 # 1. Download the 31 BF16 MTP drafter tensors from Hugging Face (pinned SHA-256 verified, resumable; --yes skips prompt)
@@ -73,7 +73,7 @@ VoltaXceed runs target-only decoding out of the box, and achieves higher single-
 
 ### Precision Modes & Default-On Lossy Optimizations
 
-VoltaXceed separates numerical precision into three explicit modes (`--mode default|reproducible|exact`) and prints all active lossy optimizations in the startup banner (`vx plan --notice`, `vx serve`, `vx chat`):
+CUDAXceed separates numerical precision into three explicit modes (`--mode default|reproducible|exact`) and prints all active lossy optimizations in the startup banner (`vx plan --notice`, `vx serve`, `vx chat`):
 
 - **`--mode default` *(Default — Speed Mode with Quality-Gated Lossy Optimizations)***:
   - Enables lossy approximations that passed reference teacher-forced KL and downstream task quality gates on `sm_70` (measured across ~6,400 positions against the CPU FP32 reference, compared against the `--mode exact` threshold of $\text{KL} \le 0.001$):
@@ -107,7 +107,7 @@ VoltaXceed separates numerical precision into three explicit modes (`--mode defa
   - Dynamic MTP candidate tree construction with token recycling, prose N-gram matching, zero-copy frontier state commit, GPU device sampling (greedy, temperature, top-p incl. `0`, top-k, min-p, penalties, DRY, `logit_bias`, GBNF/JSON schema masks), and default-on quality-gated relaxed greedy verification (`relax`, `R=0.30, prose=0.10` in unshaped greedy `default` mode; opt out via `--no-relax` or `VX_DEFAULT_RELAX=0`).
   - Layer-ordered chunked prefill across all 32 supported GGUF formats, chunked Tensor Core GDN recurrent prefill (`pf_gdn_gch6` / `pf_gdn_gch_compact` with lossless FP32 overflow fallback), 128K split-select QSA indexing, idle workspace lending (`ws_lend`), and decode-interleaved prefill (`VX_PREFILL_INTERLEAVE=1`).
 - **Zero-Flag Multi-GPU Parallelism (`src/multi/`, `--stages auto`)**:
-  - Startup hardware/link probing (cached per hardware and CPU-affinity mask fingerprint) automatically selects the optimal multi-GPU mode with zero topology flags: full-VRAM **`TP+EP`** on homogeneous `K ∈ {2, 4, 8}` NVLink (`>= 50 GB/s`, LL8/Direct PUSH P2P) and `K ∈ {2, 4}` Pure-PCIe (`>= 6 GB/s`, Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + True-NUMA `mmap + mbind + cudaHostRegister` allocator + Full-Duplex Skip-Own DMA S4 prefill) with full MTP drafting, `4K..64K` S4 chunked prefill, and multi-slot concurrent serving (`N = 1..8`); headroom-aware DP **`PP`** (up to 48 stages/replica, `K > 48` `DP × PP`, L1 wavefront `VX_L1_PW`, automatic largest-VRAM terminal placement for asymmetric `16+16+32 GB` setups, and automatic strict-IOMMU host staging whenever native P2P atomics are unavailable); and **`Hybrid`** (`PP` prefix + terminal NVLink `TP+EP`) on `5+` mixed cards.
+  - Startup hardware/link probing (cached per hardware and CPU-affinity mask fingerprint) automatically selects the optimal multi-GPU mode with zero topology flags: full-VRAM **`TP+EP`** on homogeneous `K ∈ {2, 4, 8}` NVLink (`>= 50 GB/s`, LL8/Direct PUSH P2P) and `K ∈ {2, 4}` Pure-PCIe (`>= 6 GB/s`, Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + True-NUMA `mmap + mbind + cudaHostRegister` allocator + Full-Duplex Skip-Own DMA S4 prefill) with full MTP drafting, `4K..64K` S4 chunked prefill, and multi-slot concurrent serving (`N = 1..8`); headroom-aware DP **`PP`** (up to 48 stages/replica, `K > 48` `DP × PP`, L1 wavefront `VX_L1_PW`, zero-flag async 2-lane concurrent `PP` serving via `VX_PP_LANES`, variable-bpw tightest-stage prefill & OOM guards, automatic largest-VRAM terminal placement for asymmetric `16+16+32 GB` setups, and automatic strict-IOMMU host staging whenever native P2P atomics are unavailable); and **`Hybrid`** (`PP` prefix + terminal NVLink `TP+EP`) on `5+` mixed cards.
 - **OpenAI & Ollama HTTP Server (`src/serve/`)**:
   - Endpoints `/v1/chat/completions` (supporting both string and multimodal-style text-part array `content`), `/v1/completions`, `/v1/models`, `/v1/status`, `/health` (`503` on device fault), plus Ollama `/api/chat`, `/api/generate`, `/api/tags`, `<tool_call>` parsing, `<think>...</think>` separation, two-phase CoW paged KV admission control (`503` on temporary pool exhaustion), CoW radix prefix caching, and idle sleep/wake (`vx ctl sleep|wake`).
 
@@ -117,7 +117,7 @@ VoltaXceed separates numerical precision into three explicit modes (`--mode defa
 
 #### Prerequisites & Driver Requirements
 - **CMake**: `>= 3.24` (`>= 3.26` for `90a`/`100a`/`120a`/`121a` targets; Ninja recommended: `-G Ninja`)
-- **CUDA Toolkit**: **CUDA 12.9** or **CUDA 13.0 / 13.5** (static `cudart`, zero cuBLAS/cuDNN/CUTLASS dependencies).
+- **CUDA Toolkit**: **CUDA 12.9** or **CUDA 13.0 / 13.5** (static `cudart`, zero compile-time cuBLAS/cuDNN/CUTLASS link dependencies; optional runtime `dlopen` / `LoadLibrary` of `libcublas` via `VX_CUBLAS_LIB` for accelerated prefill GEMM when available, with automatic fallback to built-in CUDA Tensor Core kernels).
   - **CUDA 12.9 (`12.9.86`)** *(recommended for full 13-target fat builds and required for Pascal/Volta)*: Verified end-to-end (`sm_61..sm_121a`; verified on Linux V100 `sm_70` and Windows 10 RTX 5050 `sm_120a` `vx serve` + `vx gpu-kcheck` 112/112, plus RTX 3060 `sm_86` `vx gpu-kcheck` 110/110). Final CUDA release supporting offline native SASS compilation for Pascal (`sm_61`) and Volta (`sm_70`) alongside Blackwell (`sm_120a`, `sm_121a`).
   - **CUDA 13.0 / 13.5 (`13.0.3`, `13.5.0`)** *(for Turing `sm_75` through Blackwell `sm_121a`+; `sm_61`/`sm_70` were removed by NVIDIA in CUDA 13.0)*: Verified for build and `vx gpu-kcheck` on Windows 10 (`CUDA 13.5.0`: `RTX 3060` `sm_86` 110/110 and `RTX 5050` `sm_120a` 112/112; `CUDA 13.0.3`: `RTX 5050` `sm_120a` 112/112; serving on CUDA 13 and Linux + CUDA 13 runtime execution are unverified).
 - **NVIDIA Driver**:
@@ -171,8 +171,8 @@ Omitting `VX_NATIVE_ARCH` and `VX_CUDA_ARCH` automatically queries `nvcc --list-
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
-# Optional install (installs binaries to <prefix>/bin and assets/scripts to <prefix>/share/voltaxceed)
-cmake --install build --prefix /opt/voltaxceed
+# Optional install (installs binaries to <prefix>/bin and assets/scripts to <prefix>/share/cudaxceed)
+cmake --install build --prefix /opt/cudaxceed
 ```
 
 Built executables: **`vx`** (unified CLI, chat, planner, simulator, and HTTP server), **`vx-serve`** (standalone HTTP/CLI server binary), and standalone subsystem drivers **`vx-spec`**, **`vx-tier`**, and **`vx-prefill`**.
@@ -240,6 +240,7 @@ ctest --test-dir build-win --output-on-failure
 | :--- | :--- | :--- |
 | **`VX_DEFAULT_RELAX`** | `1` | `0` disables default-on greedy `relax` (`--no-relax`); non-zero keeps default-on greedy `relax` (`R=0.30, prose=0.10`) in unshaped greedy `default` mode. Use `--relax <R>` or per-request `"vx_relax"` to set a custom threshold `R`. |
 | **`VX_L1_PW`** | `auto` (`-1`: `1` on `PP-3+`) | Multi-GPU **L1 Pipeline Wavefront** mode (`0` = serialized stages, `1` = overlapped wavefront across stages, `2` = overlap verification diagnostic that forces rollback on every window, `3` = non-overlapping host-comparison diagnostic). |
+| **`VX_PP_LANES`** | `1` *(auto-probed in `default`)* | Async **2-lane `PP` concurrent serving** (`1` = overlap `Stage 0..N-2` and drafter behind `Stage N-1` for `N >= 2` requests on multi-stage `PP` in `--mode default` with automatic 1L/2L contention probing; `0` = disable; automatically OFF in `--mode reproducible` / `--mode exact`). |
 | **`VX_AUTO_TP_EP`** | `1` | Enables zero-flag automatic `TP+EP` selection under `--stages auto --parallel auto` for full-VRAM homogeneous NVLink (`K ∈ {2,4,8}`) and Pure-PCIe (`K ∈ {2,4}`, `>= 6 GB/s`) topologies (`0` = stay on `PP`). |
 | **`VX_PCIE_AR_FP16`** | `0` | Pure-PCIe Host-L3 AllReduce wire precision (`0` = lossless FP32 default; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16 wire reaching ~86–90% of NVLink throughput on shared Gen3 x16 switches). |
 | **`VX_CUBLAS_LIB`** | *(auto-detect)* | Optional explicit path to `libcublas.so.12` / `libcublas.so.13` (otherwise resolved via ELF `RUNPATH`, `LD_LIBRARY_PATH`, `CUDA_HOME`, `/usr/local/cuda/lib64`, and loaded `libcudart` directory). |
@@ -282,11 +283,11 @@ MIT License. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOT
 
 ## 한국어
 
-**VoltaXceed**는 다른 추론 프레임워크 위에 올리지 않고 C++20과 CUDA로 처음부터 작성한 독립형 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 LLM 추론 엔진**으로, 단일 또는 다중 GPU, 고정(pinned) 시스템 RAM, NVMe/SATA SSD 환경에서 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`)를 3~4 bpw로 구동합니다.
+**CUDAXceed**는 다른 추론 프레임워크 위에 올리지 않고 C++20과 CUDA로 처음부터 작성한 독립형 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 LLM 추론 엔진**(및 **VoltaXceed** 등 아키텍처별 최적화 포크의 포터블 CUDA 업스트림 기반)으로, 단일 또는 다중 GPU, 고정(pinned) 시스템 RAM, NVMe/SATA SSD 환경에서 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`)를 3~4 bpw로 구동합니다.
 
 NVIDIA Volta(`sm_70`)에서의 목표-SASS 최적화 및 종단간 품질 관문 실측, NVIDIA Blackwell(`sm_120a`) 및 Ampere(`sm_86`)에서의 실기 구동 검증, 그리고 Pascal(`sm_61`)부터 Blackwell(`sm_100a`, `sm_120a`, `sm_121a`)까지 11개 네이티브 SASS 및 PTX 컴파일 타깃을 갖추고 있으며, 기동 시 GPU·PCIe/NVLink/PLX 링크·NUMA RAM 대역폭·저장장치를 직접 측정해 메모리 예산과 작업 분배를 자동으로 계산합니다.
 
-📖 **[아키텍처 상세 가이드 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** · 🤝 **[기여 및 하드웨어 튜닝 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md)** · 📜 **[오픈소스 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)**
+📖 **[아키텍처 상세 가이드 (docs/ARCHITECTURE.md)](docs/ARCHITECTURE.md)** · 🔀 **[아키텍처 포크 가이드 (docs/ARCH_FORK_GUIDE.md)](docs/ARCH_FORK_GUIDE.md)** · 📋 **[변경 이력 (CHANGELOG.md)](CHANGELOG.md)** · 🤝 **[기여 및 하드웨어 튜닝 가이드 (CONTRIBUTING.md)](CONTRIBUTING.md)** · 📜 **[오픈소스 고지 (THIRD_PARTY_NOTICES.md)](THIRD_PARTY_NOTICES.md)**
 
 ---
 
@@ -310,7 +311,7 @@ NVIDIA Volta(`sm_70`)에서의 목표-SASS 최적화 및 종단간 품질 관문
   - **`VRS` (VRAM + RAM + NVMe/SATA SSD)**: 예: 8~12 GB GPU + 16~32 GB 시스템 RAM + GGUF 샤드가 놓인 NVMe/SATA SSD(`>= 65 GB`). 회전식 HDD에서의 실시간 오프로딩은 기본적으로 차단됩니다(`--allow-hdd`로 우회 가능).
 - **기본 서빙 슬롯 × 문맥 길이**: 가용 VRAM 등급에 따라 자동 산정됩니다(`< 7 GB -> 1 × 4096`, `7..13 GB -> 2 × 4096`, `>= 13 GB -> KV/오프로딩 기울기 솔버에 따라 최대 8 × 8192`; `--slots` 및 `--ctx`로 재정의 가능).
 - **기본 동봉 자산(`assets/`) 및 바이너리 이동**:
-  - `assets/qwen38fn_popularity.txt`(전체 `48 × 512 = 24,576`개 라우팅 전문가 중 비영(non-zero) 빈도 `24,560`행 기록, 미관측 `16`개 전문가는 균등 바닥 가중치 적용; 다국어 산문·코드·수학·추론 프롬프트 Qwen3.8-Flash-Next 라우팅 추적에서 추출)와 `assets/qwen38fn_vocab64k_ids.txt`(Qwen3.8-Flash-Next 248,320 어휘 중 코퍼스 빈도 상위 `65,536`개 토큰 ID 목록, `.vxd` MTP 헤드 축소 투영용)가 저장소에 동봉되어 빌드 폴더 및 `cmake --install` 설치 경로(`share/voltaxceed/assets/`)에서 자동 인식됩니다. 실행 파일만 단독 이동할 때는 `VX_ASSETS_DIR`로 자산 폴더를 지정하세요.
+  - `assets/qwen38fn_popularity.txt`(전체 `48 × 512 = 24,576`개 라우팅 전문가 중 비영(non-zero) 빈도 `24,560`행 기록, 미관측 `16`개 전문가는 균등 바닥 가중치 적용; 다국어 산문·코드·수학·추론 프롬프트 Qwen3.8-Flash-Next 라우팅 추적에서 추출)와 `assets/qwen38fn_vocab64k_ids.txt`(Qwen3.8-Flash-Next 248,320 어휘 중 코퍼스 빈도 상위 `65,536`개 토큰 ID 목록, `.vxd` MTP 헤드 축소 투영용)가 저장소에 동봉되어 빌드 폴더 및 `cmake --install` 설치 경로(`share/cudaxceed/assets/`, `share/voltaxceed/assets/` 폴백 포함)에서 자동 인식됩니다. 실행 파일만 단독 이동할 때는 `VX_ASSETS_DIR`로 자산 폴더를 지정하세요.
   - `.vxd` 드래프터 탐색 순서: `--drafter <file.vxd>`, `VX_DRAFTER`, 그리고 모델 폴더의 `mtp.vxd`, `qwen38fn_mtp.vxd`, `qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd`를 순서대로 확인합니다.
 
 #### 2. 선택적 2단계 투기적 MTP 드래프터 생성 (`qwen38fn_mtp.vxd`)
@@ -347,7 +348,7 @@ NVIDIA Volta(`sm_70`)에서의 목표-SASS 최적화 및 종단간 품질 관문
 
 ### 정밀도 모드 및 기본 활성 손실형 최적화 안내
 
-VoltaXceed는 수치 정밀도를 세 가지 모드(`--mode default|reproducible|exact`)로 명확히 구분하며, 기동 배너(`vx plan --notice`, `vx serve`, `vx chat`)에 활성화된 모든 손실형 최적화를 표시합니다:
+CUDAXceed는 수치 정밀도를 세 가지 모드(`--mode default|reproducible|exact`)로 명확히 구분하며, 기동 배너(`vx plan --notice`, `vx serve`, `vx chat`)에 활성화된 모든 손실형 최적화를 표시합니다:
 
 - **`--mode default` *(기본값 — 품질 관문을 통과한 손실형 가속 포함)***:
   - `sm_70`에서 CPU FP32 참조 대비 교사 강제(TF) KL 및 과제 품질 관문을 통과한 아래 손실형 근사를 기본으로 켭니다(약 6,400개 위치 실측 기준; `--mode exact` 기준선은 $\text{KL} \le 0.001$):
@@ -381,7 +382,7 @@ VoltaXceed는 수치 정밀도를 세 가지 모드(`--mode default|reproducible
   - MTP 후보 트리 생성, 토큰 재활용, 산문 N-gram 매칭, 무복사 프론티어 상태 커밋, GPU 디바이스 샘플러(greedy, temperature, `0` 포함 top-p, top-k, min-p, 페널티, DRY, `logit_bias`, GBNF/JSON 스키마 마스크) 및 기본 활성 품질 검증 완화 그리디 수락(`relax`, 비제약 그리디 `default` 모드에서 `R=0.30, prose=0.10`; `--no-relax` 또는 `VX_DEFAULT_RELAX=0`으로 해제)을 결합합니다.
   - 32종 GGUF 양자화 형식 전체의 청크 프리필 GEMM, GDN 청크 텐서 코어 프리필(`pf_gdn_gch6` / `pf_gdn_gch_compact`, 무손실 FP32 넘침 폴백 포함), 128K 분할 선택 QSA 인덱싱, 유휴 프리필 작업 공간 대여(`ws_lend`), 디코드 인터리빙 프리필(`VX_PREFILL_INTERLEAVE=1`)을 지원합니다.
 - **무플래그 다중 GPU 병렬화 (`src/multi/`, `--stages auto`)**:
-  - 기동 하드웨어·링크 프로브(하드웨어 및 CPU 친화도 마스크 지문 캐시)만으로 최적 모드를 자동 선택합니다: 전량 VRAM 균질 **`TP+EP`**(NVLink `K ∈ {2,4,8}` `>= 50 GB/s` LL8/Direct PUSH P2P 및 순수 PCIe `K ∈ {2,4}` `>= 6 GB/s` Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + True-NUMA `mmap + mbind + cudaHostRegister` 할당기 + Full-Duplex Skip-Own DMA S4 프리필, MTP·`4K..64K` S4·`N=1..8` 동시 서빙 완전 지원), 여유공간 인식 DP **`PP`**(복제본당 최대 48스테이지, `K > 48` `DP × PP`, L1 웨이브프론트 `VX_L1_PW`, 비대칭 `16+16+32 GB` 32GB 자동 말단 배치, 비-NVLink 엄격 IOMMU 자동 호스트 스테이징), 5장+ 혼합 **`Hybrid`**(`PP` 전단 + 말단 NVLink `TP+EP`).
+  - 기동 하드웨어·링크 프로브(하드웨어 및 CPU 친화도 마스크 지문 캐시)만으로 최적 모드를 자동 선택합니다: 전량 VRAM 균질 **`TP+EP`**(NVLink `K ∈ {2,4,8}` `>= 50 GB/s` LL8/Direct PUSH P2P 및 순수 PCIe `K ∈ {2,4}` `>= 6 GB/s` Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + True-NUMA `mmap + mbind + cudaHostRegister` 할당기 + Full-Duplex Skip-Own DMA S4 프리필, MTP·`4K..64K` S4·`N=1..8` 동시 서빙 완전 지원), 여유공간 인식 DP **`PP`**(복제본당 최대 48스테이지, `K > 48` `DP × PP`, L1 웨이브프론트 `VX_L1_PW`, 무플래그 비동기 2-레인 동시 `PP` 서빙 `VX_PP_LANES`, 가변 비트폭 최밀 스테이지 프리필·OOM 가드, 비대칭 `16+16+32 GB` 32GB 자동 말단 배치, 비-NVLink 엄격 IOMMU 자동 호스트 스테이징), 5장+ 혼합 **`Hybrid`**(`PP` 전단 + 말단 NVLink `TP+EP`).
 - **OpenAI 및 Ollama 호환 HTTP 서버 (`src/serve/`)**:
   - `/v1/chat/completions`(문자열 및 멀티모달 파트 배열 `content` 모두 지원), `/v1/completions`, `/v1/models`, `/v1/status`, `/health`(장치 고장 시 `503`), Ollama `/api/chat`, `/api/generate`, `/api/tags`, `<tool_call>` 함수 호출 파싱, `<think>...</think>` 추론 분리, 2단계 CoW 페이지형 KV 입장 제어(일시적 풀 부족 시 서버 고장 대신 `503` 반환), CoW 기수 프리픽스 캐시, 유휴 잠자기/깨우기(`vx ctl sleep|wake`)를 제공합니다.
 
@@ -391,7 +392,7 @@ VoltaXceed는 수치 정밀도를 세 가지 모드(`--mode default|reproducible
 
 #### 필수 요구 사항 및 드라이버 조건
 - **CMake**: `>= 3.24` (`90a`/`100a`/`120a`/`121a` 타깃은 `>= 3.26`; `-G Ninja` 권장)
-- **CUDA 툴킷**: **CUDA 12.9** 또는 **CUDA 13.0 / 13.5** (`cudart` 정적 링크, cuBLAS/cuDNN/CUTLASS 등 외부 CUDA 라이브러리 의존 0개).
+- **CUDA 툴킷**: **CUDA 12.9** 또는 **CUDA 13.0 / 13.5** (`cudart` 정적 링크, cuBLAS/cuDNN/CUTLASS 컴파일 타임 링크 의존 0개; 런타임 `VX_CUBLAS_LIB`를 통한 `libcublas` 선택적 `dlopen` / `LoadLibrary` 프리필 GEMM 가속 지원, 미설치 시 내장 CUDA 텐서 코어 커널로 자동 폴백).
   - **CUDA 12.9 (`12.9.86`)** *(13개 전 타깃 통합 바이너리 권장 및 Pascal/Volta 필수)*: 종단간 검증 완료(`sm_61..sm_121a`; Linux V100 `sm_70` 및 Windows 10 RTX 5050 `sm_120a` `vx serve` + `vx gpu-kcheck` 112/112, RTX 3060 `sm_86` `vx gpu-kcheck` 110/110 확인). NVIDIA Pascal(`sm_61`)·Volta(`sm_70`) 오프라인 네이티브 SASS 컴파일과 Blackwell(`sm_120a`, `sm_121a`)을 동시에 지원하는 마지막 CUDA 릴리스입니다.
   - **CUDA 13.0 / 13.5 (`13.0.3`, `13.5.0`)** *(Turing `sm_75` ~ Blackwell `sm_121a`+ 대상; `sm_61`/`sm_70`은 CUDA 13.0에서 NVIDIA가 제거)*: Windows 10에서 빌드 및 `vx gpu-kcheck` 구동이 검증되어 있습니다(`CUDA 13.5.0`: `RTX 3060` `sm_86` 110/110 및 `RTX 5050` `sm_120a` 112/112; `CUDA 13.0.3`: `RTX 5050` `sm_120a` 112/112; CUDA 13 서빙 및 Linux + CUDA 13 실기 구동은 미검증).
 - **NVIDIA 드라이버**:
@@ -445,8 +446,8 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA_ARCH="75-real" && c
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 8
-# 선택적 설치 (<prefix>/bin에 실행 파일, <prefix>/share/voltaxceed에 자산·스크립트 설치)
-cmake --install build --prefix /opt/voltaxceed
+# 선택적 설치 (<prefix>/bin에 실행 파일, <prefix>/share/cudaxceed에 자산·스크립트 설치)
+cmake --install build --prefix /opt/cudaxceed
 ```
 
 생성 실행 파일: **`vx`**(통합 CLI·채팅·계획기·시뮬레이터·HTTP 서버), **`vx-serve`**(독립 HTTP/CLI 서버 실행 파일), 및 독립 서브시스템 드라이버 **`vx-spec`**, **`vx-tier`**, **`vx-prefill`**.
@@ -514,6 +515,7 @@ ctest --test-dir build-win --output-on-failure
 | :--- | :--- | :--- |
 | **`VX_DEFAULT_RELAX`** | `1` | `0`으로 설정하면 기본 활성 그리디 `relax`를 끄고(`--no-relax`), `0`이 아닌 값은 비제약 그리디 `default` 모드의 기본 활성 그리디 `relax`(`R=0.30, prose=0.10`)를 유지합니다. 사용자 지정 임계값 `R` 설정은 `--relax <R>` 또는 요청별 `"vx_relax"`를 사용하세요. |
 | **`VX_L1_PW`** | `auto` (`-1`: `PP-3+` 시 `1`) | 다중 GPU **L1 파이프라인 웨이브프론트** 모드(`0` = 직렬 실행, `1` = 스테이지 간 웨이브프론트 중첩, `2` = 매 창마다 강제 롤백하는 중첩 검증 진단 모드, `3` = 비중첩 호스트 대조 진단 모드). |
+| **`VX_PP_LANES`** | `1` *(`default` 자동 프로빙)* | 다중 GPU **비동기 2-레인 `PP` 동시 서빙**(`1` = `--mode default` 다중 스테이지 `PP`의 `N >= 2` 요청에서 `Stage 0..N-2`·드래프터를 `Stage N-1` 뒤에 중첩 실행하며 1L/2L 경합을 자동 프로빙; `0` = 비활성; `--mode reproducible` / `--mode exact`에서는 자동 OFF). |
 | **`VX_AUTO_TP_EP`** | `1` | `--stages auto --parallel auto`에서 전량 VRAM 균질 NVLink(`K ∈ {2,4,8}`) 및 순수 PCIe(`K ∈ {2,4}`, `>= 6 GB/s`) 환경의 자동 `TP+EP` 선택 활성화(`0` = `PP` 유지). |
 | **`VX_PCIE_AR_FP16`** | `0` | 순수 PCIe Host-L3 AllReduce 전송 정밀도(`0` = 무손실 FP32 기본값; `2` = FP16 D2H/FP32 H2D; `1` = Full FP16으로 단일 Gen3 x16 스위치에서도 NVLink의 86~90% 달성). |
 | **`VX_CUBLAS_LIB`** | *(자동 탐색)* | `libcublas.so.12` / `libcublas.so.13` 수동 지정 경로(미지정 시 ELF `RUNPATH`, `LD_LIBRARY_PATH`, `CUDA_HOME`, `/usr/local/cuda/lib64`, 로드된 `libcudart` 경로 순으로 자동 탐색). |

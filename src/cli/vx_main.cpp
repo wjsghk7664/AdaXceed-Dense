@@ -1,4 +1,10 @@
-// vx: VoltaXceed command line. First slice: inspect (model files), probe (this machine), plan (ledger).
+// vx: CUDAXceed / fork command line. First slice: inspect (model files), probe (this machine), plan (ledger).
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
+#ifndef VX_VERSION_STR
+#define VX_VERSION_STR "0.1.1"
+#endif
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -1017,7 +1023,7 @@ double oracle_best_2_or_3_stage(const multi::PlanIn& in, const std::vector<int>&
 }
 
 int cmd_sim(const Args& a) {
-  std::printf("=== VoltaXceed Planner & Budget Sweep [exploratory model — analytic planner calculation, not GPU execution] ===\n");
+  std::printf("=== %s Planner & Budget Sweep [exploratory model — analytic planner calculation, not GPU execution] ===\n", CX_BRAND_NAME);
   const SimRig rigs[] = {
     {"01. Desktop 1x12G(3060) 32G-DDR4 x16 1S", {{0, "3060-12G", 12ull<<30, 12.4, 0.35, 0, -1, 0, 86, 360.0, false, "", 0}}, 32, 24, 34.0, 1, true, 4096},
     {"02. Desktop 1x16G(V100) 32G-DDR4 x16 1S", {{0, "V100-16G", 16ull<<30, 12.4, 0.85, 0, -1, 0, 70, 780.0, false, "", 0}}, 32, 24, 38.0, 1, true, 4096},
@@ -1788,7 +1794,7 @@ int cmd_dequant(const Args& a) {
 
 void usage() {
   std::printf(
-      "vx — VoltaXceed\n"
+      "vx — " CX_BRAND_NAME "\n"
       "  vx inspect <model.gguf> [--json FILE]          model files: tensors, roles, bytes\n"
       "  vx probe [--no-mem] [--no-link] [--no-gpu] [--cpus LIST] [--model PATH] [--json FILE] [--remeasure]\n"
       "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s]\n"
@@ -1903,12 +1909,6 @@ int main(int argc, char** argv) {
     if (cmd == "run" || cmd == "gpu-kcheck" || cmd == "stage-plan" || cmd == "stage-trial") return vx::gpu_command(cmd, a.pos, a.opt);
 #endif
     if (cmd == "version") {
-#ifndef CX_BRAND_NAME
-#define CX_BRAND_NAME "CUDAXceed"
-#endif
-#ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.1.0"
-#endif
       std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
       return 0;
     }

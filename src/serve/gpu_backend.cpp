@@ -838,6 +838,10 @@ class GpuBackend final : public Backend {
         public_asset_dirs.push_back(edir / "assets");
         if (edir.has_parent_path()) {
           public_asset_dirs.push_back(edir.parent_path() / "assets");
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+          public_asset_dirs.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "assets");
           public_asset_dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
         }
       }

@@ -1,4 +1,4 @@
-# Contributing to VoltaXceed
+# Contributing to CUDAXceed
 
 [English](#english) · [한국어](#한국어)
 
@@ -6,17 +6,17 @@
 
 ## English
 
-Welcome! **VoltaXceed** is built to run **Qwen3.8-Flash-Next** across a wide spectrum of hardware—from single 6–12 GB consumer GPUs, Pascal/Volta datacenter cards (`Tesla P40`, `V100`), and mining cards on narrow PCIe x4/x1 risers (`CMP 170HX 8 GB`) to multi-GPU workstations and servers.
+Welcome! **CUDAXceed** is built to run **Qwen3.8-Flash-Next** across a wide spectrum of hardware—from single 6–12 GB consumer GPUs, Pascal/Volta datacenter cards (`Tesla P40`, `V100`), and mining cards on narrow PCIe x4/x1 risers (`CMP 170HX 8 GB`) to multi-GPU workstations and servers.
 
 Because no single maintainer owns every GPU architecture, motherboard topology, or storage tier, community contributions for hardware tuning, kernel optimization, and platform portability are highly valued.
 
-📖 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a complete walkthrough of the engine pipeline and directory structure.
+📖 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a complete walkthrough of the engine pipeline and directory structure, and [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md) for per-architecture fork packs (`VoltaXceed` / `AmpereXceed` / `BlackwellXceed`).
 
 ---
 
 ### 1. Quick Verification on Your Device
 
-Before submitting changes—or when testing VoltaXceed on a new GPU, CPU, or OS—run the following four verification steps:
+Before submitting changes—or when testing CUDAXceed on a new GPU, CPU, or OS—run the following four verification steps:
 
 #### Step 1: Build for Your Native GPU Architecture
 ```bash
@@ -29,7 +29,7 @@ cmake --build build -j
 ```bash
 ctest --test-dir build --output-on-failure
 ```
-All 8 core tests (`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`) must pass.
+All 9 core tests (`vx-close-fixture`, `vx-plan-fixture`, `vx-gold-verify-input-fixture`, `vx-loss-policy-fixture`, `vx-p1-lease-bulk-fixture`, `vx-quant-30fmt-fixture`, `vx-spec-selftest`, `vx-bench-mock`, `vx-mtp-fetch-offline`) must pass.
 
 #### Step 3: Run the Hardware Probe & Full-System Policy Simulator
 ```bash
@@ -50,7 +50,7 @@ If you have a GGUF model shard locally, run the GPU kernel verification harness 
 
 ### 2. How to Contribute Support or Tuning for Your GPU / Hardware
 
-VoltaXceed never hardcodes assumptions for a single machine. Instead, hardware adaptation is centralized in four well-defined places:
+CUDAXceed never hardcodes assumptions for a single machine. Instead, hardware adaptation is centralized in four well-defined places:
 
 #### A. Hardware Capacity & Bandwidth Thresholds (`src/plan/hw_profile.h`)
 [`src/plan/hw_profile.h`](src/plan/hw_profile.h) defines the canonical VRAM tier boundaries, link predicates, and CPU-lane bandwidth estimators shared by the split/budget planner, offloader, chunked prefill, and serving layer:
@@ -145,17 +145,17 @@ Before opening a Pull Request, please ensure all items below are satisfied:
 
 ## 한국어
 
-환영합니다! **VoltaXceed**는 6~12 GB 소비자용 단일 GPU, 데이터센터 카드(`Tesla P40`, `V100`), PCIe x4/x1 라이저에 장착된 채굴용 카드(`CMP 170HX 8 GB`)부터 다중 GPU 워크스테이션 및 서버까지 다양한 하드웨어에서 **Qwen3.8-Flash-Next**를 구동하도록 설계되었습니다.
+환영합니다! **CUDAXceed**는 6~12 GB 소비자용 단일 GPU, 데이터센터 카드(`Tesla P40`, `V100`), PCIe x4/x1 라이저에 장착된 채굴용 카드(`CMP 170HX 8 GB`)부터 다중 GPU 워크스테이션 및 서버까지 다양한 하드웨어에서 **Qwen3.8-Flash-Next**를 구동하도록 설계되었습니다.
 
 단일 개발 환경만으로는 세상의 모든 GPU 아키텍처, 메인보드 PCIe/NUMA 토폴로지, 스토리지 조합을 전부 시험할 수 없으므로, 다양한 하드웨어 환경에서의 튜닝·커널 최적화·이식성 기여를 언제나 환영합니다.
 
-📖 엔진의 전체 실행 파이프라인과 소스 코드 지도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에서 확인하실 수 있습니다.
+📖 엔진의 전체 실행 파이프라인과 소스 코드 지도는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)에서, 아키텍처별 포크(`VoltaXceed` / `AmpereXceed` / `BlackwellXceed`) 구조는 [docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)에서 확인하실 수 있습니다.
 
 ---
 
 ### 1. 내 장비에서 빠르게 검증하기 (Quick Verification)
 
-코드를 수정했거나 새로운 GPU·CPU·OS 환경에서 VoltaXceed를 시험할 때는 다음 4단계를 순서대로 실행합니다:
+코드를 수정했거나 새로운 GPU·CPU·OS 환경에서 CUDAXceed를 시험할 때는 다음 4단계를 순서대로 실행합니다:
 
 #### 1단계: 현재 장착된 GPU 아키텍처로 빠르게 빌드
 ```bash
@@ -189,7 +189,7 @@ ctest --test-dir build --output-on-failure
 
 ### 2. 내 GPU 및 하드웨어 지원·튜닝 기여하기
 
-VoltaXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, 하드웨어 적응 로직을 다음 네 곳에 명확히 분리해 두었습니다:
+CUDAXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, 하드웨어 적응 로직을 다음 네 곳에 명확히 분리해 두었습니다:
 
 #### A. 하드웨어 용량 및 대역폭 분류 상수 (`src/plan/hw_profile.h`)
 [`src/plan/hw_profile.h`](src/plan/hw_profile.h)는 분할/예산 계획기, 오프로더, 청크 프리필, 서빙 계층이 공통으로 참조하는 VRAM 등급 경계와 링크/CPU 차선 판정 함수를 정의합니다:

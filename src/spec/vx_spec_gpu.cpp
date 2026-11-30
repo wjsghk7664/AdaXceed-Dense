@@ -1594,6 +1594,10 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         dirs.push_back(edir / "assets");
         if (edir.has_parent_path()) {
           dirs.push_back(edir.parent_path() / "assets");
+#ifndef CX_BRAND_SLUG
+#define CX_BRAND_SLUG "cudaxceed"
+#endif
+          dirs.push_back(edir.parent_path() / "share" / CX_BRAND_SLUG / "assets");
           dirs.push_back(edir.parent_path() / "share" / "voltaxceed" / "assets");
         }
       }

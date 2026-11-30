@@ -1,4 +1,4 @@
-# VoltaXceed Architecture Guide / 아키텍처 가이드
+# CUDAXceed Architecture Guide / 아키텍처 가이드
 
 [English](#english) · [한국어](#한국어)
 
@@ -8,15 +8,15 @@
 
 ## English
 
-VoltaXceed is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`: 48 layers of gated delta-net + quantized sparse attention + 512 routed / 10 active + 1 shared experts per layer, plus a 1-layer Multi-Token Prediction (MTP) drafter).
+CUDAXceed (the portable CUDA upstream base for per-architecture forks such as VoltaXceed) is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`: 48 layers of gated delta-net + quantized sparse attention + 512 routed / 10 active + 1 shared experts per layer, plus a 1-layer Multi-Token Prediction (MTP) drafter).
 
-Instead of relying on external runtime frameworks or fixed memory layouts, VoltaXceed measures hardware capabilities at startup, computes an explicit capacity and bandwidth plan, and executes unified speculative verification windows across single or multiple GPUs (measured on `sm_70` Volta, executed on `sm_120a` Blackwell, and compiled across 11 SASS targets from `sm_61` Pascal through `sm_100a`/`sm_120a`/`sm_121a` Blackwell), host NUMA/UMA RAM, and NVMe/SATA SSD storage.
+Instead of relying on external runtime frameworks or fixed memory layouts, CUDAXceed measures hardware capabilities at startup, computes an explicit capacity and bandwidth plan, and executes unified speculative verification windows across single or multiple GPUs (measured on `sm_70` Volta, executed on `sm_120a` Blackwell, and compiled across 11 SASS targets from `sm_61` Pascal through `sm_100a`/`sm_120a`/`sm_121a` Blackwell), host NUMA/UMA RAM, and NVMe/SATA SSD storage.
 
 ---
 
 ### 1. End-to-End Execution Pipeline
 
-Every run in VoltaXceed progresses through six decoupled architectural stages, from startup hardware discovery to online multi-request serving:
+Every run in CUDAXceed progresses through six decoupled architectural stages, from startup hardware discovery to online multi-request serving:
 
 ```mermaid
 flowchart LR
@@ -39,7 +39,7 @@ flowchart LR
    - **Chunked Prefill**: Processes long prompts in cache-friendly chunks using 2-stage `cp.async` Tensor Core / 3-limb `__dp4a` GEMMs across all 32 supported GGUF formats, chunked Tensor Core GDN recurrent prefill (`pf_gdn_gch6` on `sm_70+` and `< 44 KB` `pf_gdn_gch_compact` on `sm_61`/`sm_75`), 128K split-select QSA indexing, and single-pass `R > 8` dense prefill, lending idle prefill workspace back to the VRAM market across both single-GPU and `PP` stages (`ws_lend`).
    - **Speculative MTP Tree**: Generates a multi-token candidate tree using the 1-layer MTP drafter, token recycling, and prose N-gram caches, then verifies all tree nodes in a single batched forward window (`R` rows) so every weight read is amortized across multiple candidate tokens.
 5. **Multi-GPU Pipeline & TP/EP Runtime (`src/multi/`)**:
-   - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`), executing full-VRAM `TP+EP` over NVLink LL8/PUSH P2P or Pure-PCIe Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 prefill (with MTP and multi-slot serving), or combining both via `Hybrid` (`PP` prefix + terminal NVLink `TP+EP`).
+   - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`, including zero-flag async 2-lane concurrent serving via `VX_PP_LANES` and variable-bpw tightest-stage prefill/OOM guards), executing full-VRAM `TP+EP` over NVLink LL8/PUSH P2P or Pure-PCIe Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 prefill (with MTP and multi-slot serving), or combining both via `Hybrid` (`PP` prefix + terminal NVLink `TP+EP`).
 6. **Serving Scheduler & HTTP API (`src/serve/`)**:
    - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)** and Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** (saving both attention KV pages and recurrent GDN states, with opt-in IEEE `fp16` GDN state compression via `--opt-in gdn-fp16` / `VX_GDN_STATE_FP16=1`), enables default-on quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI (`/v1/chat/completions`, `/v1/models`) and Ollama (`/api/generate`, `/api/chat`) endpoints with streaming SSE and tool calling.
 
@@ -47,7 +47,7 @@ flowchart LR
 
 ### 2. Window Execution & Track Hook Architecture
 
-VoltaXceed keeps its base single-GPU execution engine (`src/gpu/engine.cu`) clean and extensible by compiling specialized subsystems ("Tracks") into a unified CUDA translation unit via `src/gpu/tracks.cuh`. During each forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
+CUDAXceed keeps its base single-GPU execution engine (`src/gpu/engine.cu`) clean and extensible by compiling specialized subsystems ("Tracks") into a unified CUDA translation unit via `src/gpu/tracks.cuh`. During each forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
 
 ```mermaid
 flowchart TD
@@ -97,14 +97,16 @@ flowchart TD
 ### 4. Complete Directory & Source File Map
 
 ```text
-VoltaXceed/
+CUDAXceed/
 ├── CMakeLists.txt                     # Master build configuration (CUDA architectures, warnings, targets, ctest)
+├── CHANGELOG.md                       # Release history for CUDAXceed and architecture forks
 ├── LICENSE                            # MIT License text
 ├── README.md                          # Bilingual user guide, quickstart, CLI & tuning reference
 ├── CONTRIBUTING.md                    # Bilingual contributor guide (hardware profiles, kernel registry, PR checklist)
 ├── THIRD_PARTY_NOTICES.md             # Open-source attributions and license notices
 ├── docs/
-│   └── ARCHITECTURE.md                # This bilingual architecture & source tree reference
+│   ├── ARCHITECTURE.md                # This bilingual architecture & source tree reference
+│   └── ARCH_FORK_GUIDE.md             # Zero-conflict per-architecture fork pack guide (`src/arch/<pack>/`)
 ├── assets/                            # Bundled Qwen3.8-Flash-Next runtime data files
 │   ├── qwen38fn_popularity.txt        # Empirical per-layer MoE expert routing popularity profile
 │   └── qwen38fn_vocab64k_ids.txt      # Reduced 64K draft vocabulary token-ID mapping
@@ -307,7 +309,7 @@ VoltaXceed/
 
 ## 한국어
 
-VoltaXceed는 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`: 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터)를 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
+CUDAXceed(및 VoltaXceed 등 아키텍처별 포크의 포터블 CUDA 업스트림 기반)는 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`: 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터)를 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
 
 고정된 메모리 배치나 외부 런타임에 의존하는 대신, 기동 시 하드웨어 성능을 실측하고 용량·대역폭 계획을 수립한 뒤, 단일 또는 다중 GPU(`sm_70` Volta 실측, `sm_120a` Blackwell 실기 구동, `sm_61` Pascal부터 `sm_100a`/`sm_120a`/`sm_121a` Blackwell까지 11개 네이티브 SASS 타깃 컴파일), 호스트 NUMA/UMA RAM, NVMe/SATA SSD 전반에서 통합 투기 검증 창(Verification Window)을 실행합니다.
 
@@ -315,7 +317,7 @@ VoltaXceed는 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`: 48개
 
 ### 1. 전체 실행 파이프라인 (End-to-End Execution Pipeline)
 
-VoltaXceed의 모든 실행은 기동 시 하드웨어 탐색부터 온라인 다중 요청 서빙까지 6개의 모듈화된 아키텍처 단계를 거칩니다:
+CUDAXceed의 모든 실행은 기동 시 하드웨어 탐색부터 온라인 다중 요청 서빙까지 6개의 모듈화된 아키텍처 단계를 거칩니다:
 
 ```mermaid
 flowchart LR
@@ -338,7 +340,7 @@ flowchart LR
    - **청크 프리필**: 32종 GGUF 가중치 형식 전체에 대한 2단 `cp.async` 네이티브 텐서 코어 / 3-limb `__dp4a` GEMM, GDN 청크 텐서 코어 순환 프리필(`sm_70+` `pf_gdn_gch6`, `sm_61`/`sm_75` `< 44 KB` `pf_gdn_gch_compact`), 128K 분할 선택 QSA 인덱싱, 단일 패스 `R > 8` 밀집 프리필로 긴 프롬프트를 처리하며, 프리필이 쉬는 동안에는 단일 GPU 및 `PP` 다중 스테이지 전반에서 프리필 작업 공간을 VRAM 이동 시장에 대여(`ws_lend`)합니다.
    - **투기적 MTP 트리**: 1레이어 MTP 드래프터, 토큰 재활용(Token Recycling), 산문 N-gram 캐시를 결합해 후보 토큰 트리를 생성하고, 단일 배치 검증 창(`R`개 행)으로 한 번에 검증하여 가중치 읽기 비용을 여러 후보 토큰에 걸쳐 상각합니다.
 5. **다중 GPU 파이프라인 및 TP/EP 런타임 (`src/multi/`)**:
-   - 각 스테이지의 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU 보호용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결하여, 이기종 다중 GPU 파이프라인(`PP`), NVLink LL8/PUSH P2P 또는 순수 PCIe Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 프리필 기반 전량 VRAM `TP+EP`(MTP 및 다중 슬롯 서빙 포함), 또는 `Hybrid`(`PP` 전단 + 말단 NVLink `TP+EP`)를 실행합니다.
+   - 각 스테이지의 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU 보호용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결하여, 이기종 다중 GPU 파이프라인(`PP`, 무플래그 비동기 2-레인 동시 서빙 `VX_PP_LANES` 및 가변 비트폭 최밀 스테이지 프리필·OOM 가드 포함), NVLink LL8/PUSH P2P 또는 순수 PCIe Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 프리필 기반 전량 VRAM `TP+EP`(MTP 및 다중 슬롯 서빙 포함), 또는 `Hybrid`(`PP` 전단 + 말단 NVLink `TP+EP`)를 실행합니다.
 6. **서빙 스케줄러 및 HTTP API (`src/serve/`)**:
    - 명시적인 KV/GDN 상태 예산 아래 다중 디코딩 슬롯과 무중단 인터리빙 프리필 청크(`VX_PREFILL_INTERLEAVE=1`)를 스케줄링하며, 동적 참조 카운팅 64토큰 **물리 KV 페이지 풀(`VX_PAGED_KV=1`)** 및 Copy-on-Write **기수 프리픽스 캐시(`VX_RADIX_CACHE=1`)**(어텐션 KV 페이지와 순환 GDN 상태 스냅샷 보존, `--opt-in gdn-fp16` / `VX_GDN_STATE_FP16=1` 옵트인 시 IEEE `fp16` 상태 압축 지원)를 제공하고, 비제약 그리디 `default` 디코딩 시 품질 검증을 통과한 완화 그리디 수락(`relax`, `R=0.30, prose=0.10`)을 기본 활성화하며(`temperature > 0`, 구조화 출력·문법 활성 시, 또는 `exact` / `reproducible` 모드에서는 자동 OFF; `--no-relax`, `VX_DEFAULT_RELAX=0`, 또는 요청별 `"vx_relax": 0`으로 해제), OpenAI(`/v1/chat/completions`, `/v1/models`) 및 Ollama(`/api/generate`, `/api/chat`) 호환 API를 노출합니다.
 
@@ -346,7 +348,7 @@ flowchart LR
 
 ### 2. 검증 창 실행 및 트랙 훅(Track Hook) 아키텍처
 
-VoltaXceed는 단일 GPU 기본 실행 엔진(`src/gpu/engine.cu`)을 깔끔하게 유지하면서, `src/gpu/tracks.cuh`를 통해 특화 서브시스템("트랙")들을 단일 CUDA 번역 단위로 결합합니다. `R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
+CUDAXceed는 단일 GPU 기본 실행 엔진(`src/gpu/engine.cu`)을 깔끔하게 유지하면서, `src/gpu/tracks.cuh`를 통해 특화 서브시스템("트랙")들을 단일 CUDA 번역 단위로 결합합니다. `R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
 
 ```mermaid
 flowchart TD
@@ -396,14 +398,16 @@ flowchart TD
 ### 4. 전체 디렉터리 및 소스 파일 지도
 
 ```text
-VoltaXceed/
+CUDAXceed/
 ├── CMakeLists.txt                     # 마스터 빌드 설정 (CUDA 아키텍처, 컴파일러 경고, 타깃, ctest)
+├── CHANGELOG.md                       # CUDAXceed 및 아키텍처 포크 릴리스 이력
 ├── LICENSE                            # MIT 라이선스 전문
 ├── README.md                          # 영/한 사용자 가이드, 빠른 시작, CLI 및 튜닝 레퍼런스
 ├── CONTRIBUTING.md                    # 영/한 기여 가이드 (하드웨어 프로파일, 커널 등록부, PR 체크리스트)
 ├── THIRD_PARTY_NOTICES.md             # 오픈소스 출처 및 라이선스 고지
 ├── docs/
-│   └── ARCHITECTURE.md                # 영/한 아키텍처 및 소스 트리 가이드 (본 문서)
+│   ├── ARCHITECTURE.md                # 영/한 아키텍처 및 소스 트리 가이드 (본 문서)
+│   └── ARCH_FORK_GUIDE.md             # 무충돌 아키텍처 포크 팩 가이드 (`src/arch/<pack>/`)
 ├── assets/                            # 기본 동봉 Qwen3.8-Flash-Next 런타임 데이터 파일
 │   ├── qwen38fn_popularity.txt        # 레이어별 MoE 전문가 라우팅 실측 인기도 프로파일
 │   └── qwen38fn_vocab64k_ids.txt      # 축소 64K 드래프트 어휘 토큰 ID 매핑 테이블

@@ -188,7 +188,10 @@ Notice startup_notice(const NoticeInput& ni) {
   std::string& t = n.text;
   n.driver = detect_driver(ni.probe);
   n.refuse = n.driver.level == DriverVerdict::Level::Refuse || n.driver.level == DriverVerdict::Level::Unsupported;
-  t += "VoltaXceed start-up\n";
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
+  t += CX_BRAND_NAME " start-up\n";
   bool hbm_probed = false;
   double probed_hbm_gbs = 0.0;
   // hardware

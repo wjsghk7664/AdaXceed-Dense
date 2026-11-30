@@ -1661,8 +1661,11 @@ double interpolate_worker_bw_gbs(const std::vector<MemBwMeasure>& curve, int wor
   return val(pts.back());
 }
 
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
 void print(const Result& r) {
-  std::printf("VoltaXceed probe %s  (%s, %s, %.1f s, fingerprint %s)\n", r.engine_version.c_str(), r.os.c_str(),
+  std::printf("%s probe %s  (%s, %s, %.1f s, fingerprint %s)\n", CX_BRAND_NAME, r.engine_version.c_str(), r.os.c_str(),
               r.host.c_str(), r.seconds, r.fingerprint.c_str());
   int p = 0, e = 0;
   std::set<int> pc, ec;

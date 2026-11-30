@@ -1,6 +1,6 @@
 # Third-party notices
 
-VoltaXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
+CUDAXceed (and its architecture forks such as VoltaXceed) is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
 
 ## ggml & llama.cpp
 
