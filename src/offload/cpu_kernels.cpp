@@ -697,6 +697,78 @@ inline W32 load_w32(const float* p) {
   return w;
 }
 
+// Direct AVX2 decoders for 256-element K-quant super-blocks (Q4_K, Q5_K, Q6_K), bit-identical to quant::dequant_row.
+inline void scale_min_k4_cpu(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+  if (j < 4) {
+    d = q[j] & 63;
+    m = q[j + 4] & 63;
+  } else {
+    d = static_cast<uint8_t>((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+    m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+  }
+}
+
+inline W32 dec_q4k(const uint8_t* b, int ib) {  // 256: fp16 d, fp16 dmin, scales[12], qs[128]
+  const float d = h2f(b), mn = h2f(b + 2);
+  uint8_t sc = 0, mv = 0;
+  scale_min_k4_cpu(ib, b + 4, sc, mv);
+  const __m256 vd = _mm256_set1_ps(d * sc);
+  const __m256 vm = _mm256_set1_ps(-mn * mv);
+  const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16 + 32 * (ib >> 1)));
+  const __m256i q8 = (ib & 1) ? _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0f))
+                              : _mm256_and_si256(raw, _mm256_set1_epi8(0x0f));
+  const __m128i lo = _mm256_castsi256_si128(q8), hi = _mm256_extracti128_si256(q8, 1);
+  W32 w;
+  w.v[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), vd, vm);
+  w.v[1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), vd, vm);
+  w.v[2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), vd, vm);
+  w.v[3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), vd, vm);
+  return w;
+}
+
+inline W32 dec_q5k(const uint8_t* b, int ib) {  // 256: fp16 d, fp16 dmin, scales[12], qh[32], ql[128]
+  const float d = h2f(b), mn = h2f(b + 2);
+  uint8_t sc = 0, mv = 0;
+  scale_min_k4_cpu(ib, b + 4, sc, mv);
+  const __m256 vd = _mm256_set1_ps(d * sc);
+  const __m256 vm = _mm256_set1_ps(-mn * mv);
+  const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 48 + 32 * (ib >> 1)));
+  const __m256i ql = (ib & 1) ? _mm256_and_si256(_mm256_srli_epi16(raw, 4), _mm256_set1_epi8(0x0f))
+                              : _mm256_and_si256(raw, _mm256_set1_epi8(0x0f));
+  const __m256i qh_raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + 16));
+  const __m256i bit = _mm256_set1_epi8(static_cast<char>(1u << ib));
+  const __m256i hi5 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh_raw, bit), bit), _mm256_set1_epi8(16));
+  const __m256i q8 = _mm256_or_si256(ql, hi5);
+  const __m128i lo = _mm256_castsi256_si128(q8), hi = _mm256_extracti128_si256(q8, 1);
+  W32 w;
+  w.v[0] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo)), vd, vm);
+  w.v[1] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo, 8))), vd, vm);
+  w.v[2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi)), vd, vm);
+  w.v[3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi, 8))), vd, vm);
+  return w;
+}
+
+inline W32 dec_q6k(const uint8_t* b, int ib) {  // 256: ql[128], qh[64], int8 scales[16], fp16 d
+  const int n128 = ib >> 2, sub = ib & 3;
+  const uint8_t* ql = b + 64 * n128 + ((sub & 1) ? 32 : 0);
+  const uint8_t* qh = b + 128 + 32 * n128;
+  const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192 + 8 * n128 + 2 * sub);
+  const float d = h2f(b + 208);
+  const __m256i raw_ql = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql));
+  const __m256i lo4 = (sub >= 2) ? _mm256_and_si256(_mm256_srli_epi16(raw_ql, 4), _mm256_set1_epi8(0x0f))
+                                 : _mm256_and_si256(raw_ql, _mm256_set1_epi8(0x0f));
+  const __m256i raw_qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+  __m256i hi2;
+  switch (sub) {
+    case 0: hi2 = _mm256_and_si256(_mm256_slli_epi16(raw_qh, 4), _mm256_set1_epi8(0x30)); break;
+    case 1: hi2 = _mm256_and_si256(_mm256_slli_epi16(raw_qh, 2), _mm256_set1_epi8(0x30)); break;
+    case 2: hi2 = _mm256_and_si256(raw_qh, _mm256_set1_epi8(0x30)); break;
+    default: hi2 = _mm256_and_si256(_mm256_srli_epi16(raw_qh, 2), _mm256_set1_epi8(0x30)); break;
+  }
+  const __m256i q8 = _mm256_sub_epi8(_mm256_or_si256(lo4, hi2), _mm256_set1_epi8(32));
+  return widen(q8, d * sc[0], d * sc[1]);
+}
+
 inline bool has_dec_blk32(uint32_t type) {
   return type == 0 || type == 1 || type == 30 || type == 2 || type == 3 || type == 6 || type == 7 || type == kQ8_0 ||
          type == 9 || type == kIQ4_NL || type == 39 || type == 40 || type == 41 || type == kQ2_0 || type == 54 || type == 55;
@@ -885,7 +957,8 @@ void gu_rows_t(const GuWeights& w, int nn, int ncols, const X* x, int ldx, float
           const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb : which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr;
           if (pr) pf_bytes(pr, w.rb);
         }
-        if (bt == kIQ2_XXS || bt == kIQ2_XS || bt == kIQ3_S || bt == kIQ3_XXS || bt == kIQ2_S || bt == kIQ4_XS) {
+        if (bt == kIQ2_XXS || bt == kIQ2_XS || bt == kIQ3_S || bt == kIQ3_XXS || bt == kIQ2_S || bt == kIQ4_XS ||
+            bt == kQ4_K || bt == kQ5_K || bt == kQ6_K) {
           for (int sb = 0; sb < nsb; ++sb) {
             const uint8_t* b = row + static_cast<size_t>(sb) * bb;
             for (int ib = 0; ib < 8; ++ib) {
@@ -896,6 +969,9 @@ void gu_rows_t(const GuWeights& w, int nn, int ncols, const X* x, int ldx, float
                 case kIQ3_S: wv = dec_iq3s(b, ib); break;
                 case kIQ3_XXS: wv = dec_iq3xxs(b, ib); break;
                 case kIQ2_S: wv = dec_iq2s(b, ib); break;
+                case kQ4_K: wv = dec_q4k(b, ib); break;
+                case kQ5_K: wv = dec_q5k(b, ib); break;
+                case kQ6_K: wv = dec_q6k(b, ib); break;
                 default: wv = dec_iq4xs(b, ib); break;
               }
               acc.add(wv, x, ldx, sb * 256 + ib * 32);

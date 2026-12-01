@@ -11,6 +11,14 @@ void run_hch_prefill(gpu::Engine::Impl&, std::vector<gpu::PfRequest>&, bool& dra
 void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>&, std::vector<std::vector<gpu::PfRequest>*>&, bool& drained);
 // TP+EP S4 prefill (VX_PF_TPEP=1): all TP+EP ranks run in lockstep over NVLink P2P; requests[k] = rank k's.
 void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>&, std::vector<std::vector<gpu::PfRequest>*>&, bool& drained, bool host_link = false);
+struct HybridPrefillGroup {
+  size_t stage_begin = 0;
+  size_t stage_end = 0;
+  bool host_link = false;
+};
+// Hybrid / multi-group StageGroup S4 prefill (VX_PF_HYBRID=1): arbitrary PP + TP+EP chains over pinned host staging.
+void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>&, const std::vector<HybridPrefillGroup>&,
+                            std::vector<std::vector<gpu::PfRequest>*>&, bool& drained);
 // Existing check diagnostic: identical S4 producer, independent scalar MTP replay.
 struct HchCheckResult {
   bool target_logits = false, target_state = false, mtp_state = false, pending = false;

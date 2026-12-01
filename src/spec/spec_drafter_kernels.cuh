@@ -899,7 +899,7 @@
         const gpu::HcW* next_h = nullptr;
         if (l + 1 < static_cast<int>(E->L.size())) {
           if (l + 1 != E->ple_layer) next_h = &E->L[static_cast<size_t>(l + 1)].hc_attn;
-        } else {
+        } else if (E->le == E->n_model_layers) {
           next_h = &E->hc_out;
         }
         if (next_h && s2_hc_q8s_will_run(*next_h)) {
@@ -949,7 +949,7 @@
 
   void main_head(int R) {
     if (s3 && !attached_steps) s3->window_tail(st, d_hdr);  // grade-2 refills on the stage's side stream, overlapping the head
-    if (E && E->tp_dense_active) {
+    if (E && E->tp_dense_active && E->le == E->n_model_layers) {
       hc_mix(E->hc_out, R, hyper, E->tp_sync_head_hc());
       if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);

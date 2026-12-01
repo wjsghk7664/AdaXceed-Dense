@@ -1228,7 +1228,7 @@ class GpuBackend final : public Backend {
     }
     info_.prefill_pass_fixed_ms = prefill_pass_fixed_ms_;
     const bool snaps_allowed = get(eff_opts, "snapshots-off", "0") == "0";
-    const bool paged_ckpt_ok = !multi_tpep && se_->paged_kv_enabled();
+    const bool paged_ckpt_ok = se_->paged_kv_enabled();
     info_.page_tokens = 64;
     info_.radix_cache = paged_ckpt_ok && snaps_allowed;
     info_.snapshots = (pp ? paged_ckpt_ok : eng::can_snapshot(*se_)) && snaps_allowed;
@@ -2159,7 +2159,7 @@ std::unique_ptr<Backend> make_gpu(const gguf::ModelFiles& mf, const model::Model
 }  // namespace
 
 const GpuHooks* gpu_hooks() {
-  static const GpuHooks h{&make_gpu, &probe::probe_gpus};
+  static const GpuHooks h{&make_gpu, &probe::probe_gpus, &probe::probe_multi_topology};
   return &h;
 }
 

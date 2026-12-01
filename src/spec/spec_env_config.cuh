@@ -1384,10 +1384,11 @@ struct SpecEngine::Impl {
     local_end = cfg.layer_end < 0 ? mb.hp.n_layer : cfg.layer_end;
     if (local_begin < 0 || local_begin >= local_end || local_end > mb.hp.n_layer)
       fail("spec: invalid stage layer range");
-    const bool terminal = (cfg.ep_world > 1) ? (cfg.ep_rank + 1 == cfg.ep_world) : (local_end == mb.hp.n_layer);
+    const bool has_model_end = (local_end == mb.hp.n_layer);
+    const bool terminal = has_model_end && (cfg.ep_world <= 1 || cfg.ep_rank + 1 == cfg.ep_world);
     const char* env_tpd0 = std::getenv("VX_TP_DENSE");
     const bool tpd_want0 = !env_tpd0 || !*env_tpd0 || std::atoi(env_tpd0) != 0;
-    const bool tp_mtp_pre = (cfg.ep_world > 1 && tpd_want0 && vx_tp_mtp_on() && !sc.drafter.empty() && sc.draft_pph.empty());
+    const bool tp_mtp_pre = (has_model_end && cfg.ep_world > 1 && tpd_want0 && vx_tp_mtp_on() && !sc.drafter.empty() && sc.draft_pph.empty());
     if (!terminal) {
       if (!tp_mtp_pre) { sc.drafter.clear(); sc.draft_vocab.clear(); }
       sc.device_sampler = false;
@@ -1696,24 +1697,26 @@ struct SpecEngine::Impl {
     mp.kv_mode = kv_mode;
     gdn_state_fp16 = resolve_gdn_state_fp16(cfg);
     gdn_ckpt_fp16 = gdn_state_fp16;
-    non_terminal_stage = attached_steps && ((cfg.ep_world > 1) ? (cfg.ep_rank + 1 < cfg.ep_world) : (local_end < hp.n_layer));
+    non_terminal_stage = attached_steps && (local_end < hp.n_layer || (cfg.ep_world > 1 && cfg.ep_rank + 1 < cfg.ep_world));
     multi_stage = attached_steps && (cfg.ep_world > 1 || local_begin > 0 || local_end < hp.n_layer);
     D_full = D;
     tp_dense_active = false;
-    tp_head_nrows = D.vocab;
+    tp_head_nrows = (le == hp.n_layer) ? D.vocab : 0;
     const char* env_tpd = std::getenv("VX_TP_DENSE");
     const bool tpd_want = !env_tpd || !*env_tpd || std::atoi(env_tpd) != 0;
+    const char* env_shc = std::getenv("VX_TP_SHARD_HC");
+    const bool shc_want = (lb == 0 && le == hp.n_layer) && env_shc && *env_shc && std::atoi(env_shc) != 0;
     const int tp_w = cfg.ep_world;
     const int tp_r = cfg.ep_rank;
+    const bool has_model_head = (le == hp.n_layer);
     if (tpd_want && tp_w > 1 && tp_r >= 0 && tp_r < tp_w &&
-        le == hp.n_layer &&
         D_full.k_heads % tp_w == 0 && D_full.v_heads % tp_w == 0 &&
-        D_full.q_heads % tp_w == 0 && D_full.HC % tp_w == 0 &&
-        D_full.vocab % tp_w == 0 && (D_full.vocab / tp_w) % 4 == 0 &&
+        D_full.q_heads % tp_w == 0 && (!shc_want || D_full.HC % tp_w == 0) &&
+        (!has_model_head || (D_full.vocab % tp_w == 0 && (D_full.vocab / tp_w) % 4 == 0)) &&
         ((D_full.k_heads / tp_w) * D_full.vd) % 256 == 0 &&
         ((D_full.q_heads / tp_w) * D_full.hd) % 256 == 0) {
       tp_dense_active = true;
-      tp_head_nrows = D_full.vocab / tp_w;
+      tp_head_nrows = has_model_head ? (D_full.vocab / tp_w) : 0;
       D.k_heads = D_full.k_heads / tp_w;
       D.v_heads = D_full.v_heads / tp_w;
       D.conv_dim = 2 * D.k_heads * D.kd + D.v_heads * D.vd;
@@ -1874,7 +1877,7 @@ struct SpecEngine::Impl {
     gvn_buf = dalloc<float>(r * D.HCH);
     sig_buf = dalloc<float>(2 * r * D.HC);  // sig, then rv
     logits = dalloc<float>((vx_s7_opt_on() && non_terminal_stage) ? 1 : r * D.vocab);
-    logits_local = dalloc<float>(tp_dense_active ? r * static_cast<size_t>(tp_head_nrows) : 1);
+    logits_local = dalloc<float>((tp_dense_active && tp_head_nrows > 0) ? r * static_cast<size_t>(tp_head_nrows) : 1);
     am_v = dalloc<float>(r * kArgmaxParts);
     am_i = dalloc<int32_t>(r * kArgmaxParts);
     wlist = dalloc<exec::WorkDesc>(C);

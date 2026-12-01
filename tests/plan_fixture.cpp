@@ -17,6 +17,7 @@
 #include "model/qwen4exp.h"
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
+#include "serve/cli.h"
 #include "serve/sched.h"
 #include "serve/sha256.h"
 #include "spec/drafter_file.h"
@@ -3114,6 +3115,238 @@ int main(int argc, char** argv) {
             "PASS 31: explicit GPU 1 re-probe must report context error cleanly");
 
       std::puts("PASS 31 Cached hardware probe preservation with linkless secondary GPU and targeted device re-probe verified");
+    }
+
+    // PASS 33: Multi-island NVLink + mixed-PCIe clique-aware planner, K=8 dense TP parity, and DP island grouping
+    {
+      using vx::multi::CardIn;
+      using vx::multi::LayerIn;
+      using vx::multi::ParallelMode;
+      using vx::multi::PlanIn;
+      using vx::multi::StageGroup;
+      using vx::probe::PairTopo;
+      using vx::probe::PairTopologyInfo;
+
+      auto make_model = [](uint64_t routed_total, uint64_t dense_total) {
+        PlanIn pin;
+        pin.context = 4096;
+        pin.requests = 1;
+        pin.kv_bytes_per_elem = 2;
+        pin.k_heads = 16;
+        pin.v_heads = 48;
+        pin.q_heads = 48;
+        pin.kv_heads = 4;
+        pin.hc_count = 4;
+        pin.vocab = 248320;
+        pin.head_bytes = 635'699'200ull;
+        pin.kv_per_qsa_layer = 16'777'216ull;
+        pin.state_per_gdn_layer = 3'500'000ull;
+        pin.per_card_workspace = 1'800'000'000ull;  // realistic S4 workspace on PP stages
+        pin.hit = {{0.0, 0.0}, {0.05, 0.45}, {0.212, 0.783}, {0.52, 0.873}, {0.8, 0.95}, {1.0, 1.0}};
+        pin.layers.resize(48);
+        const uint64_t exp_per_l = routed_total / 48;
+        const uint64_t dns_per_l = dense_total / 48;
+        for (int l = 0; l < 48; ++l) {
+          pin.layers[static_cast<size_t>(l)].dense = dns_per_l;
+          pin.layers[static_cast<size_t>(l)].dense_sharded = (dns_per_l * 72) / 100;
+          pin.layers[static_cast<size_t>(l)].experts = exp_per_l;
+          pin.layers[static_cast<size_t>(l)].blob = exp_per_l / 512;
+          pin.layers[static_cast<size_t>(l)].qsa = (l % 4 == 3);
+        }
+        return pin;
+      };
+      auto make_card = [](int dev, uint64_t vram_gb, double link, bool nvl) {
+        CardIn c;
+        c.device = dev;
+        c.label = "V100";
+        c.vram = vram_gb * 1073741824ull;
+        c.link_gbs = link;
+        c.speed = 1.0;
+        c.vram_bw_gbs = 825.0;
+        c.nvlink = nvl;
+        return c;
+      };
+      auto add_clique_pairs = [](PlanIn& pin, const std::vector<int>& devs, double bi_gbs) {
+        for (size_t i = 0; i < devs.size(); ++i)
+          for (size_t j = i + 1; j < devs.size(); ++j) {
+            PairTopologyInfo p;
+            p.dev_a = devs[i];
+            p.dev_b = devs[j];
+            p.topo = bi_gbs >= 50.0 ? PairTopo::NvLink : PairTopo::Pix;
+            p.p2p_supported = true;
+            p.p2p_atomic_supported = (bi_gbs >= 50.0);
+            p.nvlink_active = (bi_gbs >= 50.0);
+            p.p2p_bi_gbs = bi_gbs;
+            pin.topo_pairs.push_back(p);
+          }
+      };
+
+      // (1) 8x NV4_A + NV4_B (with cross-island PCIe P2P 18 GB/s!) on T6 (114.2 GB) -> Dual TP-4 -> TP-4 (100% VRAM!)
+      {
+        PlanIn pin = make_model(108'840'000'000ull, 4'670'000'000ull);
+        for (int i = 0; i < 8; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3}, 85.0);
+        add_clique_pairs(pin, {4, 5, 6, 7}, 85.0);
+        for (int a = 0; a < 4; ++a)
+          for (int b = 4; b < 8; ++b) {
+            PairTopologyInfo p;
+            p.dev_a = a; p.dev_b = b; p.topo = PairTopo::Phb; p.p2p_supported = true; p.p2p_bi_gbs = 18.0;
+            pin.topo_pairs.push_back(p);
+          }
+        const auto islands = vx::multi::find_nvlink_islands(pin, {0, 1, 2, 3, 4, 5, 6, 7});
+        check(islands.size() == 2 && islands[0].size() == 4 && islands[1].size() == 4,
+              "PASS 33.1: find_nvlink_islands must split NV4_A + NV4_B into two 4-card islands despite cross-island PCIe P2P");
+        const auto plan = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5, 6, 7}, true, true);
+        check(plan.fits && plan.mode == ParallelMode::Hybrid && plan.stages.size() == 8,
+              "PASS 33.1: 8x NV4_A+NV4_B on T6 must select 8-card Dual TP-4 -> TP-4 (Hybrid)");
+        check(plan.stages[0].layer_begin == 0 && plan.stages[0].layer_end == plan.stages[3].layer_end &&
+                  plan.stages[4].layer_begin == plan.stages[0].layer_end && plan.stages[7].layer_end == 48,
+              "PASS 33.1: Dual TP-4 -> TP-4 must partition [0, cut) and [cut, 48) across the two islands");
+        for (const auto& st : plan.stages)
+          check(st.expert_vram >= st.expert_total, "PASS 33.1: Dual TP-4 -> TP-4 on T6 must be 100% VRAM resident");
+      }
+
+      // (2) 8x Full-Mesh NV8 on T6 (114.2 GB) -> K=8 dense TP parity enables NV8 TP+EP 100% VRAM
+      {
+        PlanIn pin = make_model(108'840'000'000ull, 4'670'000'000ull);
+        for (int i = 0; i < 8; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3, 4, 5, 6, 7}, 150.0);
+        const auto tp8 = vx::multi::plan_tp_ep(pin, {0, 1, 2, 3, 4, 5, 6, 7});
+        check(tp8.fits && tp8.stages.size() == 8 && tp8.stages[0].expert_vram >= tp8.stages[0].expert_total,
+              "PASS 33.2: plan_tp_ep K=8 with hc_count=4 must enable dense TP sharding and fit T6 in 8x16 GiB");
+        const auto plan = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5, 6, 7}, true, true);
+        check(plan.fits && plan.mode == ParallelMode::TpEp && plan.stages.size() == 8,
+              "PASS 33.2: 8x Full-Mesh NV8 on T6 must select NV8 TP+EP");
+      }
+
+      // (3) 6x (32G+16G PCIe + 4x16G NV4): CNY256 -> NV4 TP+EP (4 cards), T4 -> Hybrid 1PP(32G) + NV4 TP+EP (5 cards)
+      {
+        auto make_het6 = [&](uint64_t r, uint64_t d) {
+          PlanIn pin = make_model(r, d);
+          pin.cards.push_back(make_card(0, 32, 12.0, false));
+          pin.cards.push_back(make_card(1, 16, 12.0, false));
+          for (int i = 2; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+          add_clique_pairs(pin, {2, 3, 4, 5}, 85.0);
+          return pin;
+        };
+        const PlanIn p_cny = make_het6(51'000'000'000ull, 4'180'000'000ull);
+        const auto pl_cny = vx::multi::select_optimal_auto_plan(p_cny, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl_cny.fits && pl_cny.mode == ParallelMode::TpEp && pl_cny.stages.size() == 4,
+              "PASS 33.3: 32G+16G+NV4 on CNY256 must pick 4-card NV4 TP+EP instead of 1PP+2TP");
+
+        const PlanIn p_t4 = make_het6(65'430'000'000ull, 4'520'000'000ull);
+        const auto pl_t4 = vx::multi::select_optimal_auto_plan(p_t4, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl_t4.fits && pl_t4.mode == ParallelMode::Hybrid && pl_t4.stages.size() == 5 && pl_t4.stages[0].card == 0,
+              "PASS 33.3: 32G+16G+NV4 on T4 must pick Hybrid 1PP(32G) + NV4 TP+EP instead of PP-4");
+      }
+
+      // (4) 5x (1 PIX x8 + 4 NV2) on T4 with S4 workspace set -> Auto-Hybrid 1PP+4TP 100% VRAM
+      {
+        PlanIn pin = make_model(65'430'000'000ull, 4'520'000'000ull);
+        pin.cards.push_back(make_card(0, 16, 6.2, false));
+        for (int i = 1; i < 5; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {1, 2, 3, 4}, 85.0);
+        const auto pl = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4}, false, true);
+        check(pl.fits && pl.mode == ParallelMode::Hybrid && pl.stages.size() == 5,
+              "PASS 33.4: 5x (1 PIX + 4 NV2) on T4 must auto-select Hybrid 1PP+4TP without PP-5 fallback");
+      }
+
+      // (5) 6x NV4_A + NV2_B on T5 (90.8 GB) -> Dual TP-4 -> TP-2 100% VRAM
+      {
+        PlanIn pin = make_model(85'560'000'000ull, 4'520'000'000ull);
+        for (int i = 0; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {0, 1, 2, 3}, 85.0);
+        add_clique_pairs(pin, {4, 5}, 85.0);
+        const auto pl = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl.fits && pl.mode == ParallelMode::Hybrid && pl.stages.size() == 6,
+              "PASS 33.5: 6x NV4_A+NV2_B on T5 must select Dual TP+EP (4+2) 100% VRAM");
+        for (const auto& st : pl.stages)
+          check(st.expert_vram >= st.expert_total, "PASS 33.5: Dual TP+EP (4+2) on T5 must be 100% VRAM resident");
+      }
+
+      // (6) NVLink-island-aware DP replica grouping preserves interleaved NV4_A + NV4_B intact
+      {
+        std::vector<PairTopologyInfo> pairs;
+        auto link_clq = [&](const std::vector<int>& ds) {
+          for (size_t i = 0; i < ds.size(); ++i)
+            for (size_t j = i + 1; j < ds.size(); ++j) {
+              PairTopologyInfo p;
+              p.dev_a = ds[i]; p.dev_b = ds[j]; p.topo = PairTopo::NvLink;
+              p.p2p_supported = true; p.nvlink_active = true; p.p2p_bi_gbs = 85.0;
+              pairs.push_back(p);
+            }
+        };
+        link_clq({0, 1, 2, 3});
+        link_clq({4, 5, 6, 7});
+        const auto bins = vx::serve::group_dp_replicas_by_topology({0, 4, 1, 5, 2, 6, 3, 7}, 2, pairs);
+        check(bins.size() == 2 && bins[0].size() == 4 && bins[1].size() == 4,
+              "PASS 33.6: DP replica grouping must return 2 bins of 4 GPUs");
+        std::vector<int> b0 = bins[0], b1 = bins[1];
+        std::sort(b0.begin(), b0.end());
+        std::sort(b1.begin(), b1.end());
+        check((b0 == std::vector<int>{0, 1, 2, 3} && b1 == std::vector<int>{4, 5, 6, 7}) ||
+                  (b1 == std::vector<int>{0, 1, 2, 3} && b0 == std::vector<int>{4, 5, 6, 7}),
+              "PASS 33.6: interleaved NV4_A + NV4_B must not be split across --replicas 2");
+      }
+
+      // (7) Exact TP+EP S2 callback (spec_measure_tp_fn) prevents unsharded ep_world=1 spec_stage_bytes from rejecting Hybrid 1+4
+      {
+        PlanIn pin = make_model(65'430'000'000ull, 4'520'000'000ull);
+        pin.cards.push_back(make_card(0, 16, 6.2, false));
+        pin.cards.push_back(make_card(1, 16, 6.2, false));
+        for (int i = 2; i < 6; ++i) pin.cards.push_back(make_card(i, 16, 12.0, true));
+        add_clique_pairs(pin, {2, 3, 4, 5}, 85.0);
+        // Populate ep_world=1 unsharded S2 sizes (reproducing real 4-req vx-spec measure_spec_ranges)
+        for (int d = 0; d < 6; ++d)
+          for (int a = 0; a < 48; ++a)
+            for (int b = a + 1; b <= 48; ++b) {
+              const uint64_t span = static_cast<uint64_t>(b - a);
+              const uint64_t tree_unsharded = 350'000'000ull + span * 70'000'000ull;  // ~1.05 GB @ 10L, ~3.08 GB @ 39L
+              const uint64_t mtp_full = (b == 48) ? 1'660'000'000ull : 0ull;
+              pin.spec_stage_bytes[{d, a, b}] = {tree_unsharded, mtp_full};
+            }
+        pin.spec_measure_tp_fn = [](int, uint64_t, int a, int b, int, int K, bool) -> vx::multi::SpecStageBytes {
+          const uint64_t span = static_cast<uint64_t>(b - a);
+          const uint64_t tree_sh = 120'000'000ull + (span * 40'000'000ull) / static_cast<uint64_t>(std::max(1, K));
+          const uint64_t mtp_sh = (b == 48) ? (1'890'000'000ull / static_cast<uint64_t>(std::max(1, K)) + 90'000'000ull) : 0ull;
+          return {tree_sh, mtp_sh};
+        };
+        const auto pl5 = vx::multi::select_optimal_auto_plan(pin, {0, 2, 3, 4, 5}, false, true);
+        check(pl5.fits && pl5.mode == ParallelMode::Hybrid && pl5.stages.size() == 5,
+              "PASS 33.7: 5x (1 PIX + 4 NV2) with exact spec_measure_tp_fn must pick Hybrid 1PP+4TP");
+        const auto pl6 = vx::multi::select_optimal_auto_plan(pin, {0, 1, 2, 3, 4, 5}, true, true);
+        check(pl6.fits && pl6.mode == ParallelMode::Hybrid && pl6.stages.size() == 5,
+              "PASS 33.7: 6x (2 PIX + 4 NV2) auto on T4 with exact spec_measure_tp_fn must pick Hybrid 1PP+4TP instead of PP-5");
+        for (const auto& st : pl6.stages) {
+          check(st.workspace == 0 && st.expert_vram >= st.expert_total,
+                "PASS 33.8: Hybrid stages must preserve zero deferred S4 reservation and 100% decode residency");
+        }
+      }
+
+      // (8) derive_stage_groups exact macro-stage partition for all 5 Hybrid / multi-group S4 prefill topologies
+      {
+        auto make_specs = [](std::initializer_list<std::pair<int, int>> ranges) {
+          std::vector<vx::multi::StageSpec> sp;
+          int d = 0;
+          for (auto [lb, le] : ranges) {
+            vx::multi::StageSpec s;
+            s.device = d++; s.layer_begin = lb; s.layer_end = le;
+            sp.push_back(s);
+          }
+          return sp;
+        };
+        const auto g_1p4 = vx::multi::derive_stage_groups(make_specs({{0, 10}, {10, 48}, {10, 48}, {10, 48}, {10, 48}}));
+        check(g_1p4.size() == 2 && !g_1p4[0].is_tp_ep() && g_1p4[1].world() == 4, "PASS 33.8: 1PP+TP4 groups");
+        const auto g_2p2 = vx::multi::derive_stage_groups(make_specs({{0, 27}, {0, 27}, {27, 48}, {27, 48}}));
+        check(g_2p2.size() == 2 && g_2p2[0].world() == 2 && g_2p2[1].world() == 2, "PASS 33.8: Dual TP2->TP2 groups");
+        const auto g_1p2p2 = vx::multi::derive_stage_groups(make_specs({{0, 10}, {10, 29}, {10, 29}, {29, 48}, {29, 48}}));
+        check(g_1p2p2.size() == 3 && !g_1p2p2[0].is_tp_ep() && g_1p2p2[1].world() == 2 && g_1p2p2[2].world() == 2,
+              "PASS 33.8: 1PP+Dual TP2->TP2 groups");
+        const auto g_4p1 = vx::multi::derive_stage_groups(make_specs({{0, 38}, {0, 38}, {0, 38}, {0, 38}, {38, 48}}));
+        check(g_4p1.size() == 2 && g_4p1[0].world() == 4 && !g_4p1[1].is_tp_ep(), "PASS 33.8: TP4->1PP groups");
+      }
+
+      std::puts("PASS 33 Multi-island NVLink clique planner, K=8 dense TP parity, Dual-TP+EP, Hybrid S4/StageGroup, and DP island grouping verified");
     }
 
 #if defined(VX_HAVE_CUDA)

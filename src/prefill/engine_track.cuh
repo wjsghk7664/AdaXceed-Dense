@@ -198,6 +198,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   gpu::PfPipe pipe;
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   pipe.host_link = pp_host_link;
+  pipe.balanced_passes = ex[0]->pf_fast_sm70();
   pipe.st.resize(static_cast<size_t>(n));
   struct PfPipeSetupGuard {
     gpu::PfPipe& pipe;
@@ -209,9 +210,12 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
         if (s.ex) {
           (void)cudaSetDevice(s.device);
           for (auto ev : s.out_ready) if (ev) (void)cudaEventDestroy(ev);
-          for (auto ev : s.in_done) if (ev) (void)cudaEventDestroy(ev);
+          for (auto& evs : s.in_done_ranks)
+            for (auto ev : evs) if (ev) (void)cudaEventDestroy(ev);
           s.ex->pp = nullptr;
           s.ex->pp_k = -1;
+          s.ex->pp_rank = 0;
+          s.ex->pp_is_sender = true;
         }
         (void)gpu::s7track::numa_pinned_free_t(s.h_stage[0]);
         (void)gpu::s7track::numa_pinned_free_t(s.h_stage[1]);
@@ -230,12 +234,13 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
       VX_CK(gpu::s7track::numa_pinned_alloc_t(&s.h_stage[1], h_elems, s.device));
     }
     s.out_ready.assign(static_cast<size_t>(pipe.passes), nullptr);
-    s.in_done.assign(static_cast<size_t>(pipe.passes), nullptr);
+    s.in_done_ranks.assign(1, std::vector<cudaEvent_t>(static_cast<size_t>(pipe.passes), nullptr));
+    s.in_rec_ranks.assign(1, -1);
     for (int p = 0; p < pipe.passes; ++p) {
       VX_CK(cudaEventCreateWithFlags(&s.out_ready[static_cast<size_t>(p)], cudaEventDisableTiming));
-      VX_CK(cudaEventCreateWithFlags(&s.in_done[static_cast<size_t>(p)], cudaEventDisableTiming));
+      VX_CK(cudaEventCreateWithFlags(&s.in_done_ranks[0][static_cast<size_t>(p)], cudaEventDisableTiming));
     }
-    s.ex->pp = &pipe, s.ex->pp_k = k;
+    s.ex->pp = &pipe, s.ex->pp_k = k, s.ex->pp_rank = 0, s.ex->pp_is_sender = true;
   }
   drained = false;
   const auto t0 = std::chrono::steady_clock::now();
@@ -284,8 +289,9 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     }
     clean = cudaDeviceSynchronize() == cudaSuccess && clean;
     for (auto ev : s.out_ready) cudaEventDestroy(ev);
-    for (auto ev : s.in_done) cudaEventDestroy(ev);
-    s.ex->pp = nullptr, s.ex->pp_k = -1;
+    for (auto& evs : s.in_done_ranks)
+      for (auto ev : evs) cudaEventDestroy(ev);
+    s.ex->pp = nullptr, s.ex->pp_k = -1, s.ex->pp_rank = 0, s.ex->pp_is_sender = true;
   }
   for (int k = 0; k < n; ++k) {
     (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[0]);
@@ -497,5 +503,360 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
   const int passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   std::fprintf(stderr, "tp_ep prefill (%s): %zu tokens over %d ranks, chunk %d sub %d, %d passes: wall %.3f s = %.1f tok/s\n",
                host_link ? "host" : "p2p", tokens, n, chunk, sub, passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
+}
+
+// Hybrid / multi-group StageGroup S4 prefill (VX_PF_HYBRID=1): executes arbitrary ordered PP (world=1) and
+// TP+EP (world>=2) macro-stage groups in pipeline overlap using double-buffered NUMA-local pinned host staging
+// between groups and per-group NVLink P2P or host-staged AllReduce inside each TP+EP group.
+void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
+                            const std::vector<HybridPrefillGroup>& groups,
+                            std::vector<std::vector<gpu::PfRequest>*>& requests, bool& drained) {
+  const int n = static_cast<int>(stages.size());
+  const int G = static_cast<int>(groups.size());
+  if (n < 2 || G < 2 || requests.size() != stages.size())
+    fail("prefill hybrid: {} stages, {} groups, {} request lists", n, G, requests.size());
+  size_t expect_k = 0;
+  for (int g = 0; g < G; ++g) {
+    const auto& grp = groups[static_cast<size_t>(g)];
+    if (grp.stage_begin != expect_k || grp.stage_end <= grp.stage_begin ||
+        grp.stage_end > stages.size() || (grp.stage_end - grp.stage_begin) > static_cast<size_t>(gpu::kPfTpMaxWorld))
+      fail("prefill hybrid: invalid group {} range [{}, {})", g, grp.stage_begin, grp.stage_end);
+    expect_k = grp.stage_end;
+  }
+  if (expect_k != stages.size()) fail("prefill hybrid: groups cover {} of {} stages", expect_k, stages.size());
+
+  drained = true;
+  int prev_dev = 0;
+  VX_CK(cudaGetDevice(&prev_dev));
+  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n));
+  int chunk = INT_MAX;
+  int ram_stream_stages = 0;
+  for (int k = 0; k < n; ++k) {
+    VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
+    ex[static_cast<size_t>(k)] = &gpu::pf_executor(*stages[static_cast<size_t>(k)]);
+    if (ex[static_cast<size_t>(k)]->pp || ex[static_cast<size_t>(k)]->tpep)
+      fail("prefill hybrid: stage {} executor is busy in another multi-GPU run", k);
+    chunk = std::min(chunk, ex[static_cast<size_t>(k)]->C);
+    if (stages[static_cast<size_t>(k)]->n_ram > 0 || ex[static_cast<size_t>(k)]->tier_owner != nullptr)
+      ++ram_stream_stages;
+  }
+  size_t tokens = 0;
+  for (const auto& r : *requests[0]) tokens += r.tokens.size();
+  const char* env_hyb_chunk = std::getenv("VX_PF_HYBRID_CHUNK");
+  const char* env_tpep_chunk = std::getenv("VX_PF_TPEP_CHUNK");
+  const char* env_pp_chunk = std::getenv("VX_PF_PP_CHUNK");
+  const char* env_pf_chunk = std::getenv("VX_PF_CHUNK");
+  if (env_hyb_chunk && std::atoi(env_hyb_chunk) > 0) {
+    chunk = std::min(chunk, std::atoi(env_hyb_chunk));
+  } else if (env_tpep_chunk && std::atoi(env_tpep_chunk) > 0) {
+    chunk = std::min(chunk, std::atoi(env_tpep_chunk));
+  } else if (env_pp_chunk && std::atoi(env_pp_chunk) > 0) {
+    chunk = std::min(chunk, std::atoi(env_pp_chunk));
+  } else if (!(env_pf_chunk && std::atoi(env_pf_chunk) > 0) &&
+             stages[0]->cfg.sel.mode == gpu::Mode::Default && !stages[0]->cfg.sel.require_batch_invariance) {
+    if (ram_stream_stages == 0) {
+      const int target = tokens <= 8192 ? 1024 : (tokens <= 32768 ? 1536 : 2048);
+      if (tokens > static_cast<size_t>(target)) chunk = std::min(chunk, target);
+    } else if (tokens > 8192) {
+      chunk = std::min(chunk, 8192);
+    }
+  }
+  const char* env_sub = std::getenv("VX_PF_TPEP_SUB");
+  std::vector<int> sub_g(static_cast<size_t>(G), chunk);
+  std::vector<int> lrows_g(static_cast<size_t>(G), INT_MAX);
+  std::vector<int> group_of(static_cast<size_t>(n), 0);
+  for (int g = 0; g < G; ++g) {
+    const auto& grp = groups[static_cast<size_t>(g)];
+    for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+      group_of[k] = g;
+      sub_g[static_cast<size_t>(g)] = std::min(sub_g[static_cast<size_t>(g)], ex[k]->S);
+      lrows_g[static_cast<size_t>(g)] = std::min(lrows_g[static_cast<size_t>(g)], ex[k]->cfg.logit_rows);
+    }
+    if (grp.stage_end - grp.stage_begin > 1 && env_sub && std::atoi(env_sub) > 0)
+      sub_g[static_cast<size_t>(g)] = std::min(sub_g[static_cast<size_t>(g)], std::atoi(env_sub));
+    sub_g[static_cast<size_t>(g)] = std::min(sub_g[static_cast<size_t>(g)], chunk);
+  }
+
+  struct HybridHostStaging {
+    float* ybuf[gpu::kPfTpMaxWorld][2] = {};
+    float* red[2] = {};
+    int32_t* meta_ch[2] = {};
+    float* meta_wt[2] = {};
+    float* meta_sg[2] = {};
+    float* hyper = nullptr;
+    float* term_logits = nullptr;
+    void cleanup() {
+      for (int k = 0; k < gpu::kPfTpMaxWorld; ++k)
+        for (int s = 0; s < 2; ++s) (void)gpu::s7track::numa_pinned_free_t(ybuf[k][s]);
+      for (int s = 0; s < 2; ++s) {
+        (void)gpu::s7track::numa_pinned_free_t(red[s]);
+        (void)gpu::s7track::numa_pinned_free_t(meta_ch[s]);
+        (void)gpu::s7track::numa_pinned_free_t(meta_wt[s]);
+        (void)gpu::s7track::numa_pinned_free_t(meta_sg[s]);
+      }
+      (void)gpu::s7track::numa_pinned_free_t(hyper);
+      (void)gpu::s7track::numa_pinned_free_t(term_logits);
+    }
+    ~HybridHostStaging() { cleanup(); }
+  };
+
+  gpu::PfPipe pipe;
+  pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
+  pipe.host_link = true;
+  pipe.balanced_passes = true;
+  pipe.st.resize(static_cast<size_t>(G));
+  std::vector<std::unique_ptr<gpu::PfTpEp>> coords(static_cast<size_t>(G));
+  std::vector<std::unique_ptr<HybridHostStaging>> hs_list(static_cast<size_t>(G));
+
+  struct HybridSetupGuard {
+    gpu::PfPipe& pipe;
+    const std::vector<gpu::Engine::Impl*>& stages;
+    const std::vector<HybridPrefillGroup>& groups;
+    std::vector<gpu::Prefiller::Impl*>& ex;
+    std::vector<std::unique_ptr<HybridHostStaging>>& hs_list;
+    int prev_dev;
+    bool active = true;
+    ~HybridSetupGuard() {
+      if (!active) return;
+      for (size_t g = 0; g < groups.size(); ++g) {
+        auto& s = pipe.st[g];
+        if (!s.out_ready.empty()) {
+          (void)cudaSetDevice(s.device);
+          for (auto ev : s.out_ready) if (ev) (void)cudaEventDestroy(ev);
+        }
+        const auto& grp = groups[g];
+        for (size_t r = 0; r < s.in_done_ranks.size() && grp.stage_begin + r < stages.size(); ++r) {
+          (void)cudaSetDevice(stages[grp.stage_begin + r]->cfg.device);
+          for (auto ev : s.in_done_ranks[r]) if (ev) (void)cudaEventDestroy(ev);
+        }
+        (void)gpu::s7track::numa_pinned_free_t(s.h_stage[0]);
+        (void)gpu::s7track::numa_pinned_free_t(s.h_stage[1]);
+        if (g < hs_list.size() && hs_list[g]) hs_list[g]->cleanup();
+      }
+      for (auto* ek : ex) {
+        if (!ek) continue;
+        ek->pp = nullptr;
+        ek->pp_k = -1;
+        ek->pp_rank = 0;
+        ek->pp_is_sender = true;
+        ek->tpep = nullptr;
+        ek->tpep_view = {};
+      }
+      (void)cudaSetDevice(prev_dev);
+    }
+  } setup_guard{pipe, stages, groups, ex, hs_list, prev_dev, true};
+
+  const int H = stages[0]->D.H, HC = stages[0]->D.HC, vocab_full = stages[0]->D.vocab;
+  const size_t h_elems = static_cast<size_t>(chunk) * static_cast<size_t>(stages[0]->D.HCH);
+  auto host_barrier_cb = +[](void* ctx) { static_cast<gpu::PfTpEp*>(ctx)->host_barrier(); };
+
+  for (int g = 0; g < G; ++g) {
+    const auto& grp = groups[static_cast<size_t>(g)];
+    const size_t W = grp.stage_end - grp.stage_begin;
+    const size_t sender_k = grp.stage_end - 1;
+    const bool is_term_g = (g + 1 == G);
+    auto& ps = pipe.st[static_cast<size_t>(g)];
+    ps.ex = ex[sender_k];
+    ps.device = stages[sender_k]->cfg.device;
+    if (!is_term_g) {
+      VX_CK(cudaSetDevice(ps.device));
+      VX_CK(gpu::s7track::numa_pinned_alloc_t(&ps.h_stage[0], h_elems, ps.device));
+      VX_CK(gpu::s7track::numa_pinned_alloc_t(&ps.h_stage[1], h_elems, ps.device));
+      ps.out_ready.assign(static_cast<size_t>(pipe.passes), nullptr);
+      for (int p = 0; p < pipe.passes; ++p)
+        VX_CK(cudaEventCreateWithFlags(&ps.out_ready[static_cast<size_t>(p)], cudaEventDisableTiming));
+    }
+    ps.in_done_ranks.resize(W);
+    ps.in_rec_ranks.assign(W, -1);
+    for (size_t r = 0; r < W; ++r) {
+      const size_t k = grp.stage_begin + r;
+      if (g > 0) {
+        VX_CK(cudaSetDevice(stages[k]->cfg.device));
+        ps.in_done_ranks[r].assign(static_cast<size_t>(pipe.passes), nullptr);
+        for (int p = 0; p < pipe.passes; ++p)
+          VX_CK(cudaEventCreateWithFlags(&ps.in_done_ranks[r][static_cast<size_t>(p)], cudaEventDisableTiming));
+      }
+      ex[k]->pp = &pipe;
+      ex[k]->pp_k = g;
+      ex[k]->pp_rank = static_cast<int>(r);
+      ex[k]->pp_is_sender = (k == sender_k);
+    }
+    if (W > 1) {
+      coords[static_cast<size_t>(g)] = std::make_unique<gpu::PfTpEp>();
+      auto& coord = *coords[static_cast<size_t>(g)];
+      coord.world = static_cast<int>(W);
+      coord.logit_rows = is_term_g ? std::max(1, lrows_g[static_cast<size_t>(g)]) : 1;
+      for (size_t r = 0; r < W; ++r) {
+        const size_t k = grp.stage_begin + r;
+        VX_CK(cudaSetDevice(stages[k]->cfg.device));
+        auto* ek = ex[k];
+        if (!ek->ybuf_ar[0] || !ek->ybuf_ar[1] || !ek->tpep_flag || !ek->tpep_lflag || !ek->tpep_timeout)
+          fail("prefill hybrid: group {} rank {} missing TP+EP workspace buffers", g, r);
+        const size_t fbytes = 4ull * W * gpu::kPfTpFlagStride64 * sizeof(uint64_t);
+        const size_t lfbytes = 2ull * W * gpu::kPfTpFlagStride64 * sizeof(uint64_t);
+        VX_CK(cudaMemset(ek->tpep_flag, 0, fbytes));
+        VX_CK(cudaMemset(ek->tpep_lflag, 0, lfbytes));
+        VX_CK(cudaMemset(ek->tpep_timeout, 0, sizeof(unsigned long long)));
+        ek->tpep_seq = 0;
+        ek->tpep_lseq = 0;
+        VX_CK(cudaDeviceSynchronize());
+      }
+      HybridHostStaging* hs = nullptr;
+      if (grp.host_link) {
+        hs_list[static_cast<size_t>(g)] = std::make_unique<HybridHostStaging>();
+        hs = hs_list[static_cast<size_t>(g)].get();
+        const int numa_dev = stages[grp.stage_begin]->cfg.device;
+        VX_CK(cudaSetDevice(numa_dev));
+        const int sg_sub = sub_g[static_cast<size_t>(g)];
+        const size_t y_elems = static_cast<size_t>(sg_sub) * static_cast<size_t>(H);
+        const size_t k_cap = static_cast<size_t>(std::max(32, stages[grp.stage_begin]->D.n_used));
+        for (size_t r = 0; r < W; ++r) {
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->ybuf[r][0], y_elems, numa_dev));
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->ybuf[r][1], y_elems, numa_dev));
+        }
+        for (int s = 0; s < 2; ++s) {
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->red[s], y_elems, numa_dev));
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->meta_ch[s], static_cast<size_t>(sg_sub) * k_cap, numa_dev));
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->meta_wt[s], static_cast<size_t>(sg_sub) * k_cap, numa_dev));
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->meta_sg[s], static_cast<size_t>(sg_sub), numa_dev));
+        }
+        VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->hyper, h_elems, numa_dev));
+        if (is_term_g) {
+          const size_t tl_elems = static_cast<size_t>(coord.logit_rows) * static_cast<size_t>(vocab_full);
+          VX_CK(gpu::s7track::numa_pinned_alloc_t(&hs->term_logits, tl_elems, numa_dev));
+        }
+      }
+      auto* term_ex = ex[sender_k];
+      for (size_t r = 0; r < W; ++r) {
+        const size_t k = grp.stage_begin + r;
+        auto* ek = ex[k];
+        gpu::PfTpEpView v{};
+        v.rank = static_cast<int>(r);
+        v.world = static_cast<int>(W);
+        v.host_mode = grp.host_link ? 1 : 0;
+        v.H = H;
+        v.HC = HC;
+        v.ar_cap_rows = sub_g[static_cast<size_t>(g)];
+        v.tp_head_off = stages[k]->tp_head_off;
+        v.tp_head_nrows = stages[k]->head.nrows;
+        v.vocab_full = vocab_full;
+        for (size_t p = 0; p < W; ++p) {
+          const size_t pk = grp.stage_begin + p;
+          v.peer_ybuf[p][0] = grp.host_link ? hs->ybuf[p][0] : ex[pk]->ybuf_ar[0];
+          v.peer_ybuf[p][1] = grp.host_link ? hs->ybuf[p][1] : ex[pk]->ybuf_ar[1];
+          v.peer_rbuf[p][0] = ex[pk]->rbuf_ar[0];
+          v.peer_rbuf[p][1] = ex[pk]->rbuf_ar[1];
+          v.peer_hyper[p] = grp.host_link ? hs->hyper : ex[pk]->hyper;
+          v.peer_flag[p] = ex[pk]->tpep_flag;
+        }
+        v.local_timeout = ek->tpep_timeout;
+        v.term_logits = is_term_g ? (grp.host_link ? hs->term_logits : term_ex->logits) : nullptr;
+        v.term_logits_flag = is_term_g ? term_ex->tpep_lflag : nullptr;
+        if (grp.host_link) {
+          v.host_barrier_fn = host_barrier_cb;
+          v.host_barrier_ctx = &coord;
+          v.local_ybuf[0] = ek->ybuf_ar[0];
+          v.local_ybuf[1] = ek->ybuf_ar[1];
+          v.local_rbuf[0] = ek->rbuf_ar[0];
+          v.local_rbuf[1] = ek->rbuf_ar[1];
+          v.host_red_buf[0] = hs->red[0];
+          v.host_red_buf[1] = hs->red[1];
+          v.host_meta_ch[0] = hs->meta_ch[0];
+          v.host_meta_ch[1] = hs->meta_ch[1];
+          v.host_meta_wt[0] = hs->meta_wt[0];
+          v.host_meta_wt[1] = hs->meta_wt[1];
+          v.host_meta_sg[0] = hs->meta_sg[0];
+          v.host_meta_sg[1] = hs->meta_sg[1];
+        }
+        ek->tpep = &coord;
+        ek->tpep_view = v;
+      }
+    }
+  }
+
+  drained = false;
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<std::exception_ptr> err(static_cast<size_t>(n));
+  int first = -1;
+  std::vector<std::thread> th;
+  th.reserve(static_cast<size_t>(n));
+  for (int k = 0; k < n; ++k) {
+    th.emplace_back([&, k] {
+      auto* e = ex[static_cast<size_t>(k)];
+      const int g = group_of[static_cast<size_t>(k)];
+      try {
+        VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
+        e->run_begin(*requests[static_cast<size_t>(k)], chunk, sub_g[static_cast<size_t>(g)], nullptr, true);
+        e->run_advance(std::numeric_limits<int>::max(), false);
+        e->run_finish();
+        if (const unsigned f = e->flags())
+          fail_device(stages[static_cast<size_t>(k)]->cfg.device,
+                      "prefill hybrid: stage {} (group {}) device flags {} (1=fixed-point overflow, 2=missing expert, 16=unhandled gdn overflow)",
+                      k, g, f);
+      } catch (...) {
+        err[static_cast<size_t>(k)] = std::current_exception();
+        try {
+          throw;
+        } catch (const std::exception& x) {
+          std::fprintf(stderr, "prefill hybrid: stage %d (group %d) failed: %s\n", k, g, x.what());
+        } catch (...) {
+          std::fprintf(stderr, "prefill hybrid: stage %d (group %d) failed\n", k, g);
+        }
+        {
+          std::lock_guard lk(pipe.m);
+          if (first < 0) first = k;
+        }
+        pipe.stop();
+        for (auto& cg : coords)
+          if (cg) cg->stop();
+      }
+    });
+  }
+  for (auto& t : th) t.join();
+  const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  bool clean = true;
+  for (int k = 0; k < n; ++k) {
+    auto* ek = ex[static_cast<size_t>(k)];
+    clean = cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device) == cudaSuccess && clean;
+    if (ek->run_) {
+      try {
+        ek->run_cancel();
+      } catch (const std::exception& x) {
+        std::fprintf(stderr, "prefill hybrid: stage %d cancel: %s\n", k, x.what());
+        clean = false;
+      }
+    }
+    clean = cudaDeviceSynchronize() == cudaSuccess && clean;
+    ek->pp = nullptr;
+    ek->pp_k = -1;
+    ek->pp_rank = 0;
+    ek->pp_is_sender = true;
+    ek->tpep = nullptr;
+    ek->tpep_view = {};
+  }
+  for (int g = 0; g < G; ++g) {
+    auto& ps = pipe.st[static_cast<size_t>(g)];
+    if (!ps.out_ready.empty()) {
+      (void)cudaSetDevice(ps.device);
+      for (auto ev : ps.out_ready) cudaEventDestroy(ev);
+    }
+    const auto& grp = groups[static_cast<size_t>(g)];
+    for (size_t r = 0; r < ps.in_done_ranks.size(); ++r) {
+      if (!ps.in_done_ranks[r].empty()) {
+        (void)cudaSetDevice(stages[grp.stage_begin + r]->cfg.device);
+        for (auto ev : ps.in_done_ranks[r]) cudaEventDestroy(ev);
+      }
+    }
+    (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[0]);
+    (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[1]);
+    if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->cleanup();
+  }
+  setup_guard.active = false;
+  cudaSetDevice(prev_dev);
+  drained = clean;
+  if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
+  if (!clean) fail("prefill hybrid: a stage did not drain");
+  std::fprintf(stderr, "hybrid prefill: %zu tokens over %d groups (%d GPUs), chunk %d, %d passes: wall %.3f s = %.1f tok/s\n",
+               tokens, G, n, chunk, pipe.passes, wall, wall > 0 ? static_cast<double>(tokens) / wall : 0.0);
 }
 }  // namespace vx::spec::internal

@@ -86,28 +86,44 @@ std::atomic<uint64_t> pf_next_owner_generation{1};
 // on a never-recorded event would not wait).
 struct PfPipe {
   struct Stage {
-    Prefiller::Impl* ex = nullptr;
-    int device = 0;
+    Prefiller::Impl* ex = nullptr;  // sender executor of this macro-stage group (single stage or last rank of TP+EP group)
+    int device = 0;                 // sender CUDA device
     float* h_stage[2] = {nullptr, nullptr};  // double-buffered NUMA-local pinned host staging when host_link=true
-    std::vector<cudaEvent_t> out_ready;  // [pass] this stage's hyper (or h_stage[p&1]) holds the pass's output
-    std::vector<cudaEvent_t> in_done;    // [pass] this stage has copied the previous stage's output
-    int out_rec = -1, in_rec = -1;       // the last pass whose event is recorded
+    std::vector<cudaEvent_t> out_ready;  // [pass] this group's hyper (or h_stage[p&1]) holds the pass's output
+    std::vector<std::vector<cudaEvent_t>> in_done_ranks;  // [rank][pass] each rank in this group has copied the previous group's output
+    int out_rec = -1;
+    std::vector<int> in_rec_ranks;  // [rank] the last pass whose in_done_ranks[r][p] was recorded
+    bool all_in_rec_at_least(int p) const {
+      if (in_rec_ranks.empty()) return false;
+      for (int r : in_rec_ranks)
+        if (r < p) return false;
+      return true;
+    }
   };
   std::vector<Stage> st;
   int passes = 0;
   bool host_link = false;
+  bool balanced_passes = false;
   std::mutex m;
   std::condition_variable cv;
   bool abort = false;
   void wait_rec(int k, bool out, int p) {
     std::unique_lock lk(m);
-    cv.wait(lk, [&] { return abort || (out ? st[k].out_rec : st[k].in_rec) >= p; });
+    cv.wait(lk, [&] { return abort || (out ? (st[k].out_rec >= p) : st[k].all_in_rec_at_least(p)); });
     if (abort) fail("prefill pipeline: another stage failed");
   }
   void mark(int k, bool out, int p) {
     {
       std::lock_guard lk(m);
-      (out ? st[k].out_rec : st[k].in_rec) = p;
+      if (out) st[k].out_rec = p;
+      else if (!st[k].in_rec_ranks.empty()) st[k].in_rec_ranks[0] = p;
+    }
+    cv.notify_all();
+  }
+  void mark_in(int k, int r, int p) {
+    {
+      std::lock_guard lk(m);
+      st[k].in_rec_ranks[static_cast<size_t>(r)] = p;
     }
     cv.notify_all();
   }
@@ -169,8 +185,10 @@ struct Prefiller::Impl {
   // pass-sized
   int C = 0, S = 0, nsub_max = 0;
   float* hyper = nullptr;
-  PfPipe* pp = nullptr;  // S7 pipelined prefill: this executor is stage pp_k of a pipelined run (null = whole engine)
+  PfPipe* pp = nullptr;  // S7 pipelined / Hybrid prefill: this executor is in group pp_k of a pipelined run (null = whole engine)
   int pp_k = -1;
+  int pp_rank = 0;
+  bool pp_is_sender = true;
   PfTpEp* tpep = nullptr;  // TP+EP lockstep prefill coordinator (non-null during run_hch_prefill_tpep)
   PfTpEpView tpep_view{};
   uint64_t tpep_seq = 0, tpep_lseq = 0;
@@ -612,7 +630,7 @@ struct Prefiller::Impl {
       need.push_back({gop, w.t_gu});
       need.push_back({gop, w.t_down});
     }
-    if (I.last_stage || I.tp_dense_active) need.push_back({gop, I.head.type});  // S7: last stage or vocab-sharded TP+EP
+    if (I.last_stage || (I.tp_dense_active && I.le == I.n_model_layers)) need.push_back({gop, I.head.type});  // S7: last stage or terminal vocab-sharded TP+EP
     if (I.ple_layer >= 0) need.push_back({gop, I.ple_key.type}), need.push_back({gop, I.ple_value.type});
     for (const char* op : {"pf_gdn_conv", "pf_gdn_loop", "pf_qsa_prep", "pf_qsa_scores", "pf_ple", "pf_moe_fx"})
       need.push_back({op, kAnyFormat});
@@ -797,7 +815,7 @@ struct Prefiller::Impl {
     ple_stride = static_cast<size_t>((I.ple_rows * I.ple_row_bytes + 16 + 15) / 16 * 16);
     VX_CK(cudaEventCreateWithFlags(&ev_in, cudaEventDisableTiming));
     ensure_pass_input(pass_input_cap_bytes(C, nsub_max));
-    if (mtp_batch_env() && (I.last_stage || I.tp_dense_active)) {  // VX_S4_MTP_BATCH: last stage or lockstep TP+EP MTP
+    if (mtp_batch_env() && (I.last_stage || (I.tp_dense_active && I.le == I.n_model_layers))) {  // VX_S4_MTP_BATCH: last stage or terminal lockstep TP+EP MTP
       mtp_hdr = alloc<exec::WindowHeader>(1);
       const exec::WindowHeader mh{S, 0, 0, 0};
       VX_CK(cudaMemcpy(mtp_hdr, &mh, sizeof(mh), cudaMemcpyHostToDevice));
@@ -949,9 +967,11 @@ struct Prefiller::Impl {
     }
     // head
     lhyper = alloc<float>(static_cast<size_t>(cfg.logit_rows) * D.HCH);
-    const size_t logits_cols = (I.tp_dense_active && !I.last_stage && I.head.nrows > 0)
-                                   ? static_cast<size_t>(I.head.nrows)
-                                   : static_cast<size_t>(D.vocab);
+    const bool has_head_here = I.last_stage || (I.tp_dense_active && I.le == I.n_model_layers && I.head.nrows > 0);
+    const size_t logits_cols = !has_head_here
+                                   ? 1u
+                                   : ((I.tp_dense_active && !I.last_stage) ? static_cast<size_t>(I.head.nrows)
+                                                                           : static_cast<size_t>(D.vocab));
     logits = alloc<float>(static_cast<size_t>(cfg.logit_rows) * logits_cols);
     am_v = alloc<float>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
     am_i = alloc<int32_t>(static_cast<size_t>(cfg.logit_rows) * Engine::Impl::kArgmaxParts);
@@ -1182,7 +1202,7 @@ struct Prefiller::Impl {
   };
   std::unique_ptr<Run> run_;
 
-  bool pp_double_buf() const { return pp && run_ && run_->CR > 0 && run_->CR * 2 <= C; }
+  bool pp_double_buf() const { return !tpep && pp && run_ && run_->CR > 0 && run_->CR * 2 <= C; }
   float* pass_hyper(int p) const {
     return hyper + (pp_double_buf() ? static_cast<size_t>(p & 1) * static_cast<size_t>(run_->CR) * D.HCH : 0);
   }
@@ -1361,7 +1381,8 @@ struct Prefiller::Impl {
     }
     {
       int pass_lim = R.CR;
-      if ((I.tp_dense_active || pf_fast_sm70()) && R.CR > 0) {
+      const bool bal_passes = pp ? pp->balanced_passes : (I.tp_dense_active || pf_fast_sm70());
+      if (bal_passes && R.CR > 0) {
         size_t total_toks = 0;
         for (const auto& rq : reqs) total_toks += rq.tokens.size();
         if (total_toks > static_cast<size_t>(R.CR)) {
@@ -1794,16 +1815,17 @@ struct Prefiller::Impl {
     }
     VX_CK(cudaEventRecord(R.evp[R.pi], cs));
   }
-  // S7 pipelined prefill: this pass's residual streams into hyper - stage 0 embeds, stage k > 0 copies stage k - 1's output
+  // S7 pipelined / Hybrid prefill: this pass's residual streams into hyper - group 0 embeds, group k > 0 copies group k - 1's output
   void pp_input() {
     Run& R = *run_;
     const int p = static_cast<int>(R.pi), n = static_cast<int>(pp->st.size());
     if (p >= pp->passes) fail("prefill pipeline: pass {} of {} planned", p, pp->passes);
     float* hy_dst = pass_hyper(p);
     const int wait_lag = pp_double_buf() ? 2 : 1;
-    if (!pp->host_link && pp_k + 1 < n && p >= wait_lag) {  // P2P: next stage has copied previous pass out of this VRAM hyper slot
+    if (!pp->host_link && pp_is_sender && pp_k + 1 < n && p >= wait_lag) {  // P2P: next group has copied previous pass out of this VRAM hyper slot
       pp->wait_rec(pp_k + 1, false, p - wait_lag);
-      VX_CK(cudaStreamWaitEvent(cs, pp->st[pp_k + 1].in_done[p - wait_lag], 0));
+      for (const auto& evs : pp->st[pp_k + 1].in_done_ranks)
+        VX_CK(cudaStreamWaitEvent(cs, evs[static_cast<size_t>(p - wait_lag)], 0));
     }
     if (pp_k == 0) {
       embed_kernel<<<R.rows, 128, 0, cs>>>(R.dh, static_cast<int>(I.embd_type), d_in + off_embd, static_cast<int64_t>(embd_stride), D, hy_dst);
@@ -1819,8 +1841,8 @@ struct Prefiller::Impl {
     } else {
       VX_CK(cudaMemcpyPeerAsync(hy_dst, I.cfg.device, prev.ex->pass_hyper(p), prev.device, xfer_bytes, cs));
     }
-    VX_CK(cudaEventRecord(pp->st[pp_k].in_done[p], cs));
-    pp->mark(pp_k, false, p);
+    VX_CK(cudaEventRecord(pp->st[pp_k].in_done_ranks[static_cast<size_t>(pp_rank)][static_cast<size_t>(p)], cs));
+    pp->mark_in(pp_k, pp_rank, p);
   }
   void pass_layer(int l) {
     Run& R = *run_;
@@ -2631,19 +2653,22 @@ struct Prefiller::Impl {
       }
       if (any_ag) VX_CK(cudaEventRecord(R.evl[R.pi * R.NL + R.NL - 1], cs));
     }
-    if (pp && pp_k + 1 < static_cast<int>(pp->st.size())) {  // S7 pipelined: the next stage takes the pass from hyper
-      if (pp->host_link) {
-        const int p = static_cast<int>(R.pi);
-        if (p >= 2) {  // next stage has finished reading h_stage[p & 1] from pass p - 2
-          pp->wait_rec(pp_k + 1, false, p - 2);
-          VX_CK(cudaStreamWaitEvent(cs, pp->st[pp_k + 1].in_done[p - 2], 0));
+    if (pp && pp_k + 1 < static_cast<int>(pp->st.size())) {  // S7 pipelined / Hybrid: the next group takes the pass from hyper
+      if (pp_is_sender) {
+        if (pp->host_link) {
+          const int p = static_cast<int>(R.pi);
+          if (p >= 2) {  // every rank of next group has finished reading h_stage[p & 1] from pass p - 2
+            pp->wait_rec(pp_k + 1, false, p - 2);
+            for (const auto& evs : pp->st[pp_k + 1].in_done_ranks)
+              VX_CK(cudaStreamWaitEvent(cs, evs[static_cast<size_t>(p - 2)], 0));
+          }
+          VX_CK(cudaMemcpyAsync(pp->st[pp_k].h_stage[p & 1], pass_hyper(p),
+                                sizeof(float) * static_cast<size_t>(R.rows) * D.HCH,
+                                cudaMemcpyDeviceToHost, cs));
         }
-        VX_CK(cudaMemcpyAsync(pp->st[pp_k].h_stage[p & 1], pass_hyper(p),
-                              sizeof(float) * static_cast<size_t>(R.rows) * D.HCH,
-                              cudaMemcpyDeviceToHost, cs));
+        VX_CK(cudaEventRecord(pp->st[pp_k].out_ready[R.pi], cs));
+        pp->mark(pp_k, true, static_cast<int>(R.pi));
       }
-      VX_CK(cudaEventRecord(pp->st[pp_k].out_ready[R.pi], cs));
-      pp->mark(pp_k, true, static_cast<int>(R.pi));
       return;
     }
     static const bool hch_before_sync = [] {
@@ -2754,16 +2779,27 @@ struct Prefiller::Impl {
     if (run_->failed) fail("prefill: failed run must be cancelled/closed");
     if (run_->pi < run_->passes.size()) fail("prefill: run_finish with {} layers left", run_layers_left());
     Run& R = *run_;
-    if (pp && pp_k + 1 < static_cast<int>(pp->st.size())) {
-      // Pipelined prefill: the next stage has copied the last pass out of hyper. Only then may the placement hold end and
-      // workspace lending hand this workspace (hyper included) to the VRAM market, which writes experts into it.
+    if (pp && pp_is_sender && pp_k + 1 < static_cast<int>(pp->st.size())) {
+      // Pipelined / Hybrid prefill: every rank of the next group has copied the last pass(es) out of hyper / h_stage.
+      // Only then may the placement hold end and workspace lending / host-staging teardown proceed.
       const int last = static_cast<int>(R.passes.size()) - 1;
-      pp->wait_rec(pp_k + 1, false, last);
-      VX_CK(cudaEventSynchronize(pp->st[pp_k + 1].in_done[last]));
+      if (last >= 0) {
+        const int first_wait = (pp->host_link && last >= 1) ? (last - 1) : last;
+        for (int pw = first_wait; pw <= last; ++pw) {
+          pp->wait_rec(pp_k + 1, false, pw);
+          for (const auto& evs : pp->st[pp_k + 1].in_done_ranks)
+            VX_CK(cudaEventSynchronize(evs[static_cast<size_t>(pw)]));
+        }
+      }
     }
     VX_CK(cudaEventRecord(R.ev_gpu1, cs));
     VX_CK(cudaStreamSynchronize(cs));
     VX_CK(cudaStreamSynchronize(ks));
+    if (tpep && tpep_timeout) {
+      unsigned long long to = 0;
+      VX_CK(cudaMemcpy(&to, tpep_timeout, sizeof(to), cudaMemcpyDeviceToHost));
+      if (to) fail_device(I.cfg.device, "prefill tp_ep: NVLink peer barrier timeout (rank {}); discard this run", tpep_view.rank);
+    }
     const double t_logits = static_cast<double>(platform::now_ns()) * 1e-9 - R.t_start;  // the head's logits are out
     const bool hasync = hjob.joinable() || !hsnap_readers.empty();
     hjob_join();
@@ -3787,18 +3823,23 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
   }
   double reserve_budget_b =
       static_cast<double>(e.prefill_reserve_bytes) + static_cast<double>(16ULL << 20);
+  bool has_live_budget = (e.prefill_reserve_bytes > 0);
   if (!e.tp_dense_active && e.n_ram == 0 && source == nullptr && e.cfg.track_opts.count("s7")) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (300ULL << 20)) {
-      const double free_budget = static_cast<double>(free_b - (256ULL << 20));
+    if (Prefiller::Impl::pf_mem_get_info(e, &free_b, &total_b) == cudaSuccess) {
+      const double free_budget =
+          free_b > (300ULL << 20) ? static_cast<double>(free_b - (256ULL << 20))
+                                  : (free_b > (160ULL << 20) ? static_cast<double>(free_b - (128ULL << 20))
+                                                             : static_cast<double>(64ULL << 20));
       if (free_budget > reserve_budget_b) reserve_budget_b = free_budget;
+      has_live_budget = true;
     }
   }
   if (!explicit_chunk && allow_lossy_pf) {
     const char* env_auto_chunk = std::getenv("VX_AUTO_PF_CHUNK");
     const bool auto_chunk_on = !(env_auto_chunk && env_auto_chunk[0] == '0');
-    if (auto_chunk_on && e.prefill_reserve_bytes > 0) {
+    if (auto_chunk_on && has_live_budget) {
       const int max_c = std::max(kPfMinChunk, std::min(e.cfg.max_context, e.cfg.track_opts.count("s7") ? 8192 : 16384));
       int stream_layers = 0;
       double non_vram_bytes = 0.0;
@@ -3908,7 +3949,9 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
                               : ((e.cfg.card.cc_major == 7 && e.cfg.card.cc_minor == 0) ? 240 : 256);
     cfg.sel_rows = std::min(free_b >= (340ULL << 20) ? ideal_sel : 128, cfg.sub);
     if (e.D.max_blocks <= e.D.ix_top_blocks || free_b < (300ULL << 20)) cfg.idx_tc = false;
-  } else {
+  }
+  const int min_c = (e.tp_dense_active || e.prefill_reserve_bytes == 0) ? 128 : kPfMinChunk;
+  if (!e.tp_dense_active) {
     VX_CK(cudaSetDevice(e.cfg.device));
     size_t cur_free = 0, cur_total = 0;
     if (Prefiller::Impl::pf_mem_get_info(e, &cur_free, &cur_total) == cudaSuccess &&
@@ -3916,12 +3959,12 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
       const double live_cap = static_cast<double>(cur_free - (144ULL << 20));
       if (live_cap < reserve_budget_b) reserve_budget_b = live_cap;
     }
-    while (e.prefill_reserve_bytes > 0 &&
+    while (has_live_budget &&
            pf_host::pf_workspace_bytes(e.mb, cfg, e.cfg.max_context, e.cfg.max_requests, stage_layer_max) > reserve_budget_b) {
-      if (!pf_smaller_workspace(cfg, e.cfg.max_context)) break;
+      if (!pf_smaller_workspace(cfg, e.cfg.max_context, min_c)) break;
+      cfg.sub = std::min(cfg.sub, cfg.chunk);
     }
   }
-  const int min_c = e.tp_dense_active ? 128 : kPfMinChunk;
   std::unique_ptr<Prefiller::Impl> created;
   for (;;) {
     try {
@@ -3934,7 +3977,7 @@ inline Prefiller::Impl& pf_executor(Engine::Impl& e) {
                      std::min(cfg.chunk, e.cfg.max_context), cfg.bufs);
         throw;
       }
-      if (e.tp_dense_active) {
+      if (e.tp_dense_active || e.prefill_reserve_bytes == 0) {
         next.sub = std::min(next.sub, next.chunk);
         next.sel_rows = std::min(next.sel_rows, next.sub);
         if (next.chunk <= 256) next.idx_tc = false;

@@ -8,6 +8,7 @@
 // The model's constants are [assumptions] until the per-card execution curves (CostRecord) replace them; the trial
 // decides, not the model.
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -92,6 +93,9 @@ struct PlanIn {
   // not linear in the number of layers. A nonempty table replaces ALL additive S2 fields above (including
   // LayerIn::tree_scratch). Key: CUDA device, inclusive layer begin, exclusive layer end.
   std::map<std::tuple<int, int, int>, SpecStageBytes> spec_stage_bytes;
+  // Optional exact S2 sizing callback for TP+EP ranks (avoids using unsharded ep_world=1 spec_stage_bytes on TP-K).
+  // Args: (device, card_vram, layer_begin, layer_end, ep_rank, ep_world, is_hybrid) -> SpecStageBytes.
+  std::function<SpecStageBytes(int, uint64_t, int, int, int, int, bool)> spec_measure_tp_fn;
   int context = 0, requests = 0, kv_bytes_per_elem = 2;
   std::optional<KvMode> kv_mode;
   int n_used = 10;
@@ -137,9 +141,18 @@ void configure_startup_budget(PlanIn&, const gguf::ModelFiles&, const model::Mod
                               const std::map<std::string, std::string>& options, const gpu::Config* base = nullptr);
 // The best split over the cards in this order (each card one stage, every card at least one layer; caps at NL stages if K > NL).
 PlanOut plan_split(const PlanIn& in, const std::vector<int>& order);
-// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all 48 layers per card, 1/K experts per card).
+// Replicated-dense + sharded-routed-expert TP+EP plan across `order` over layers [layer_begin, layer_end).
+PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int layer_begin, int layer_end,
+                         bool is_first = true, bool is_last = true);
+// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, 1/K experts per card).
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order);
-// Select Pipeline vs TpEp: Auto picks TpEp ONLY when K >= 2, min_p2p_bi_gbs >= 50.0, AND full-VRAM residency holds.
+// Extract disjoint NVLink islands (pairwise >= 50 GB/s bidirectional P2P cliques) from `pool`, sorted by size/VRAM desc.
+std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool);
+// Unified clique-aware auto planner comparing Single-Clique TP+EP, Multi-Island Dual-TP+EP, Clique-Aware Hybrid
+// (heterogeneous PP prefix + NVLink TP+EP / Dual-TP+EP), and PP over the full `pool`.
+PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
+                                 bool allow_subset = true, bool allow_auto_tpep = true);
+// Select Pipeline vs TpEp: Auto picks TpEp ONLY when K >= 2, min_p2p_bi_gbs >= 50.0 (or homogeneous fast PCIe K in {2,4}), AND full-VRAM residency holds.
 ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& order,
                                   double* out_min_p2p_gbs = nullptr, bool* out_tp_ep_fits = nullptr);
 // Candidates over card subsets (PCI order kept): the best `keep` by modelled time, the 1-card candidates included.

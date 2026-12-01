@@ -1141,21 +1141,21 @@ struct Engine::Impl {
     {
       const char* env_tpd = std::getenv("VX_TP_DENSE");
       const bool tpd_want = !env_tpd || !*env_tpd || std::atoi(env_tpd) != 0;
+      const bool has_model_head = (le == hp.n_layer);
       const char* env_shc = std::getenv("VX_TP_SHARD_HC");
-      const bool shc_want = env_shc && *env_shc && std::atoi(env_shc) != 0;
+      const bool shc_want = (lb == 0 && has_model_head) && env_shc && *env_shc && std::atoi(env_shc) != 0;
       if (tpd_want && tp_world > 1 && tp_rank >= 0 && tp_rank < tp_world &&
-          le == hp.n_layer &&
           D_full.k_heads % tp_world == 0 && D_full.v_heads % tp_world == 0 &&
           D_full.q_heads % tp_world == 0 && (!shc_want || D_full.HC % tp_world == 0) &&
-          full_vocab % tp_world == 0 && (full_vocab / tp_world) % 4 == 0 &&
+          (!has_model_head || (full_vocab % tp_world == 0 && (full_vocab / tp_world) % 4 == 0)) &&
           ((D_full.k_heads / tp_world) * D_full.vd) % 256 == 0 &&
           ((D_full.q_heads / tp_world) * D_full.hd) % 256 == 0) {
         tp_dense_active = true;
         tp_shard_hc = shc_want;
         tp_hc_local = tp_shard_hc ? (D_full.HC / tp_world) : D_full.HC;
         tp_hc_s0 = tp_shard_hc ? (tp_rank * tp_hc_local) : 0;
-        tp_head_nrows = full_vocab / tp_world;
-        tp_head_off = tp_rank * tp_head_nrows;
+        tp_head_nrows = has_model_head ? (full_vocab / tp_world) : 0;
+        tp_head_off = has_model_head ? (tp_rank * tp_head_nrows) : 0;
         D.k_heads = D_full.k_heads / tp_world;
         D.v_heads = D_full.v_heads / tp_world;
         D.conv_dim = 2 * D.k_heads * D.kd + D.v_heads * D.vd;
@@ -1297,7 +1297,7 @@ struct Engine::Impl {
       w.up_host = mf.tensor_data(*tu);
       w.down_host = mf.tensor_data(*td);
     }
-    if (last_stage || tp_dense_active) {
+    if (last_stage || (tp_dense_active && le == hp.n_layer)) {
       hc("output_hc", false, hc_out);
       if (tp_dense_active) want("output", head, {ShardKind::RowSlice, tp_head_off, tp_head_nrows});
       else want("output", head);
@@ -1960,7 +1960,7 @@ struct Engine::Impl {
     keyb = dalloc<float>(r * D.HCH, &buf_bytes);
     valb = dalloc<float>(r * D.H, &buf_bytes);
     logits = dalloc<float>(last_stage ? r * D.vocab : 1, &buf_bytes);  // S7: terminal stage holds full logits
-    logits_local = dalloc<float>(tp_dense_active ? r * static_cast<size_t>(head.nrows) : 1, &buf_bytes);
+    logits_local = dalloc<float>((tp_dense_active && le == n_model_layers) ? r * static_cast<size_t>(head.nrows) : 1, &buf_bytes);
     am_v = dalloc<float>(r * kArgmaxParts, &buf_bytes);
     am_i = dalloc<int32_t>(r * kArgmaxParts, &buf_bytes);
     d_out = dalloc<int32_t>(64, &buf_bytes);
@@ -3201,11 +3201,11 @@ struct Engine::Impl {
     ck();
   }
   bool s1_dist_argmax_on(int R) const {
-    return tp_dense_active && cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance &&
+    return tp_dense_active && le == n_model_layers && cfg.sel.mode != Mode::Exact && !cfg.sel.require_batch_invariance &&
            R <= 64 && s7track::tp_main_argmax_supported(*this);
   }
   void step_head(int R) {
-    if (tp_dense_active) {
+    if (tp_dense_active && le == n_model_layers) {
       hc_mix(hc_out, R, tp_sync_head_hc());
       gemv({{&head, logits_local, head.nrows, EPI_NONE}}, mixed, D.H, R);
       if (s1_dist_argmax_on(R)) {

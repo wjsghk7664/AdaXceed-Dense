@@ -184,7 +184,7 @@
         }
         return true;
       case gpu::Step::Head:
-        if (!E->last_stage && !E->tp_dense_active) fail("spec: S7 must own non-terminal Head");
+        if (!E->last_stage && !(E->tp_dense_active && E->le == E->n_model_layers)) fail("spec: S7 must own non-terminal Head");
         if (l2_dev) { l2_layer = static_cast<int>(E->L.size()); l2s(0); }
         sts(4 * static_cast<int>(E->L.size()));
         main_head(R);
@@ -392,7 +392,7 @@
   // S7 pipelined S4 prefill (VX_PF_PP=1, on by default): every stage engine has S4 and admits prefill
   bool pp_prefill_enabled() const {
     static const bool on = [] { const char* s = std::getenv("VX_PF_PP"); return !s || !*s || std::atoi(s) > 0; }();
-    if (!on || !pipeline || pipeline->is_tp_ep() || pipeline->n_stages() < 2) return false;
+    if (!on || !pipeline || pipeline->has_tp_ep() || pipeline->n_stages() < 2) return false;
     for (size_t k = 0; k < pipeline->n_stages(); ++k) {
       auto& e = pipeline->stage(k).impl();
       if (!e.cfg.prefill_allowed ||
@@ -417,15 +417,50 @@
     }
     return true;
   }
+  // Hybrid / multi-group StageGroup S4 prefill (VX_PF_HYBRID=1, on by default): arbitrary PP + TP+EP chains
+  bool hybrid_prefill_enabled() const {
+    static const bool on = [] { const char* s = std::getenv("VX_PF_HYBRID"); return !s || !*s || std::atoi(s) > 0; }();
+    static const bool pp_on = [] { const char* s = std::getenv("VX_PF_PP"); return !s || !*s || std::atoi(s) > 0; }();
+    static const bool tp_on = [] { const char* s = std::getenv("VX_PF_TPEP"); return !s || !*s || std::atoi(s) > 0; }();
+    static const bool host_on = [] { const char* s = std::getenv("VX_PF_TPEP_HOST"); return !s || !*s || std::atoi(s) > 0; }();
+    if (!on || !pp_on || !tp_on || !pipeline || !pipeline->is_hybrid() || pipeline->n_groups() < 2) return false;
+    for (size_t gi = 0; gi < pipeline->n_groups(); ++gi) {
+      const auto& grp = pipeline->group(gi);
+      const bool is_term = (gi + 1 == pipeline->n_groups());
+      if (grp.is_tp_ep()) {
+        if (grp.world() < 2 || grp.world() > 8) return false;
+        if (pipeline->group_tp_ep_host_link(gi) && !host_on) return false;
+        for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+          auto& e = pipeline->stage(k).impl();
+          if (!e.cfg.prefill_allowed || !e.tp_dense_active || e.tp_shard_hc || e.tp_ep_hi <= e.tp_ep_lo ||
+              std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
+            return false;
+          if (is_term && ((e.D.vocab % 4) != 0 || (e.tp_head_off % 4) != 0 || (e.head.nrows % 4) != 0))
+            return false;
+          for (const auto& w : e.L) if (w.exp_tp) return false;
+        }
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+          auto& e = pipeline->stage(k).impl();
+          if (!e.cfg.prefill_allowed ||
+              std::none_of(e.active.begin(), e.active.end(), [](const gpu::Track* t) { return std::string(t->name) == "s4"; }))
+            return false;
+        }
+      }
+    }
+    return true;
+  }
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
                                 std::vector<std::vector<float>>* all) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
-    // S7 pipelined S4 (VX_PF_PP=1): the stages' executors run their layers; this terminal stage holds MTP and the head
+    // S7 pipelined / Hybrid / TP+EP S4: the stages' executors run their layers; this terminal stage holds MTP and the head
     const bool pp = pipeline && pipeline->n_stages() > 1;
     const bool tpep = pp && pipeline->is_tp_ep();
+    const bool hybrid = pp && pipeline->is_hybrid();
+    const bool term_tpep = pp && pipeline->has_terminal_tp_ep();
     if (pp) VX_CK(cudaSetDevice(prepared_device));
     if (!pp && (!E->first_stage || !E->last_stage)) fail("spec: S4 prefill requires a whole target engine");
     if (tokens.size() > static_cast<size_t>(E->cfg.max_context - q.pos)) fail_request(req, "spec: prefill exceeds context");
@@ -493,7 +528,7 @@
       // VX_S4_MTP_BATCH: S4 runs the MTP rows (pf_engine.cuh mtp_batch_view); commit keeps S2's host state as the per-step
       // consumer below leaves it (no MTP graph: no epoch, route record or draft-time entry)
       gpu::PfMtpBatch mbatch;
-      const int mb = (mtp && (!tpep || m_tp_active)) ? mtp_batch_mode() : 0;
+      const int mb = (mtp && (!term_tpep || m_tp_active)) ? mtp_batch_mode() : 0;
       if (mb) {
         mbatch.fc_e = &m_fc_e, mbatch.fc_h = &m_fc_h, mbatch.k = &m_k, mbatch.v = &m_v, mbatch.ik = &m_ixk, mbatch.hc_attn = &m_hc_attn;
         mbatch.norm_emb = m_norm_emb, mbatch.norm_hid = m_norm_hid, mbatch.k_norm = m_k_norm, mbatch.ik_norm = m_ixk_norm;
@@ -541,7 +576,7 @@
             const float* src_hch = v.device_hch + static_cast<size_t>(j) * v.stride_elems;
             VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH,
               src_hch, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
-            if (tpep && m_tp_active && controller_stages.size() > 1) {
+            if (term_tpep && m_tp_active && controller_stages.size() > 1) {
               std::vector<float> h_pend_tmp;
               for (auto* stg : controller_stages) {
                 if (!stg || stg == this || !stg->m_tp_active) continue;
@@ -613,6 +648,44 @@
         }
         internal::run_hch_prefill_tpep(stages, per, s4_drained, pipeline->tp_ep_host_link());
         VX_CK(cudaSetDevice(prepared_device));
+      } else if (hybrid) {
+        std::vector<gpu::Engine::Impl*> stages;
+        std::vector<std::vector<gpu::PfRequest>> lead(pipeline->n_stages() - 1);
+        std::vector<gpu::PfMtpBatch> lead_mb(pipeline->n_stages() - 1);
+        std::vector<std::vector<gpu::PfRequest>*> per;
+        for (size_t k = 0; k < pipeline->n_stages(); ++k) {
+          stages.push_back(&pipeline->stage(k).impl());
+          if (k + 1 == pipeline->n_stages()) {
+            per.push_back(&inputs);  // last stage / last rank of terminal group: logits & MTP controller commit
+            break;
+          }
+          gpu::PfRequest r;
+          r.req = base_req, r.tokens = tokens;
+          const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
+          r.all_logits = in_term_grp && (all != nullptr);
+          if (term_tpep && in_term_grp && mb && m_tp_active &&
+              k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
+            auto* stg = controller_stages[k];
+            auto& lm = lead_mb[k];
+            lm.fc_e = &stg->m_fc_e, lm.fc_h = &stg->m_fc_h, lm.k = &stg->m_k, lm.v = &stg->m_v, lm.ik = &stg->m_ixk, lm.hc_attn = &stg->m_hc_attn;
+            lm.norm_emb = stg->m_norm_emb, lm.norm_hid = stg->m_norm_hid, lm.k_norm = stg->m_k_norm, lm.ik_norm = stg->m_ixk_norm;
+            lm.pools = &stg->mp, lm.slots = stg->d_mslots, lm.slot = req, lm.joint_norm = stg->sc.mtp_joint_norm;
+            lm.hilo = mb == 2 ? -1 : 1;
+            lm.pend_row = stg->d_pend + static_cast<size_t>(req) * static_cast<size_t>(stg->pend_stride()) * stg->D.HCH;
+            lm.commit = [](const gpu::PfHchView&, int) {};
+            r.hch.mtp_batch = &lm;
+          }
+          lead[k].push_back(std::move(r));
+          per.push_back(&lead[k]);
+        }
+        std::vector<internal::HybridPrefillGroup> hgroups;
+        hgroups.reserve(pipeline->n_groups());
+        for (size_t gi = 0; gi < pipeline->n_groups(); ++gi) {
+          const auto& grp = pipeline->group(gi);
+          hgroups.push_back({grp.stage_begin, grp.stage_end, grp.is_tp_ep() && pipeline->group_tp_ep_host_link(gi)});
+        }
+        internal::run_hch_prefill_hybrid(stages, hgroups, per, s4_drained);
+        VX_CK(cudaSetDevice(prepared_device));
       } else if (pp) {
         std::vector<gpu::Engine::Impl*> stages;
         std::vector<std::vector<gpu::PfRequest>> lead(pipeline->n_stages() - 1);
@@ -654,7 +727,8 @@
           std::memcpy(&u, &x, 4);
           h = (h ^ u) * 1099511628211ull;
         }
-        std::fprintf(stderr, "prefill logits: %zu tokens, %s, argmax %d, fnv1a %016llx\n", tokens.size(), tpep ? "tp_ep S4" : (pp ? "pipelined S4" : "S4"),
+        std::fprintf(stderr, "prefill logits: %zu tokens, %s, argmax %d, fnv1a %016llx\n", tokens.size(),
+                     tpep ? "tp_ep S4" : (hybrid ? "hybrid S4" : (pp ? "pipelined S4" : "S4")),
                      static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin()), static_cast<unsigned long long>(h));
       }
       if (pp) {
@@ -666,7 +740,7 @@
           if (stage != this) {
             auto& sq = stage->reqs.at(static_cast<size_t>(req));
             sq.hist = q.hist, sq.pos = q.pos;
-            if (tpep && stage->m_tp_active) { sq.n_mtp = q.n_mtp; sq.pend = q.pend; }
+            if (term_tpep && stage->m_tp_active) { sq.n_mtp = q.n_mtp; sq.pend = q.pend; }
           }
       }
       mtp_state_dump(req);  // VX_S4_MTP_DUMP
@@ -715,7 +789,8 @@
     const char* env_short = std::getenv("VX_PF_SHORT_MAX");
     if (env_short && *env_short) return std::max(0, std::atoi(env_short));
     if (sc.pf_short_max >= 0) return sc.pf_short_max;
-    const bool s4_available = ((!pipeline || pipeline->n_stages() == 1) && s4_prefill_enabled()) || pp_prefill_enabled() || tpep_prefill_enabled();
+    const bool s4_available = ((!pipeline || pipeline->n_stages() == 1) && s4_prefill_enabled()) ||
+                              pp_prefill_enabled() || tpep_prefill_enabled() || hybrid_prefill_enabled();
     if (!s4_available) return 256;
 
     std::vector<offload::MoeStage*> stages;
@@ -769,11 +844,13 @@
       }
     } pf_stage_guard(*this);
     const bool tpep_s4 = tpep_prefill_enabled();
-    const bool s4_available = ((!pipeline || pipeline->n_stages() == 1) && s4_prefill_enabled()) || pp_prefill_enabled() || tpep_s4;
+    const bool hybrid_s4 = hybrid_prefill_enabled();
+    const bool s4_available = ((!pipeline || pipeline->n_stages() == 1) && s4_prefill_enabled()) ||
+                              pp_prefill_enabled() || tpep_s4 || hybrid_s4;
     switch (route) {
       case PrefillRoute::Existing:
         if (s4_available) {
-          if (tpep_s4) {
+          if (tpep_s4 || hybrid_s4) {
             const char* env_tp_short = std::getenv("VX_PF_TPEP_SHORT_MAX");
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
@@ -3471,7 +3548,7 @@
     pages(mp, 1, n_mtp);
     for (const auto& e : pend) {
       if (e[2] < 0 || e[2] > Rm) fail("spec: slot snapshot pending row {} outside this engine's {} rows", e[2], Rm + 1);
-      io(d_pend + (static_cast<size_t>(slot) * (Rm + 1) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
+      io(d_pend + (static_cast<size_t>(slot) * static_cast<size_t>(pend_stride()) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
     }
     return regions;
   }
@@ -3501,7 +3578,7 @@
     }
     for (const auto& e : pend) {
       if (e[2] < 0 || e[2] > Rm) fail("spec: prefix checkpoint pending row {} outside this engine's {} rows", e[2], Rm + 1);
-      io(d_pend + (static_cast<size_t>(slot) * (Rm + 1) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
+      io(d_pend + (static_cast<size_t>(slot) * static_cast<size_t>(pend_stride()) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
     }
     return regions;
   }
@@ -3822,9 +3899,15 @@ struct PipelineCaller {
       fail("spec: pipeline Tree requires the S2 track");
     auto pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
     const int n_stages = static_cast<int>(pc.stages.size());
-    const bool is_tp_ep = (pc.mode == multi::ParallelMode::TpEp);
-    const bool is_hybrid = (pc.mode == multi::ParallelMode::Hybrid && pc.tp_stage_begin > 0 && pc.tp_stage_begin < n_stages);
-    const int tp_b = is_tp_ep ? 0 : (is_hybrid ? pc.tp_stage_begin : n_stages);
+    const auto groups = multi::derive_stage_groups(pc.stages);
+    std::vector<size_t> group_of(static_cast<size_t>(n_stages), 0);
+    bool any_tp_group = false;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      if (groups[gi].is_tp_ep()) any_tp_group = true;
+      for (size_t k = groups[gi].stage_begin; k < groups[gi].stage_end; ++k) group_of[k] = gi;
+    }
+    const bool is_tp_ep = (groups.size() == 1 && groups[0].is_tp_ep());
+    const bool is_hybrid = (groups.size() > 1 && any_tp_group);
     if (is_tp_ep) {
       sc.l1_pw = 0;
       sc.l1_pw_auto = false;
@@ -3837,30 +3920,33 @@ struct PipelineCaller {
         sc.l1_pw = std::atoi(e);
         sc.l1_pw_auto = false;
       } else {
-        sc.l1_pw = n_stages >= 2 ? 1 : 0;
-        sc.l1_pw_auto = (n_stages >= 2);
+        sc.l1_pw = groups.size() >= 2 ? 1 : 0;
+        sc.l1_pw_auto = (groups.size() >= 2);
       }
     }
     for (int k = 0; k < n_stages; ++k) {
       auto& stage = pc.stages[static_cast<size_t>(k)];
+      const size_t gi = group_of[static_cast<size_t>(k)];
+      const auto& grp = groups[gi];
+      const bool is_tp_rank = grp.is_tp_ep();
+      const bool in_terminal_group = (gi + 1 == groups.size());
       auto local = cfg; local.device = stage.device;
       if (stage.card_vram) local.card.vram = stage.card_vram;
       local.sim_vram_applied = stage.sim_vram_applied;
       local.layer_begin = stage.layer_begin; local.layer_end = stage.layer_end;
-      local.ep_rank = stage.ep_rank; local.ep_world = stage.ep_world;
+      local.ep_rank = is_tp_rank ? static_cast<int>(static_cast<size_t>(k) - grp.stage_begin) : 0;
+      local.ep_world = is_tp_rank ? static_cast<int>(grp.world()) : 1;
       SpecConfig stage_sc = sc;
-      const bool is_tp_rank = is_tp_ep || (is_hybrid && k >= tp_b);
       if (is_tp_rank) {
         if (std::find(local.tracks_off.begin(), local.tracks_off.end(), "s3") == local.tracks_off.end())
           local.tracks_off.push_back("s3");
-        if (is_hybrid) {
-          local.prefill_allowed = false;
-          if (std::find(local.tracks_off.begin(), local.tracks_off.end(), "s4") == local.tracks_off.end())
-            local.tracks_off.push_back("s4");
-        }
+      } else if (is_hybrid) {
+        if (local.prefill_workspace_bytes < 0) local.prefill_workspace_bytes = 0;
+      }
+      if (in_terminal_group && is_tp_rank) {
         const bool tp_mtp_on = SpecEngine::Impl::vx_tp_mtp_on() && !sc.drafter.empty() && sc.draft_pph.empty();
         if (k + 1 < n_stages && !tp_mtp_on) { stage_sc.drafter.clear(); stage_sc.draft_vocab.clear(); }
-      } else if (is_hybrid) {
+      } else if (!in_terminal_group) {
         stage_sc.drafter.clear();
         stage_sc.draft_vocab.clear();
       }
@@ -3886,7 +3972,7 @@ struct PipelineCaller {
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
-    if (is_tp_ep || is_hybrid) {
+    if (state.pipeline->has_terminal_tp_ep()) {
       multi::bind_tp_ep_logits(*state.pipeline, state.logits);
       if (state.m_tp_active && state.m_vocab_logits) multi::bind_tp_ep_mtp_logits(*state.pipeline, state.m_vocab_logits);
     }
@@ -4560,6 +4646,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     auto& br = stg->E->reqs.at(static_cast<size_t>(base_req));
     if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
       stg->E->install_request_kv_pages(base_req, sp.kv_pages, cp.position);
+      VX_CK(cudaStreamSynchronize(stg->E->st));
     } else {
       stg->E->set_request_position(base_req, cp.position, last_eos, cp.history);
     }
@@ -4598,7 +4685,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     restored.generation = ++stg->request_serial;
     restored.hist = cp.history;
     restored.pos = cp.position;
-    if (stg == &I && I.mtp) {
+    if (I.mtp && (stg == &I || stg->m_tp_active)) {
       restored.n_mtp = cp.n_mtp;
       for (const auto& e : cp.pend) restored.pend.push_back({e[0], e[1], e[2]});
     }

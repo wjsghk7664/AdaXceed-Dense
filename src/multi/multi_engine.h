@@ -81,11 +81,36 @@ struct StageSpec {
   bool sim_vram_applied = false;  // true when card_vram was capped by VX_SIM_STAGE_VRAM_GB / VX_SIM_VRAM_GB
 };
 
+struct StageGroup {
+  size_t stage_begin = 0;  // inclusive physical index in PipelineConfig::stages / MultiEngine::st_
+  size_t stage_end = 0;    // exclusive physical index
+  int layer_begin = 0;
+  int layer_end = 0;
+  size_t world() const { return stage_end > stage_begin ? (stage_end - stage_begin) : 0; }
+  bool is_tp_ep() const { return world() > 1; }
+};
+
+inline std::vector<StageGroup> derive_stage_groups(const std::vector<StageSpec>& stages) {
+  std::vector<StageGroup> groups;
+  size_t i = 0;
+  while (i < stages.size()) {
+    size_t j = i + 1;
+    while (j < stages.size() &&
+           stages[j].layer_begin == stages[i].layer_begin &&
+           stages[j].layer_end == stages[i].layer_end) {
+      ++j;
+    }
+    groups.push_back({i, j, stages[i].layer_begin, stages[i].layer_end});
+    i = j;
+  }
+  return groups;
+}
+
 struct PipelineConfig {
   gpu::Config base;               // shared options; base.popularity and an S3 q2_mask are in model layer numbers
   std::vector<StageSpec> stages;
   ParallelMode mode = ParallelMode::Pipeline;
-  int tp_stage_begin = -1;        // Hybrid mode: index of first terminal TP+EP rank (prefix stages are [0, tp_stage_begin))
+  int tp_stage_begin = -1;        // Hybrid mode: index of first terminal TP+EP rank (or -1 if terminal group has world 1)
   double load_gap_s = 0;          // pause between two stages' loads (big loads on several cards are staggered)
   double stop_gap_s = 0;          // pause between two stages' teardowns
   std::string link = "auto";      // stage links: auto (P2P where the cards allow it, else the host mailbox), p2p, host
@@ -131,19 +156,27 @@ class MultiEngine {
   uint64_t release_prefill_workspace();
   void acquire_prefill_workspace();
 
-  bool is_tp_ep() const { return cfg_.mode == ParallelMode::TpEp && st_.size() > 1; }
-  bool is_hybrid() const {
-    return cfg_.mode == ParallelMode::Hybrid && cfg_.tp_stage_begin > 0 &&
-           static_cast<size_t>(cfg_.tp_stage_begin) < st_.size() &&
-           (st_.size() - static_cast<size_t>(cfg_.tp_stage_begin)) > 1;
+  const std::vector<StageGroup>& groups() const { return groups_; }
+  size_t n_groups() const { return groups_.size(); }
+  const StageGroup& group(size_t g) const { return groups_.at(g); }
+  bool is_tp_ep() const { return groups_.size() == 1 && groups_[0].is_tp_ep(); }
+  bool has_terminal_tp_ep() const { return !groups_.empty() && groups_.back().is_tp_ep(); }
+  bool has_tp_ep() const {
+    for (const auto& g : groups_)
+      if (g.is_tp_ep()) return true;
+    return false;
   }
-  bool has_tp_ep() const { return is_tp_ep() || is_hybrid(); }
-  size_t tp_begin() const { return is_tp_ep() ? 0 : (is_hybrid() ? static_cast<size_t>(cfg_.tp_stage_begin) : st_.size()); }
-  size_t tp_world() const { return has_tp_ep() ? (st_.size() - tp_begin()) : 1; }
+  bool is_hybrid() const { return groups_.size() > 1 && has_tp_ep(); }
+  size_t tp_begin() const { return has_terminal_tp_ep() ? groups_.back().stage_begin : st_.size(); }
+  size_t tp_world() const { return has_terminal_tp_ep() ? groups_.back().world() : 1; }
   bool tp_ep_host_link() const { return tp_ep_host_link_; }
-  size_t n_pw_stages() const { return is_hybrid() ? (tp_begin() + 1) : (is_tp_ep() ? 1 : st_.size()); }
+  bool group_tp_ep_host_link(size_t g) const {
+    return g < group_tp_ep_host_link_.size() ? group_tp_ep_host_link_[g] : tp_ep_host_link_;
+  }
+  size_t n_pw_stages() const { return groups_.empty() ? st_.size() : groups_.size(); }
   size_t n_stages() const { return st_.size(); }
   gpu::Engine& stage(size_t k) { return *st_[k]; }
+  void group_run(size_t g, const std::function<void(size_t)>& fn) const;
   void tp_run(const std::function<void(size_t)>& fn) const;
   const PipelineConfig& config() const { return cfg_; }
   // Per stage since the last call: windows, idle wait for the previous stage, receive copy, own work, send; plus the
@@ -152,7 +185,9 @@ class MultiEngine {
 
  private:
   struct TpLaunchPool;
-  std::unique_ptr<TpLaunchPool> tp_pool_;
+  std::vector<StageGroup> groups_;
+  std::vector<bool> group_tp_ep_host_link_;
+  std::vector<std::unique_ptr<TpLaunchPool>> group_pools_;
   PipelineConfig cfg_;
   bool closing_ = false, closed_ = false, tp_ep_host_link_ = false;
   std::vector<std::unique_ptr<gpu::Engine>> st_;

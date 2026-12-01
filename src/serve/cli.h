@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "serve/backend.h"
 
@@ -17,6 +18,9 @@ namespace vx::model {
 struct ModelBinding;
 }
 namespace vx::probe {
+struct GpuInfo;
+struct MultiGpuProbe;
+struct PairTopologyInfo;
 struct Result;
 struct Options;
 }
@@ -29,7 +33,14 @@ struct GpuHooks {
                                            std::string& notes) = nullptr;
   // GPU part of the probe (inventory, links)
   void (*probe_gpus)(probe::Result& r, const probe::Options& o) = nullptr;
+  // Pairwise NVLink/PCIe topology probe for multi-GPU DP replica island grouping
+  probe::MultiGpuProbe (*probe_multi_topology)(const std::vector<int>& devs, const std::vector<probe::GpuInfo>& inventory,
+                                               const std::vector<double>& solo_h2d_gbs) = nullptr;
 };
+
+// Partition `devs` into `n_rep` equal-sized DP replica groups while preserving NVLink islands intact.
+std::vector<std::vector<int>> group_dp_replicas_by_topology(
+    const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs);
 
 void usage();
 // -1 = not an S6 command

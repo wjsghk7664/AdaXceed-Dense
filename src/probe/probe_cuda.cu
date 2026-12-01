@@ -43,6 +43,16 @@ struct NvmlProcInfoV2 {
   unsigned int gpu_instance_id;
   unsigned int compute_instance_id;
 };
+struct NvmlPciInfo {
+  char bus_id_legacy[16];
+  unsigned int domain;
+  unsigned int bus;
+  unsigned int device;
+  unsigned int pci_device_id;
+  unsigned int pci_subsystem_id;
+  char bus_id[32];
+  char reserved[64];
+};
 struct Nvml {
   void* lib = nullptr;
   int (*init)() = nullptr;
@@ -59,6 +69,7 @@ struct Nvml {
   int (*driver_model)(nvmlDevice_t, int*, int*) = nullptr;
   int (*common_ancestor)(nvmlDevice_t, nvmlDevice_t, int*) = nullptr;
   int (*nvlink_state)(nvmlDevice_t, unsigned, int*) = nullptr;
+  int (*nvlink_remote_pci)(nvmlDevice_t, unsigned, NvmlPciInfo*) = nullptr;
   int (*compute_mode)(nvmlDevice_t, int*) = nullptr;
   int (*compute_procs_v2)(nvmlDevice_t, unsigned int*, NvmlProcInfoV2*) = nullptr;
   int (*compute_procs_v1)(nvmlDevice_t, unsigned int*, NvmlProcInfoV1*) = nullptr;
@@ -91,6 +102,12 @@ struct Nvml {
     driver_model = reinterpret_cast<int (*)(nvmlDevice_t, int*, int*)>(sym("nvmlDeviceGetDriverModel"));
     common_ancestor = reinterpret_cast<int (*)(nvmlDevice_t, nvmlDevice_t, int*)>(sym("nvmlDeviceGetTopologyCommonAncestor"));
     nvlink_state = reinterpret_cast<int (*)(nvmlDevice_t, unsigned, int*)>(sym("nvmlDeviceGetNvLinkState"));
+    nvlink_remote_pci = reinterpret_cast<int (*)(nvmlDevice_t, unsigned, NvmlPciInfo*)>(
+        sym("nvmlDeviceGetNvLinkRemotePciInfo_v2"));
+    if (!nvlink_remote_pci) {
+      nvlink_remote_pci = reinterpret_cast<int (*)(nvmlDevice_t, unsigned, NvmlPciInfo*)>(
+          sym("nvmlDeviceGetNvLinkRemotePciInfo"));
+    }
     compute_mode = reinterpret_cast<int (*)(nvmlDevice_t, int*)>(sym("nvmlDeviceGetComputeMode"));
     compute_procs_v2 = reinterpret_cast<int (*)(nvmlDevice_t, unsigned int*, NvmlProcInfoV2*)>(
         sym("nvmlDeviceGetComputeRunningProcesses_v3"));
@@ -903,7 +920,8 @@ void measure_p2p_pair_bandwidth(int dev_a, int dev_b, bool p2p_ok, double& uni_g
     float ms_b = 0.0f;
     cudaEventElapsedTime(&ms_b, eb0, eb1);
     const float ms_bi = std::max(ms_a, ms_b);
-    if (ms_bi > 0.0f) bi_gbs = static_cast<double>(bytes) * 2.0 / (ms_bi * 1e-3) / 1e9;
+    // Simultaneous 2*bytes A->B plus 2*bytes B->A = 4*bytes total bidirectional payload.
+    if (ms_bi > 0.0f) bi_gbs = static_cast<double>(bytes) * 4.0 / (ms_bi * 1e-3) / 1e9;
   }
   cudaSetDevice(dev_a);
   if (ea0) cudaEventDestroy(ea0);
@@ -951,25 +969,57 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
   const bool have_nvml = nvml.load();
   std::vector<nvmlDevice_t> handles(n, nullptr);
   std::vector<int> nvlink_lanes(n, 0);
+  std::vector<std::string> self_pci(n);
+  std::vector<std::set<std::string>> nvlink_peers(n);
   std::vector<std::string> rc_ids(n), sw_ids(n);
+  auto canon_pci = [](std::string id) {
+    id = normalize_pci_bus_id(std::move(id));
+    for (char& ch : id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return id;
+  };
   for (size_t i = 0; i < n; ++i) {
     const GpuInfo* g = find_gpu(devs[i]);
     if (!g) continue;
+    self_pci[i] = canon_pci(g->pci_bus_id);
     sysfs_pci_ancestors(g->pci_bus_id, rc_ids[i], sw_ids[i]);
     if (have_nvml && nvml.by_pci && !g->pci_bus_id.empty()) {
       nvmlDevice_t h = nullptr;
       if (nvml.by_pci(g->pci_bus_id.c_str(), &h) == 0) handles[i] = h;
       if (handles[i] && nvml.nvlink_state) {
         int lanes = 0;
-        for (unsigned link = 0; link < 6; ++link) {
+        for (unsigned link = 0; link < 18; ++link) {
           int active = 0;
-          if (nvml.nvlink_state(handles[i], link, &active) == 0 && active != 0) ++lanes;
+          if (nvml.nvlink_state(handles[i], link, &active) == 0 && active != 0) {
+            ++lanes;
+            if (nvml.nvlink_remote_pci) {
+              NvmlPciInfo rinfo{};
+              if (nvml.nvlink_remote_pci(handles[i], link, &rinfo) == 0) {
+                rinfo.bus_id[sizeof(rinfo.bus_id) - 1] = '\0';
+                rinfo.bus_id_legacy[sizeof(rinfo.bus_id_legacy) - 1] = '\0';
+                std::string rbus = rinfo.bus_id[0] ? std::string(rinfo.bus_id)
+                                                   : std::string(rinfo.bus_id_legacy);
+                if (rbus.empty() && (rinfo.domain || rinfo.bus || rinfo.device)) {
+                  char buf[32];
+                  std::snprintf(buf, sizeof buf, "%04x:%02x:%02x.0", rinfo.domain, rinfo.bus, rinfo.device);
+                  rbus = buf;
+                }
+                rbus = canon_pci(std::move(rbus));
+                if (!rbus.empty()) nvlink_peers[i].insert(std::move(rbus));
+              }
+            }
+          }
         }
         nvlink_lanes[i] = lanes;
         if (lanes > 0) out.has_nvlink[i] = true;
       }
     }
   }
+
+  auto direct_nvlink_pair = [&](size_t i, size_t j) {
+    if (!self_pci[j].empty() && nvlink_peers[i].count(self_pci[j])) return true;
+    if (!self_pci[i].empty() && nvlink_peers[j].count(self_pci[i])) return true;
+    return false;
+  };
 
   // Pairwise topology among requested devs only (deduplicate physical GPU pairs)
   std::vector<std::vector<bool>> same_switch(n, std::vector<bool>(n, false));
@@ -1008,9 +1058,14 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
             cudaDeviceGetP2PAttribute(&atom_ba, cudaDevP2PAttrNativeAtomicSupported, devs[j], devs[i]) == cudaSuccess) {
           p.p2p_atomic_supported = (atom_ab != 0 && atom_ba != 0);
         }
-        p.nvlink_lanes = std::min(nvlink_lanes[i], nvlink_lanes[j]);
-        p.nvlink_active = out.has_nvlink[i] && out.has_nvlink[j] && p.p2p_supported;
         measure_p2p_pair_bandwidth(devs[i], devs[j], p.p2p_supported && p.p2p_atomic_supported, p.p2p_uni_gbs, p.p2p_bi_gbs);
+        // Require either a direct NVML NVLink peer PCI match or measured NVLink-class P2P bandwidth
+        // (>= 40 GB/s bi or >= 28 GB/s uni) so cross-island PCIe P2P between two distinct NVLink
+        // islands is never misclassified as an active NVLink pair.
+        const bool bw_proves_nvlink = (p.p2p_bi_gbs >= 40.0 || p.p2p_uni_gbs >= 28.0);
+        const bool direct_nvl = direct_nvlink_pair(i, j);
+        p.nvlink_active = out.has_nvlink[i] && out.has_nvlink[j] && p.p2p_supported && (direct_nvl || bw_proves_nvlink);
+        p.nvlink_lanes = p.nvlink_active ? std::min(nvlink_lanes[i], nvlink_lanes[j]) : 0;
         if (p.nvlink_active) {
           p.topo = PairTopo::NvLink;
         } else {

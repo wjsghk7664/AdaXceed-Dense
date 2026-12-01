@@ -906,8 +906,45 @@ std::vector<std::unique_ptr<Backend>> make_backends(const Args& a, ModelCtx& m, 
     if (devs.size() % static_cast<size_t>(n_rep) != 0)
       fail("--replicas {}: {} stages in --stages '{}' cannot be divided evenly", n_rep, devs.size(), stages_opt);
     const size_t per = devs.size() / static_cast<size_t>(n_rep);
-    for (int r = 0; r < n_rep; ++r)
-      stage_groups.push_back(join_ch(devs, static_cast<size_t>(r) * per, static_cast<size_t>(r + 1) * per, ','));
+    bool grouped_by_topo = false;
+    if (per >= 2 && gpu && gpu->probe_multi_topology && !a_eff.has("no-probe")) {
+      std::vector<int> dev_ints;
+      bool all_int = true;
+      for (const auto& s : devs) {
+        if (s.empty() || !std::all_of(s.begin(), s.end(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; })) {
+          all_int = false;
+          break;
+        }
+        dev_ints.push_back(std::stoi(s));
+      }
+      if (all_int && dev_ints.size() == devs.size()) {
+        bool dummy_c = false;
+        const probe::Result pr_dp = probe_cached(a_eff, gpu, &dummy_c, dev_ints);
+        std::vector<double> solo_h2d(dev_ints.size(), 0.0);
+        for (size_t i = 0; i < dev_ints.size(); ++i) {
+          for (const auto& lm : pr_dp.links) {
+            if (lm.gpu == dev_ints[i]) { solo_h2d[i] = lm.h2d_gbs; break; }
+          }
+        }
+        const auto mtopo = gpu->probe_multi_topology(dev_ints, pr_dp.gpus, solo_h2d);
+        if (!mtopo.pairs.empty()) {
+          const auto bins = group_dp_replicas_by_topology(dev_ints, n_rep, mtopo.pairs);
+          if (static_cast<int>(bins.size()) == n_rep) {
+            for (const auto& bin : bins) {
+              std::vector<std::string> bs;
+              bs.reserve(bin.size());
+              for (int d : bin) bs.push_back(std::to_string(d));
+              stage_groups.push_back(join_ch(bs, 0, bs.size(), ','));
+            }
+            grouped_by_topo = true;
+          }
+        }
+      }
+    }
+    if (!grouped_by_topo) {
+      for (int r = 0; r < n_rep; ++r)
+        stage_groups.push_back(join_ch(devs, static_cast<size_t>(r) * per, static_cast<size_t>(r + 1) * per, ','));
+    }
   }
   if (n_rep <= 1) {
     Args a1 = a_eff;
@@ -2360,6 +2397,108 @@ void usage() {
       "  vx fetch-mtp OUT_DIR [--yes] [--check] [--no-hf-token]\n"
       "  vx export-tokenizer <model.gguf> OUT_DIR\n"
       "  (host tests: --backend mock --tok-dir DIR instead of the model)\n");
+}
+
+std::vector<std::vector<int>> group_dp_replicas_by_topology(
+    const std::vector<int>& devs, int n_rep, const std::vector<probe::PairTopologyInfo>& pairs) {
+  std::vector<std::vector<int>> bins;
+  if (n_rep <= 0 || devs.empty() || devs.size() % static_cast<size_t>(n_rep) != 0) return bins;
+  const size_t per = devs.size() / static_cast<size_t>(n_rep);
+  bins.resize(static_cast<size_t>(n_rep));
+  if (per < 2 || pairs.empty()) {
+    for (int r = 0; r < n_rep; ++r) {
+      bins[static_cast<size_t>(r)].assign(
+          devs.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(r) * per),
+          devs.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(r + 1) * per));
+    }
+    return bins;
+  }
+  auto is_nvlink_edge = [&](int da, int db) -> bool {
+    if (da == db) return false;
+    for (const auto& p : pairs) {
+      if ((p.dev_a == da && p.dev_b == db) || (p.dev_a == db && p.dev_b == da)) {
+        return (p.p2p_bi_gbs >= 50.0) || (p.nvlink_active && p.p2p_bi_gbs >= 35.0);
+      }
+    }
+    return false;
+  };
+  const size_t n = devs.size();
+  std::vector<uint8_t> vis(n, 0);
+  std::vector<std::vector<int>> islands;
+  std::vector<int> singles;
+  for (size_t i = 0; i < n; ++i) {
+    if (vis[i]) continue;
+    std::vector<size_t> q{i};
+    vis[i] = 1;
+    std::vector<int> comp;
+    for (size_t qi = 0; qi < q.size(); ++qi) {
+      const size_t u = q[qi];
+      comp.push_back(devs[u]);
+      for (size_t v = 0; v < n; ++v) {
+        if (!vis[v] && is_nvlink_edge(devs[u], devs[v])) {
+          vis[v] = 1;
+          q.push_back(v);
+        }
+      }
+    }
+    if (comp.size() >= 2) islands.push_back(std::move(comp));
+    else singles.push_back(comp.front());
+  }
+  std::stable_sort(islands.begin(), islands.end(), [](const auto& a, const auto& b) {
+    return a.size() > b.size();
+  });
+  std::vector<int> overflow;
+  // Pass 1: place complete islands that exactly match or divide into whole bins without splitting.
+  for (const auto& isl : islands) {
+    if (isl.size() == per) {
+      bool placed = false;
+      for (auto& bin : bins) {
+        if (bin.empty()) {
+          bin = isl;
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) overflow.insert(overflow.end(), isl.begin(), isl.end());
+    } else if (isl.size() > per && isl.size() % per == 0) {
+      const size_t need_bins = isl.size() / per;
+      size_t empty_cnt = 0;
+      for (const auto& bin : bins)
+        if (bin.empty()) ++empty_cnt;
+      if (empty_cnt >= need_bins) {
+        size_t off = 0;
+        for (auto& bin : bins) {
+          if (bin.empty() && off < isl.size()) {
+            bin.assign(isl.begin() + static_cast<std::ptrdiff_t>(off),
+                       isl.begin() + static_cast<std::ptrdiff_t>(off + per));
+            off += per;
+          }
+        }
+      } else {
+        overflow.insert(overflow.end(), isl.begin(), isl.end());
+      }
+    } else if (isl.size() < per) {
+      bool placed = false;
+      for (auto& bin : bins) {
+        if (bin.size() + isl.size() <= per) {
+          bin.insert(bin.end(), isl.begin(), isl.end());
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) overflow.insert(overflow.end(), isl.begin(), isl.end());
+    } else {
+      overflow.insert(overflow.end(), isl.begin(), isl.end());
+    }
+  }
+  overflow.insert(overflow.end(), singles.begin(), singles.end());
+  size_t oi = 0;
+  for (auto& bin : bins) {
+    while (bin.size() < per && oi < overflow.size()) {
+      bin.push_back(overflow[oi++]);
+    }
+  }
+  return bins;
 }
 
 int command(const std::string& cmd, int argc, char** argv, const GpuHooks* gpu) {

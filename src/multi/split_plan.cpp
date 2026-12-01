@@ -515,6 +515,51 @@ void measure_spec_ranges(PlanIn& in, const gguf::ModelFiles& mf, const model::Mo
         in.spec_stage_bytes[{cfg.device, a, b}] = {ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
       }
   }
+  using TpSpecKey = std::tuple<int, uint64_t, int, int, bool, int, bool>;
+  auto tp_cache = std::make_shared<std::map<TpSpecKey, SpecStageBytes>>();
+  in.spec_measure_tp_fn = [&mf, &mb, base, spec_cfg, tp_cache](
+      int dev, uint64_t card_vram, int lb, int le, int ep_rank, int ep_world, bool is_hybrid) -> SpecStageBytes {
+    const bool is_last_rank = (ep_rank + 1 == ep_world);
+    const TpSpecKey key{dev, card_vram, lb, le, is_last_rank, ep_world, is_hybrid};
+    if (auto it = tp_cache->find(key); it != tp_cache->end()) return it->second;
+    gpu::Config cfg = base;
+    cfg.device = dev;
+    cfg.card.vram = card_vram;
+    cfg.layer_begin = lb;
+    cfg.layer_end = le;
+    cfg.ep_rank = ep_rank;
+    cfg.ep_world = ep_world;
+    if (std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") == cfg.tracks_off.end())
+      cfg.tracks_off.push_back("s3");
+    spec::SpecConfig stage_sc = spec_cfg;
+    if (is_hybrid) {
+      if (cfg.prefill_workspace_bytes < 0) cfg.prefill_workspace_bytes = 0;
+      if (stage_sc.l1_pw < 0) {
+        const char* e = std::getenv("VX_L1_PW");
+        std::string es = (e && *e) ? std::string(e) : std::string();
+        for (char& ch : es) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+        if (!es.empty() && es != "auto") {
+          stage_sc.l1_pw = std::atoi(e);
+          stage_sc.l1_pw_auto = false;
+        } else {
+          stage_sc.l1_pw = 1;
+          stage_sc.l1_pw_auto = true;
+        }
+      }
+    } else {
+      stage_sc.l1_pw = 0;
+      stage_sc.l1_pw_auto = false;
+    }
+    if (le < mb.hp.n_layer) {
+      stage_sc.drafter.clear();
+      stage_sc.draft_vocab.clear();
+      stage_sc.device_sampler = false;
+    }
+    const auto ledger = spec::internal::measure_stage(mf, mb, cfg, stage_sc);
+    const SpecStageBytes res{ledger.total_device_bytes - ledger.mtp_bytes, ledger.mtp_bytes};
+    (*tp_cache)[key] = res;
+    return res;
+  };
   in.rows = std::min(spec_cfg.max_rows, base.max_rows);
 }
 
@@ -712,8 +757,8 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
 
 std::string PlanOut::describe(const PlanIn& in) const {
   if (!fits) return "does not fit: " + why;
-  std::string s = std::format("{:.2f} ms/token [{}{}]:", token_ms,
-                              mode == ParallelMode::TpEp ? "tp_ep " : "", "model");
+  const char* mode_tag = mode == ParallelMode::TpEp ? "tp_ep " : (mode == ParallelMode::Hybrid ? "hybrid " : "");
+  std::string s = std::format("{:.2f} ms/token [{}{}]:", token_ms, mode_tag, "model");
   for (const auto& st : stages) {
     const CardIn& c = in.cards[static_cast<size_t>(st.card)];
     s += std::format(" | dev {} [{},{}) f {:.2f} h {:.3f} dense {:.2f} + miss {:.2f} ms", c.device, st.layer_begin, st.layer_end, st.resident,
@@ -1013,7 +1058,8 @@ double min_order_p2p_bi_gbs(const PlanIn& in, const std::vector<int>& order) {
 
 }  // namespace
 
-PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
+PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int layer_begin, int layer_end,
+                         bool is_first, bool is_last) {
   PlanOut out;
   out.mode = ParallelMode::TpEp;
   const int K = static_cast<int>(order.size());
@@ -1026,24 +1072,29 @@ PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
     out.why = std::format("tp_ep supports at most 64 peers (got {})", K);
     return out;
   }
-  if (NL < 1) {
-    out.why = "no layers";
+  if (NL < 1 || layer_begin < 0 || layer_begin >= layer_end || layer_end > NL) {
+    out.why = "invalid layer range";
     return out;
   }
+  const int NL_span = layer_end - layer_begin;
+  const bool has_head = is_last && (layer_end == NL);
   const char* env_tpd = std::getenv("VX_TP_DENSE");
+  const char* env_shc_p = std::getenv("VX_TP_SHARD_HC");
+  const bool shc_p = (is_first && has_head) && env_shc_p && *env_shc_p && std::atoi(env_shc_p) != 0;
   const bool tp_dense_on =
       (!env_tpd || !*env_tpd || std::atoi(env_tpd) != 0) &&
       in.k_heads > 0 && in.k_heads % K == 0 && in.v_heads > 0 && in.v_heads % K == 0 &&
-      in.q_heads > 0 && in.q_heads % K == 0 && in.hc_count > 0 && in.hc_count % K == 0 &&
-      in.vocab > 0 && in.vocab % K == 0 && (in.vocab / K) % 4 == 0;
-  uint64_t dense_repl = in.ple_layer >= 0 ? in.ple_bytes : 0;
+      in.q_heads > 0 && in.q_heads % K == 0 && (!shc_p || (in.hc_count > 0 && in.hc_count % K == 0)) &&
+      (!has_head || (in.vocab > 0 && in.vocab % K == 0 && (in.vocab / K) % 4 == 0));
+  const bool has_ple = (in.ple_layer >= layer_begin && in.ple_layer < layer_end);
+  uint64_t dense_repl = has_ple ? in.ple_bytes : 0;
   uint64_t dense_sh = 0;
-  uint64_t state_all = in.ple_layer >= 0 ? in.ple_history_bytes : 0;
+  uint64_t state_all = has_ple ? in.ple_history_bytes : 0;
   uint64_t experts_all = 0;
   uint64_t tree_scratch_all = 0;
   double routed_active_bytes = 0.0;
   const int kv_div = tp_dense_on ? std::min(K, std::max(1, in.kv_heads)) : 1;
-  for (int l = 0; l < NL; ++l) {
+  for (int l = layer_begin; l < layer_end; ++l) {
     const LayerIn& L = in.layers[static_cast<size_t>(l)];
     if (tp_dense_on && L.dense_sharded > 0) {
       dense_sh += L.dense_sharded;
@@ -1062,53 +1113,99 @@ PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
     tree_scratch_all += L.tree_scratch;
     routed_active_bytes += static_cast<double>(L.blob) * static_cast<double>(std::max(1, in.n_used));
   }
-  const char* env_shc_p = std::getenv("VX_TP_SHARD_HC");
-  const bool shc_p = env_shc_p && *env_shc_p && std::atoi(env_shc_p) != 0;
-  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves ~47% of ~1.27 GB = ~0.58 GB).
-  const uint64_t hc_q8_discount = (tp_dense_on && !shc_p && dense_repl > 800'000'000ull) ? 550'000'000ull : 0ull;
+  // When HC is replicated (default), default-on hc_q8 re-quantizes BF16 HC down/up -> Q8_0 (saves ~47% of ~1.27 GB = ~0.58 GB full model).
+  const double span_frac = static_cast<double>(NL_span) / static_cast<double>(std::max(1, NL));
+  const uint64_t hc_q8_thresh = static_cast<uint64_t>(800'000'000.0 * span_frac);
+  const uint64_t hc_q8_cap = static_cast<uint64_t>(550'000'000.0 * span_frac);
+  const uint64_t hc_q8_discount =
+      (tp_dense_on && !shc_p && dense_repl > hc_q8_thresh) ? std::min<uint64_t>(dense_repl / 2, hc_q8_cap) : 0ull;
   const uint64_t dense_repl_eff = dense_repl > hc_q8_discount ? (dense_repl - hc_q8_discount) : dense_repl;
   const uint64_t dense_all = dense_repl_eff + (tp_dense_on ? ((dense_sh + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : 0);
-  const uint64_t head_per_rank = tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes;
+  const uint64_t head_per_rank =
+      has_head ? (tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes)
+               : 0ull;
   const uint64_t slice_experts = (experts_all + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K);
-  const double p2p_bw = std::max(5.0, min_order_p2p_bi_gbs(in, order));
+  const double raw_p2p = min_order_p2p_bi_gbs(in, order);
+  double min_card_link = 1e9;
+  for (int ci : order) {
+    const double lg = in.cards[static_cast<size_t>(ci)].link_gbs;
+    if (lg > 0.0) min_card_link = std::min(min_card_link, lg);
+  }
+  if (min_card_link > 1e8) min_card_link = 6.4;
+  const bool is_nvlink_clique = (raw_p2p >= 40.0);
+  const double p2p_bw = is_nvlink_clique ? raw_p2p : std::max(5.0, min_card_link);
+  // Calibrated per-layer all-reduce latency: NVLink P2P (~5 us) vs Host-L3 PCIe (~52 us, 2 CPU-reducer syncs/layer).
+  const double ar_lat = is_nvlink_clique ? (shc_p ? 0.014 : 0.005) : (shc_p ? 0.065 : 0.052);
   const double reduce_ms_per_layer = tp_dense_on
-      ? (shc_p ? (0.014 + (static_cast<double>(std::max(1, in.rows)) * 43520.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6))
-               : (0.005 + (static_cast<double>(std::max(1, in.rows)) * 20480.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6)))
-      : (0.002 + (static_cast<double>(std::max(1, in.rows)) * 8192.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6));
+      ? (ar_lat + (static_cast<double>(std::max(1, in.rows)) * (shc_p ? 43520.0 : 20480.0) * static_cast<double>(K - 1)) / (p2p_bw * 1e6))
+      : ((is_nvlink_clique ? 0.002 : 0.020) + (static_cast<double>(std::max(1, in.rows)) * 8192.0 * static_cast<double>(K - 1)) / (p2p_bw * 1e6));
+
+  auto estimate_spec_from_table = [&](int dev, uint64_t& out_tree, uint64_t& out_mtp) -> bool {
+    const auto exact = in.spec_stage_bytes.find({dev, layer_begin, layer_end});
+    if (exact != in.spec_stage_bytes.end()) {
+      out_tree = exact->second.tree;
+      out_mtp = has_head ? exact->second.mtp : 0ull;
+      return true;
+    }
+    if (in.spec_stage_bytes.empty()) return false;
+    int best_diff = std::numeric_limits<int>::max();
+    uint64_t best_tree = 0, found_mtp = 0;
+    bool found_any = false;
+    for (const auto& [key, val] : in.spec_stage_bytes) {
+      const auto [kd, klb, kle] = key;
+      if (kd != dev) continue;
+      found_any = true;
+      const int diff = std::abs((kle - klb) - NL_span);
+      if (diff < best_diff) {
+        best_diff = diff;
+        best_tree = val.tree;
+      }
+      if (kle == NL && val.mtp > found_mtp) found_mtp = val.mtp;
+    }
+    if (!found_any) return false;
+    out_tree = best_tree;
+    out_mtp = has_head ? found_mtp : 0ull;
+    return true;
+  };
 
   double max_stage_ms = 0.0;
   out.stages.reserve(static_cast<size_t>(K));
   for (int k = 0; k < K; ++k) {
     const int c_idx = order[static_cast<size_t>(k)];
     const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
-    const bool terminal = (k == K - 1);
+    const bool terminal = has_head && (k == K - 1);
     StagePlan st;
     st.card = c_idx;
-    st.layer_begin = 0;
-    st.layer_end = NL;
-    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; fixed overhead is CUDA context + buffers + graphs.
-    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, 650'000'000ull) : in.per_card_fixed;
-    st.dense = dense_all + ((tp_dense_on || terminal) ? head_per_rank : 0);
+    st.layer_begin = layer_begin;
+    st.layer_end = layer_end;
+    // TP+EP skips S1/S2 miss staging, S3 offload, and S4 workspace; reserve ~900 MB for CUDA context + TP push/LL8 + graphs.
+    st.fixed = tp_dense_on ? std::min<uint64_t>(in.per_card_fixed, 900'000'000ull) : in.per_card_fixed;
+    st.dense = dense_all + (has_head && (tp_dense_on || terminal) ? head_per_rank : 0ull);
     st.state = state_all;
     st.workspace = 0;  // S4 workspace disabled on TP+EP ranks
     const char* env_tpm = std::getenv("VX_TP_MTP");
     const bool tp_mtp_on = tp_dense_on && (!env_tpm || !*env_tpm || std::atoi(env_tpm) != 0);
-    const auto spec_it = in.spec_stage_bytes.find({cd.device, 0, NL});
-    if (spec_it != in.spec_stage_bytes.end()) {
-      st.tree = spec_it->second.tree;
-      const uint64_t raw_mtp = spec_it->second.mtp ? spec_it->second.mtp : in.mtp_last_bytes;
-      if (tp_mtp_on && raw_mtp > 0) {
+    const bool is_hybrid_group = !(is_first && is_last);
+    uint64_t spec_tree = 0, spec_mtp = 0;
+    if (in.spec_measure_tp_fn) {
+      const auto sb = in.spec_measure_tp_fn(cd.device, cd.vram, layer_begin, layer_end, k, K, is_hybrid_group);
+      st.tree = sb.tree;
+      st.mtp = has_head ? sb.mtp : 0ull;
+    } else if (estimate_spec_from_table(cd.device, spec_tree, spec_mtp)) {
+      st.tree = spec_tree;
+      const uint64_t raw_mtp = has_head ? (spec_mtp ? spec_mtp : in.mtp_last_bytes) : 0ull;
+      if (has_head && tp_mtp_on && raw_mtp > 0) {
         st.mtp = (raw_mtp + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K) + 120'000'000ull;
       } else {
-        st.mtp = terminal ? spec_it->second.mtp : 0;
+        st.mtp = terminal ? raw_mtp : 0ull;
       }
     } else {
-      st.tree = in.tree_stage_bytes + tree_scratch_all + (k == 0 ? in.tree_first_bytes : 0) +
+      st.tree = in.tree_stage_bytes + tree_scratch_all + ((is_first && k == 0) ? in.tree_first_bytes : 0) +
                 (terminal ? in.tree_last_bytes : 0);
-      if (tp_mtp_on && in.mtp_last_bytes > 0) {
+      if (has_head && tp_mtp_on && in.mtp_last_bytes > 0) {
         st.mtp = (in.mtp_last_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K) + 120'000'000ull;
       } else {
-        st.mtp = terminal ? in.mtp_last_bytes : 0;
+        st.mtp = terminal ? in.mtp_last_bytes : 0ull;
       }
     }
     st.expert_total = slice_experts;
@@ -1131,7 +1228,7 @@ PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
     st.hit = st.resident >= 0.999999 ? 1.0 : interp(in.hit, st.resident);
     const double spd = std::max(0.1, cd.speed);
     const double read_bytes = static_cast<double>(st.dense) + routed_active_bytes / static_cast<double>(K);
-    st.dense_ms = read_bytes / (in.dense_gbs * spd * 1e6) + static_cast<double>(NL) * (in.layer_us * 1e-3 + reduce_ms_per_layer);
+    st.dense_ms = read_bytes / (in.dense_gbs * spd * 1e6) + static_cast<double>(NL_span) * (in.layer_us * 1e-3 + reduce_ms_per_layer);
     if (st.expert_vram < st.expert_total) {
       const double miss_bytes = (1.0 - st.hit) * (routed_active_bytes / static_cast<double>(K));
       st.miss_ms = miss_bytes / (std::max(0.5, cd.link_gbs) * 1e6);
@@ -1142,6 +1239,97 @@ PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
   out.fits = true;
   out.token_ms = max_stage_ms;
   return out;
+}
+
+PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
+  return plan_tp_ep_range(in, order, 0, static_cast<int>(in.layers.size()), true, true);
+}
+
+std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool) {
+  const size_t M = pool.size();
+  std::vector<std::vector<int>> islands;
+  if (M < 2) return islands;
+  const auto* pairs = active_topo_pairs(in);
+  auto has_fast_edge = [&](int ca, int cb) -> bool {
+    const CardIn& a = in.cards[static_cast<size_t>(ca)];
+    const CardIn& b = in.cards[static_cast<size_t>(cb)];
+    if (a.device >= 0 && a.device == b.device) return false;
+    if (pairs) {
+      for (const auto& p : *pairs) {
+        if ((p.dev_a == a.device && p.dev_b == b.device) || (p.dev_a == b.device && p.dev_b == a.device)) {
+          if (p.topo == probe::PairTopo::NvLink || p.nvlink_active) {
+            return (p.p2p_bi_gbs <= 0.0 || p.p2p_bi_gbs >= 35.0);
+          }
+          return p.p2p_bi_gbs >= 50.0;
+        }
+      }
+      return false;
+    }
+    if (a.nvlink && b.nvlink && a.p2p_bw_gbs > 0.0 && b.p2p_bw_gbs > 0.0) {
+      return std::min(a.p2p_bw_gbs, b.p2p_bw_gbs) >= 40.0;
+    }
+    return false;
+  };
+  // Connected components under >= 50 GB/s bidirectional P2P edges.
+  std::vector<uint8_t> vis(M, 0);
+  for (size_t i = 0; i < M; ++i) {
+    if (vis[i]) continue;
+    std::vector<size_t> q{i};
+    vis[i] = 1;
+    std::vector<int> comp;
+    for (size_t qi = 0; qi < q.size(); ++qi) {
+      const size_t u = q[qi];
+      comp.push_back(pool[u]);
+      for (size_t v = 0; v < M; ++v) {
+        if (!vis[v] && has_fast_edge(pool[u], pool[v])) {
+          vis[v] = 1;
+          q.push_back(v);
+        }
+      }
+    }
+    if (comp.size() < 2) continue;
+    std::sort(comp.begin(), comp.end());
+    // Partition component into homogeneous-VRAM, pairwise-clique islands.
+    std::vector<uint8_t> used(comp.size(), 0);
+    for (size_t a = 0; a < comp.size(); ++a) {
+      if (used[a]) continue;
+      std::vector<int> clq{comp[a]};
+      used[a] = 1;
+      uint64_t vmin = in.cards[static_cast<size_t>(comp[a])].vram;
+      uint64_t vmax = vmin;
+      double smin = in.cards[static_cast<size_t>(comp[a])].speed;
+      double smax = smin;
+      for (size_t b = a + 1; b < comp.size(); ++b) {
+        if (used[b]) continue;
+        const CardIn& cb = in.cards[static_cast<size_t>(comp[b])];
+        const uint64_t nmin = std::min(vmin, cb.vram), nmax = std::max(vmax, cb.vram);
+        const double nsmin = std::min(smin, cb.speed), nsmax = std::max(smax, cb.speed);
+        if (nmax == 0 || static_cast<double>(nmin) < 0.85 * static_cast<double>(nmax)) continue;
+        if (nsmax <= 0.0 || nsmin < 0.70 * nsmax) continue;
+        bool all_adj = true;
+        for (int m : clq) {
+          if (!has_fast_edge(m, comp[b])) { all_adj = false; break; }
+        }
+        if (all_adj) {
+          clq.push_back(comp[b]);
+          used[b] = 1;
+          vmin = nmin; vmax = nmax; smin = nsmin; smax = nsmax;
+        }
+      }
+      if (clq.size() >= 2) islands.push_back(std::move(clq));
+    }
+  }
+  auto island_key = [&](const std::vector<int>& isl) {
+    uint64_t sum_v = 0;
+    for (int c : isl) sum_v += in.cards[static_cast<size_t>(c)].vram;
+    const double p2p = min_order_p2p_bi_gbs(in, isl);
+    return std::make_tuple(isl.size(), sum_v, static_cast<int64_t>(std::llround(p2p * 10.0)),
+                           isl.empty() ? 0 : -isl.front());
+  };
+  std::stable_sort(islands.begin(), islands.end(), [&](const auto& a, const auto& b) {
+    return island_key(a) > island_key(b);
+  });
+  return islands;
 }
 
 ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& order,
@@ -1187,6 +1375,469 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
     if (fast_pcie && hom_vram && hom_spd) return ParallelMode::TpEp;
   }
   return ParallelMode::Pipeline;
+}
+
+namespace {
+
+// Heterogeneous full-VRAM DP over `prefix_order` covering model layers [0, cut_layer) with Hybrid workspace=0 and last=false.
+PlanOut plan_prefix_dp(const PlanIn& in, const std::vector<int>& prefix_order, int cut_layer) {
+  PlanOut out;
+  out.mode = ParallelMode::Pipeline;
+  const int P = static_cast<int>(prefix_order.size());
+  if (P < 1 || cut_layer < P || cut_layer >= static_cast<int>(in.layers.size())) return out;
+  PlanIn pin = in;
+  pin.per_card_workspace = 0;  // Hybrid prefix stages use zero deferred S4 reservation (lazy live-free S4 sizing)
+  struct DpNode {
+    double cost = std::numeric_limits<double>::infinity();
+    double sum_ms = 0.0;
+    double max_ms = 0.0;
+    double hop_ms = 0.0;
+    int prev = -1;
+    StagePlan st;
+  };
+  std::vector<std::vector<DpNode>> dp(static_cast<size_t>(P + 1), std::vector<DpNode>(static_cast<size_t>(cut_layer + 1)));
+  dp[0][0].cost = 0.0;
+  for (int k = 1; k <= P; ++k) {
+    const int c_curr = prefix_order[static_cast<size_t>(k - 1)];
+    const double hop_k = k > 1 ? stage_hop_ms(pin, prefix_order[static_cast<size_t>(k - 2)], c_curr) : 0.0;
+    for (int j = k; j <= cut_layer - (P - k); ++j) {
+      for (int i = k - 1; i < j; ++i) {
+        if (!std::isfinite(dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)].cost)) continue;
+        double ms = 0.0;
+        const StagePlan st = stage_cost(pin, c_curr, i, j, /*last=*/false, &ms, nullptr,
+                                        /*require_full_residency=*/true, nullptr, /*penultimate=*/false, P + 1, &prefix_order);
+        if (!std::isfinite(ms) || st.expert_vram < st.expert_total) continue;
+        const double st_ms = st.dense_ms + st.miss_ms;
+        const auto& prev = dp[static_cast<size_t>(k - 1)][static_cast<size_t>(i)];
+        const double n_sum = prev.sum_ms + st_ms;
+        const double n_max = std::max(prev.max_ms, st_ms);
+        const double n_hop = prev.hop_ms + hop_k;
+        const double n_cost = 0.50 * n_max * static_cast<double>(k) + 0.50 * n_sum + n_hop;
+        if (n_cost < dp[static_cast<size_t>(k)][static_cast<size_t>(j)].cost) {
+          dp[static_cast<size_t>(k)][static_cast<size_t>(j)] = {n_cost, n_sum, n_max, n_hop, i, st};
+        }
+      }
+    }
+  }
+  const auto& fin = dp[static_cast<size_t>(P)][static_cast<size_t>(cut_layer)];
+  if (!std::isfinite(fin.cost)) return out;
+  out.stages.resize(static_cast<size_t>(P));
+  int cur = cut_layer;
+  for (int k = P; k >= 1; --k) {
+    const auto& nd = dp[static_cast<size_t>(k)][static_cast<size_t>(cur)];
+    out.stages[static_cast<size_t>(k - 1)] = nd.st;
+    cur = nd.prev;
+  }
+  out.fits = true;
+  out.token_ms = fin.sum_ms + fin.hop_ms;
+  return out;
+}
+
+size_t plan_num_groups(const PlanOut& p) {
+  size_t ng = 0;
+  size_t i = 0;
+  while (i < p.stages.size()) {
+    size_t j = i + 1;
+    while (j < p.stages.size() &&
+           p.stages[j].layer_begin == p.stages[i].layer_begin &&
+           p.stages[j].layer_end == p.stages[i].layer_end) {
+      ++j;
+    }
+    ++ng;
+    i = j;
+  }
+  return ng;
+}
+
+double plan_max_group_ms(const PlanOut& p) {
+  double mx = 0.0;
+  size_t i = 0;
+  while (i < p.stages.size()) {
+    size_t j = i + 1;
+    double gmx = p.stages[i].dense_ms + p.stages[i].miss_ms;
+    while (j < p.stages.size() &&
+           p.stages[j].layer_begin == p.stages[i].layer_begin &&
+           p.stages[j].layer_end == p.stages[i].layer_end) {
+      gmx = std::max(gmx, p.stages[j].dense_ms + p.stages[j].miss_ms);
+      ++j;
+    }
+    mx = std::max(mx, gmx);
+    i = j;
+  }
+  return mx;
+}
+
+PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, const std::vector<int>& isl_b) {
+  PlanOut best;
+  const int NL = static_cast<int>(in.layers.size());
+  if (isl_a.size() < 2 || isl_b.size() < 2 || NL < 2) return best;
+  const double hop = stage_hop_ms(in, isl_a.back(), isl_b.front());
+  auto min_free_gb = [&](const PlanOut& po) {
+    double mf = 1e9;
+    for (const auto& st : po.stages) {
+      const uint64_t cv = in.cards[static_cast<size_t>(st.card)].vram;
+      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_total;
+      const double f = cv > used ? static_cast<double>(cv - used) / 1e9 : 0.0;
+      mf = std::min(mf, f);
+    }
+    return mf;
+  };
+  double best_obj = std::numeric_limits<double>::infinity();
+  for (int cut = 1; cut < NL; ++cut) {
+    const PlanOut p0 = plan_tp_ep_range(in, isl_a, 0, cut, true, false);
+    if (!p0.fits || !all_stages_full_resident(p0)) continue;
+    const PlanOut p1 = plan_tp_ep_range(in, isl_b, cut, NL, false, true);
+    if (!p1.fits || !all_stages_full_resident(p1)) continue;
+    const double sum_ms = p0.token_ms + p1.token_ms + hop;
+    const double max_ms = std::max(p0.token_ms, p1.token_ms);
+    const double m_free = std::min(min_free_gb(p0), min_free_gb(p1));
+    const double hr_pen = (m_free < 0.85 ? (0.85 - m_free) * 40.0 : 0.0);
+    // Balance macro-stage latency for L1 pipeline overlap while minimizing total token time and avoiding OOM starvation.
+    const double obj = 0.65 * max_ms * 2.0 + 0.35 * sum_ms + hr_pen;
+    if (obj < best_obj) {
+      best_obj = obj;
+      best = PlanOut{};
+      best.mode = ParallelMode::Hybrid;
+      best.fits = true;
+      best.token_ms = sum_ms;
+      best.stages = p0.stages;
+      best.stages.insert(best.stages.end(), p1.stages.begin(), p1.stages.end());
+    }
+  }
+  return best;
+}
+
+PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& prefix_cards, const std::vector<int>& isl) {
+  PlanOut best;
+  const int NL = static_cast<int>(in.layers.size());
+  const int P = static_cast<int>(prefix_cards.size());
+  if (P < 1 || isl.size() < 2 || NL <= P) return best;
+  const double hop = stage_hop_ms(in, prefix_cards.back(), isl.front());
+  const double eff_groups = static_cast<double>(P + 1);
+  auto min_free_gb = [&](const PlanOut& po) {
+    double mf = 1e9;
+    for (const auto& st : po.stages) {
+      const uint64_t cv = in.cards[static_cast<size_t>(st.card)].vram;
+      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_total;
+      const double f = cv > used ? static_cast<double>(cv - used) / 1e9 : 0.0;
+      mf = std::min(mf, f);
+    }
+    return mf;
+  };
+  double best_obj = std::numeric_limits<double>::infinity();
+  for (int cut = P; cut < NL; ++cut) {
+    const PlanOut p_suf = plan_tp_ep_range(in, isl, cut, NL, false, true);
+    if (!p_suf.fits || !all_stages_full_resident(p_suf)) continue;
+    const PlanOut p_pre = plan_prefix_dp(in, prefix_cards, cut);
+    if (!p_pre.fits || !all_stages_full_resident(p_pre)) continue;
+    const double sum_ms = p_pre.token_ms + p_suf.token_ms + hop;
+    double max_ms = p_suf.token_ms;
+    for (const auto& st : p_pre.stages) max_ms = std::max(max_ms, st.dense_ms + st.miss_ms);
+    const double suf_free = min_free_gb(p_suf);
+    const double pre_free = min_free_gb(p_pre);
+    // Penalize cuts leaving < 0.85 GB headroom on any stage so CUDA graphs/driver never OOM at runtime.
+    const double hr_pen = (suf_free < 0.85 ? (0.85 - suf_free) * 40.0 : 0.0) +
+                          (pre_free < 0.85 ? (0.85 - pre_free) * 20.0 : 0.0);
+    // L1 pipeline cadence blend balances prefix PP and terminal TP+EP stages (matching plan_split_pass).
+    const double obj = 0.65 * max_ms * eff_groups + 0.35 * sum_ms + hr_pen;
+    if (obj < best_obj) {
+      best_obj = obj;
+      best = PlanOut{};
+      best.mode = ParallelMode::Hybrid;
+      best.fits = true;
+      best.token_ms = sum_ms;
+      best.stages = p_pre.stages;
+      best.stages.insert(best.stages.end(), p_suf.stages.begin(), p_suf.stages.end());
+    }
+  }
+  return best;
+}
+
+PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& prefix_cards,
+                                     const std::vector<int>& isl_a, const std::vector<int>& isl_b) {
+  PlanOut best;
+  const int NL = static_cast<int>(in.layers.size());
+  const int P = static_cast<int>(prefix_cards.size());
+  if (P < 1 || isl_a.size() < 2 || isl_b.size() < 2 || NL < P + 2) return best;
+  const double hop0 = stage_hop_ms(in, prefix_cards.back(), isl_a.front());
+  const double hop1 = stage_hop_ms(in, isl_a.back(), isl_b.front());
+  const double eff_groups = static_cast<double>(P + 2);
+  auto min_free_gb = [&](const PlanOut& po) {
+    double mf = 1e9;
+    for (const auto& st : po.stages) {
+      const uint64_t cv = in.cards[static_cast<size_t>(st.card)].vram;
+      const uint64_t used = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace + st.expert_total;
+      const double f = cv > used ? static_cast<double>(cv - used) / 1e9 : 0.0;
+      mf = std::min(mf, f);
+    }
+    return mf;
+  };
+  // Precompute valid suffix cuts [c2, NL) on isl_b once (O(NL)).
+  std::vector<PlanOut> suf_b(static_cast<size_t>(NL));
+  for (int c2 = P + 1; c2 < NL; ++c2) {
+    PlanOut pb = plan_tp_ep_range(in, isl_b, c2, NL, false, true);
+    if (pb.fits && all_stages_full_resident(pb)) suf_b[static_cast<size_t>(c2)] = std::move(pb);
+  }
+  double best_obj = std::numeric_limits<double>::infinity();
+  for (int c1 = P; c1 <= NL - 2; ++c1) {
+    const PlanOut p_pre = plan_prefix_dp(in, prefix_cards, c1);
+    if (!p_pre.fits || !all_stages_full_resident(p_pre)) break;  // monotonic: more layers on prefix won't fit
+    double pre_max = 0.0;
+    for (const auto& st : p_pre.stages) pre_max = std::max(pre_max, st.dense_ms + st.miss_ms);
+    const double pre_free = min_free_gb(p_pre);
+    for (int c2 = c1 + 1; c2 < NL; ++c2) {
+      if (!suf_b[static_cast<size_t>(c2)].fits) continue;
+      const PlanOut p_mid = plan_tp_ep_range(in, isl_a, c1, c2, false, false);
+      if (!p_mid.fits || !all_stages_full_resident(p_mid)) break;  // monotonic in c2
+      const auto& p_end = suf_b[static_cast<size_t>(c2)];
+      const double sum_ms = p_pre.token_ms + p_mid.token_ms + p_end.token_ms + hop0 + hop1;
+      const double max_ms = std::max({pre_max, p_mid.token_ms, p_end.token_ms});
+      const double m_free = std::min({pre_free, min_free_gb(p_mid), min_free_gb(p_end)});
+      const double hr_pen = (m_free < 0.85 ? (0.85 - m_free) * 40.0 : 0.0);
+      const double obj = 0.65 * max_ms * eff_groups + 0.35 * sum_ms + hr_pen;
+      if (obj < best_obj) {
+        best_obj = obj;
+        best = PlanOut{};
+        best.mode = ParallelMode::Hybrid;
+        best.fits = true;
+        best.token_ms = sum_ms;
+        best.stages = p_pre.stages;
+        best.stages.insert(best.stages.end(), p_mid.stages.begin(), p_mid.stages.end());
+        best.stages.insert(best.stages.end(), p_end.stages.begin(), p_end.stages.end());
+      }
+    }
+  }
+  return best;
+}
+
+bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cur) {
+  const bool c_fits = cand.fits && std::isfinite(cand.token_ms);
+  const bool b_fits = cur.fits && std::isfinite(cur.token_ms);
+  if (c_fits != b_fits) return c_fits;
+  if (!c_fits) return false;
+  const bool c_full = all_stages_full_resident(cand);
+  const bool b_full = all_stages_full_resident(cur);
+  if (c_full != b_full) return c_full;
+  if (!c_full) return cand.token_ms < cur.token_ms;
+  // Both fit 100% in VRAM: compare effective token_ms (0.25 ms bucket), then fewer macro-stages,
+  // then lower max macro-stage latency (better L1 balance), then fewer cards, then exact token_ms.
+  const int64_t c_ms = static_cast<int64_t>(std::llround(cand.token_ms * 4.0));
+  const int64_t b_ms = static_cast<int64_t>(std::llround(cur.token_ms * 4.0));
+  const size_t c_ng = plan_num_groups(cand);
+  const size_t b_ng = plan_num_groups(cur);
+  const int64_t c_mx = static_cast<int64_t>(std::llround(plan_max_group_ms(cand) * 10.0));
+  const int64_t b_mx = static_cast<int64_t>(std::llround(plan_max_group_ms(cur) * 10.0));
+  (void)in;
+  return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), cand.token_ms) <
+         std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), cur.token_ms);
+}
+
+}  // namespace
+
+PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
+                                 bool allow_subset, bool allow_auto_tpep) {
+  PlanOut best;
+  if (in.layers.empty() || pool.empty()) return best;
+
+  // Family 0: Baseline PP plan (exact existing subset/order logic).
+  if (allow_subset && pool.size() == in.cards.size()) {
+    best = select_auto_stage_plan(in);
+  } else if (allow_subset) {
+    PlanIn sub_in = in;
+    sub_in.cards.clear();
+    sub_in.expert_vram_caps_gb.clear();
+    sub_in.expert_ram_caps_gb.clear();
+    for (int ci : pool) {
+      sub_in.cards.push_back(in.cards[static_cast<size_t>(ci)]);
+      if (static_cast<size_t>(ci) < in.expert_vram_caps_gb.size())
+        sub_in.expert_vram_caps_gb.push_back(in.expert_vram_caps_gb[static_cast<size_t>(ci)]);
+      if (static_cast<size_t>(ci) < in.expert_ram_caps_gb.size())
+        sub_in.expert_ram_caps_gb.push_back(in.expert_ram_caps_gb[static_cast<size_t>(ci)]);
+    }
+    best = select_auto_stage_plan(sub_in);
+    for (auto& st : best.stages) st.card = pool[static_cast<size_t>(st.card)];
+  } else {
+    best = plan_split(in, pool);
+    std::vector<int> ord_desc = pool;
+    std::stable_sort(ord_desc.begin(), ord_desc.end(), [&](int a, int b) {
+      if (in.cards[static_cast<size_t>(a)].vram != in.cards[static_cast<size_t>(b)].vram)
+        return in.cards[static_cast<size_t>(a)].vram > in.cards[static_cast<size_t>(b)].vram;
+      return in.cards[static_cast<size_t>(a)].link_gbs > in.cards[static_cast<size_t>(b)].link_gbs;
+    });
+    if (ord_desc != pool) {
+      PlanOut p2 = plan_split(in, ord_desc);
+      if (better_global_plan(in, p2, best)) best = std::move(p2);
+    }
+  }
+
+  ParallelMode req = in.parallel_mode;
+  if (req == ParallelMode::Auto) {
+    if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
+      ParallelMode parsed = ParallelMode::Auto;
+      if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
+    }
+  }
+  if (pool.size() < 2 || req == ParallelMode::Pipeline || (req == ParallelMode::Auto && !allow_auto_tpep)) {
+    return best;
+  }
+  if (req == ParallelMode::TpEp) {
+    return plan_tp_ep(in, pool);
+  }
+
+  auto consider = [&](PlanOut&& cand) {
+    if (!cand.fits || !all_stages_full_resident(cand)) return;
+    if (req == ParallelMode::Hybrid && cand.mode != ParallelMode::Hybrid) return;
+    if (better_global_plan(in, cand, best) || (req == ParallelMode::Hybrid && best.mode != ParallelMode::Hybrid)) {
+      best = std::move(cand);
+    }
+  };
+
+  const auto islands = find_nvlink_islands(in, pool);
+
+  // Family 1: Single-Clique TP+EP (NVLink islands / valid power-of-2 sub-cliques, plus homogeneous fast PCIe K in {2,4}).
+  if (req != ParallelMode::Hybrid) {
+    for (const auto& isl : islands) {
+      const size_t sz = isl.size();
+      for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
+        if (W > sz) continue;
+        if (!allow_subset && W != pool.size()) continue;
+        std::vector<int> sub(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
+        consider(plan_tp_ep(in, sub));
+      }
+    }
+    if (!allow_subset) {
+      if (select_parallel_mode(in, pool) == ParallelMode::TpEp) {
+        consider(plan_tp_ep(in, pool));
+      }
+    } else {
+      // Pure-PCIe fast homogeneous subset K in {4, 2} (only when no NVLink island already covers it).
+      std::vector<int> by_perf = pool;
+      std::stable_sort(by_perf.begin(), by_perf.end(), [&](int a, int b) {
+        const auto& ca = in.cards[static_cast<size_t>(a)];
+        const auto& cb = in.cards[static_cast<size_t>(b)];
+        return std::make_tuple(ca.vram, static_cast<int64_t>(std::llround(ca.link_gbs * 10)),
+                               static_cast<int64_t>(std::llround(ca.speed * 100))) >
+               std::make_tuple(cb.vram, static_cast<int64_t>(std::llround(cb.link_gbs * 10)),
+                               static_cast<int64_t>(std::llround(cb.speed * 100)));
+      });
+      for (size_t K : {size_t{4}, size_t{2}}) {
+        if (by_perf.size() < K) continue;
+        std::vector<int> sub(by_perf.begin(), by_perf.begin() + static_cast<std::ptrdiff_t>(K));
+        if (select_parallel_mode(in, sub) == ParallelMode::TpEp) {
+          consider(plan_tp_ep(in, sub));
+        }
+      }
+    }
+  }
+
+  // Helper: trim an island to largest valid TP+EP world W in {8, 4, 2} (when allow_subset, or exact match).
+  auto valid_worlds_of = [&](const std::vector<int>& isl) {
+    std::vector<std::vector<int>> out;
+    const size_t sz = isl.size();
+    for (size_t W : {size_t{8}, size_t{4}, size_t{2}}) {
+      if (W <= sz) {
+        out.emplace_back(isl.begin(), isl.begin() + static_cast<std::ptrdiff_t>(W));
+        if (!allow_subset) break;
+      }
+    }
+    return out;
+  };
+
+  // Family 2: Multi-Island Chained Dual-TP+EP (I_a [0, cut) -> I_b [cut, NL)).
+  {
+    std::vector<std::pair<std::vector<int>, std::vector<int>>> pairs_to_try;
+    for (size_t a = 0; a < islands.size(); ++a) {
+      for (size_t b = 0; b < islands.size(); ++b) {
+        if (a == b) continue;
+        for (const auto& wa : valid_worlds_of(islands[a])) {
+          for (const auto& wb : valid_worlds_of(islands[b])) {
+            if (!allow_subset && (wa.size() + wb.size() != pool.size())) continue;
+            pairs_to_try.emplace_back(wa, wb);
+          }
+        }
+      }
+    }
+    // Also consider splitting an 8-GPU NVLink island into Dual TP-4 -> TP-4 if helpful.
+    for (const auto& isl : islands) {
+      if (isl.size() == 8 && (allow_subset || pool.size() == 8)) {
+        pairs_to_try.emplace_back(std::vector<int>(isl.begin(), isl.begin() + 4),
+                                  std::vector<int>(isl.begin() + 4, isl.end()));
+      }
+    }
+    for (const auto& [wa, wb] : pairs_to_try) {
+      consider(plan_dual_tpep_pair(in, wa, wb));
+    }
+  }
+
+  auto remaining_excluding = [&](const std::vector<int>& used_cards) {
+    std::vector<int> rem;
+    for (int ci : pool) {
+      if (std::find(used_cards.begin(), used_cards.end(), ci) == used_cards.end()) rem.push_back(ci);
+    }
+    std::stable_sort(rem.begin(), rem.end(), [&](int a, int b) {
+      const auto& ca = in.cards[static_cast<size_t>(a)];
+      const auto& cb = in.cards[static_cast<size_t>(b)];
+      return std::make_tuple(ca.vram, static_cast<int64_t>(std::llround(ca.link_gbs * 10)),
+                             static_cast<int64_t>(std::llround(ca.speed * 100))) >
+             std::make_tuple(cb.vram, static_cast<int64_t>(std::llround(cb.link_gbs * 10)),
+                             static_cast<int64_t>(std::llround(cb.speed * 100)));
+    });
+    return rem;
+  };
+
+  // Family 3: Clique-Aware Hybrid (Heterogeneous PP Prefix + Terminal NVLink TP+EP).
+  for (const auto& isl : islands) {
+    for (const auto& w_isl : valid_worlds_of(isl)) {
+      const auto rem = remaining_excluding(w_isl);
+      if (rem.empty()) continue;
+      if (!allow_subset) {
+        if (rem.size() + w_isl.size() != pool.size()) continue;
+        consider(plan_hybrid_prefix_island(in, rem, w_isl));
+        if (rem.size() >= 2) {
+          std::vector<int> rem_asc = rem;
+          std::reverse(rem_asc.begin(), rem_asc.end());
+          consider(plan_hybrid_prefix_island(in, rem_asc, w_isl));
+        }
+      } else {
+        const size_t max_p = std::min<size_t>(rem.size(), 4);
+        for (size_t p_cnt = 1; p_cnt <= max_p; ++p_cnt) {
+          std::vector<int> p_sub(rem.begin(), rem.begin() + static_cast<std::ptrdiff_t>(p_cnt));
+          consider(plan_hybrid_prefix_island(in, p_sub, w_isl));
+        }
+      }
+    }
+  }
+
+  // Family 4: PP Prefix + Multi-Island Dual-TP+EP (e.g. 1 PCIe + NV2_A + NV2_B, or 1 PCIe + NV4_A + NV4_B).
+  if (islands.size() >= 2) {
+    const size_t lim_i = std::min<size_t>(islands.size(), 3);
+    for (size_t a = 0; a < lim_i; ++a) {
+      for (size_t b = 0; b < lim_i; ++b) {
+        if (a == b) continue;
+        const auto wa_list = valid_worlds_of(islands[a]);
+        const auto wb_list = valid_worlds_of(islands[b]);
+        if (wa_list.empty() || wb_list.empty()) continue;
+        const auto& wa = wa_list.front();
+        const auto& wb = wb_list.front();
+        std::vector<int> used = wa;
+        used.insert(used.end(), wb.begin(), wb.end());
+        const auto rem = remaining_excluding(used);
+        if (rem.empty()) continue;
+        if (!allow_subset) {
+          if (rem.size() + used.size() != pool.size()) continue;
+          consider(plan_hybrid_prefix_dual_tpep(in, rem, wa, wb));
+        } else {
+          const size_t max_p = std::min<size_t>(rem.size(), 2);
+          for (size_t p_cnt = 1; p_cnt <= max_p; ++p_cnt) {
+            std::vector<int> p_sub(rem.begin(), rem.begin() + static_cast<std::ptrdiff_t>(p_cnt));
+            consider(plan_hybrid_prefix_dual_tpep(in, p_sub, wa, wb));
+          }
+        }
+      }
+    }
+  }
+
+  return best;
 }
 
 namespace {
@@ -1641,20 +2292,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   (void)wddm_stage_by_idx;
 #endif
   bool prefer_host_link = false;
-  if (split == "auto" && req_pm == ParallelMode::Hybrid) {
-    if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
-    const int tp_w = (n >= 5) ? 4 : (n - 1);
-    const int n_prefix = n - tp_w;
-    const int per_prefix = std::max(1, mb.hp.n_layer / n);
-    int cur = 0;
-    for (int k = 0; k < n_prefix; ++k) {
-      ranges.emplace_back(cur, cur + per_prefix);
-      cur += per_prefix;
-    }
-    for (int k = n_prefix; k < n; ++k) ranges.emplace_back(cur, mb.hp.n_layer);
-    pc.mode = ParallelMode::Hybrid;
-    pc.tp_stage_begin = n_prefix;
-  } else if (split == "auto") {
+  if (split == "auto") {
     const auto ci_auto = platform::cpu_info();
     auto pkg_of_node = [&](int node) {
       if (node < 0) return -1;
@@ -1821,89 +2459,39 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     if (spec_cfg) measure_spec_ranges(in, mf, mb, pc.base, *spec_cfg);
     const bool is_auto_stages =
         get("stages", "") == "auto" && cpus.empty() && lcpus.empty() && vram.empty() && stage_ram.empty();
-    PlanOut auto_plan;
-    if (is_auto_stages) {
-      auto_plan = select_auto_stage_plan(in);
-      if (auto_plan.fits && !auto_plan.stages.empty()) {
-        chosen_order.clear();
-        for (const auto& st : auto_plan.stages) chosen_order.push_back(st.card);
-      } else {
-        const auto auto_ord = select_auto_stages(in);
-        if (!auto_ord.empty()) chosen_order = auto_ord;
-      }
-    }
     const char* env_auto_tpep = std::getenv("VX_AUTO_TP_EP");
     const bool allow_auto_tpep = (!env_auto_tpep || !*env_auto_tpep) ? true : (std::atoi(env_auto_tpep) != 0);
-    const ParallelMode sel_mode =
-        (req_pm == ParallelMode::Auto && !allow_auto_tpep) ? ParallelMode::Pipeline
-                                                           : select_parallel_mode(in, chosen_order);
-    // Auto-Hybrid for mixed topologies (e.g. 2x PCIe + 4x NVLink when 4x NVLink alone cannot hold the whole model):
-    // Detect an NVLink clique W in {4, 2} with P >= 1 prefix cards and verify full-VRAM Hybrid feasibility.
-    bool auto_hybrid_ok = false;
-    std::vector<int> auto_hybrid_order;
-    std::vector<std::pair<int, int>> auto_hybrid_ranges;
-    int auto_hybrid_tp_begin = -1;
-    if (req_pm == ParallelMode::Auto && allow_auto_tpep && sel_mode == ParallelMode::Pipeline &&
-        chosen_order.size() >= 3) {
-      std::vector<int> nv_clique, pcie_prefix;
-      for (int c_idx : chosen_order) {
-        if (in.cards[static_cast<size_t>(c_idx)].nvlink) nv_clique.push_back(c_idx);
-        else pcie_prefix.push_back(c_idx);
+    std::vector<int> full_pool(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) full_pool[static_cast<size_t>(i)] = i;
+    PlanOut opt_plan = select_optimal_auto_plan(in, full_pool, is_auto_stages, allow_auto_tpep);
+
+    if (req_pm == ParallelMode::Hybrid && (!opt_plan.fits || opt_plan.mode != ParallelMode::Hybrid)) {
+      if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
+      const int tp_w = (n >= 5) ? 4 : (n - 1);
+      const int n_prefix = n - tp_w;
+      const int per_prefix = std::max(1, mb.hp.n_layer / n);
+      int cur = 0;
+      for (int k = 0; k < n_prefix; ++k) {
+        ranges.emplace_back(cur, cur + per_prefix);
+        cur += per_prefix;
       }
-      const size_t W = nv_clique.size(), P = pcie_prefix.size();
-      if (P >= 1 && (W == 4 || W == 2) && min_order_p2p_bi_gbs(in, nv_clique) >= 50.0) {
-        // Verify NVLink clique has homogeneous VRAM and full-VRAM Hybrid fits all layers.
-        uint64_t nv_min = UINT64_MAX, nv_max = 0;
-        for (int c_idx : nv_clique) {
-          nv_min = std::min(nv_min, in.cards[static_cast<size_t>(c_idx)].vram);
-          nv_max = std::max(nv_max, in.cards[static_cast<size_t>(c_idx)].vram);
-        }
-        const int NL = static_cast<int>(in.layers.size());
-        const int per_prefix = std::max(1, NL / static_cast<int>(P + W));
-        const int tp_start = static_cast<int>(P) * per_prefix;
-        if (nv_max > 0 && static_cast<double>(nv_min) >= 0.85 * static_cast<double>(nv_max) && tp_start < NL) {
-          // Check prefix PP stages and terminal TP+EP suffix all fit 100% in VRAM.
-          bool all_fit = true;
-          int cur = 0;
-          for (size_t pi = 0; pi < P && all_fit; ++pi) {
-            double sms = 0.0;
-            const StagePlan pst = stage_cost(in, pcie_prefix[pi], cur, cur + per_prefix, false, &sms, nullptr, true);
-            if (!std::isfinite(sms) || pst.expert_vram < pst.expert_total) all_fit = false;
-            cur += per_prefix;
-          }
-          if (all_fit) {
-            PlanIn suf = in;
-            suf.layers.assign(in.layers.begin() + tp_start, in.layers.end());
-            suf.spec_stage_bytes.clear();
-            const PlanOut tp_suf = plan_tp_ep(suf, nv_clique);
-            if (tp_suf.fits && all_stages_full_resident(tp_suf)) {
-              auto_hybrid_ok = true;
-              auto_hybrid_order = pcie_prefix;
-              auto_hybrid_order.insert(auto_hybrid_order.end(), nv_clique.begin(), nv_clique.end());
-              cur = 0;
-              for (size_t pi = 0; pi < P; ++pi) {
-                auto_hybrid_ranges.emplace_back(cur, cur + per_prefix);
-                cur += per_prefix;
-              }
-              for (size_t wi = 0; wi < W; ++wi) auto_hybrid_ranges.emplace_back(tp_start, NL);
-              auto_hybrid_tp_begin = static_cast<int>(P);
-            }
-          }
-        }
-      }
-    }
-    if (auto_hybrid_ok) {
+      for (int k = n_prefix; k < n; ++k) ranges.emplace_back(cur, mb.hp.n_layer);
       pc.mode = ParallelMode::Hybrid;
-      pc.tp_stage_begin = auto_hybrid_tp_begin;
-      chosen_order = std::move(auto_hybrid_order);
-      ranges = std::move(auto_hybrid_ranges);
-      if (!quiet_preselect) {
-        std::printf("s7 planner (auto hybrid): %d prefix PP + %zu terminal NVLink TP+EP (split at layer %d)\n",
-                    auto_hybrid_tp_begin, chosen_order.size() - static_cast<size_t>(auto_hybrid_tp_begin),
-                    ranges[static_cast<size_t>(auto_hybrid_tp_begin)].first);
+      pc.tp_stage_begin = n_prefix;
+    } else if (opt_plan.fits && opt_plan.mode == ParallelMode::Hybrid) {
+      pc.mode = ParallelMode::Hybrid;
+      chosen_order.clear();
+      ranges.clear();
+      for (const auto& st : opt_plan.stages) {
+        chosen_order.push_back(st.card);
+        ranges.emplace_back(st.layer_begin, st.layer_end);
       }
-    } else if (sel_mode == ParallelMode::TpEp && chosen_order.size() >= 2) {
-      PlanOut tp_p = plan_tp_ep(in, chosen_order);
+      if (!quiet_preselect) {
+        std::printf("s7 planner (auto hybrid): %s\n", opt_plan.describe(in).c_str());
+      }
+    } else if ((req_pm == ParallelMode::TpEp || (opt_plan.fits && opt_plan.mode == ParallelMode::TpEp)) &&
+               (req_pm == ParallelMode::TpEp ? full_pool.size() : opt_plan.stages.size()) >= 2) {
+      PlanOut tp_p = (req_pm == ParallelMode::TpEp) ? plan_tp_ep(in, full_pool) : std::move(opt_plan);
       if (!tp_p.fits) fail("--parallel tp_ep: {}", tp_p.why);
       const char* env_allow_part_tp = std::getenv("VX_ALLOW_PARTIAL_TP_EP");
       const bool allow_part_tp = env_allow_part_tp && *env_allow_part_tp && std::atoi(env_allow_part_tp) != 0;
@@ -1923,14 +2511,15 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         std::printf("s7 planner (tp_ep): %s\n", tp_p.describe(in).c_str());
       }
       chosen_order.clear();
+      ranges.clear();
       for (const auto& st : tp_p.stages) {
         chosen_order.push_back(st.card);
         ranges.emplace_back(st.layer_begin, st.layer_end);
       }
     } else {
     PlanOut p;
-    if (is_auto_stages && auto_plan.fits) {
-      p = std::move(auto_plan);
+    if (is_auto_stages && opt_plan.fits) {
+      p = std::move(opt_plan);
     } else {
       std::vector<int> ord_vram_asc = chosen_order;
       std::stable_sort(ord_vram_asc.begin(), ord_vram_asc.end(), [&](int a, int b) {
@@ -2043,29 +2632,67 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     fail("--parallel tp_ep replicates [0, {}) across all ranks and cannot be combined with explicit --split {}",
          mb.hp.n_layer, split);
   } else if (req_pm == ParallelMode::Hybrid) {
-    if (n < 3) fail("--parallel hybrid requires at least 3 cards (prefix PP + >=2 terminal TP+EP ranks), got {}", n);
-    std::vector<int> bounds{0};
-    {
-      std::stringstream ss(split);
-      std::string tok;
-      while (std::getline(ss, tok, ',')) {
+    if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
+    const size_t at_pos = split.find('@');
+    if (at_pos != std::string::npos) {
+      // Explicit multi-group syntax: "CUT1[,CUT2,...]@G0+G1[+G2...]" (e.g. "24@2+2", "24@4+4", "10,29@1+2+2").
+      const std::string cuts_s = split.substr(0, at_pos);
+      const std::string grps_s = split.substr(at_pos + 1);
+      std::vector<int> bounds{0};
+      for (const auto& tok : split_str(cuts_s, ',')) {
         if (!tok.empty()) bounds.push_back(std::stoi(tok));
       }
+      bounds.push_back(mb.hp.n_layer);
+      std::vector<int> gsizes;
+      int sum_g = 0;
+      bool any_tp = false;
+      for (const auto& tok : split_str(grps_s, '+')) {
+        if (tok.empty()) continue;
+        const int gw = std::stoi(tok);
+        if (gw < 1) fail("--parallel hybrid --split '{}': invalid group size {}", split, gw);
+        if (gw > 1) any_tp = true;
+        gsizes.push_back(gw);
+        sum_g += gw;
+      }
+      if (gsizes.size() < 2 || !any_tp)
+        fail("--parallel hybrid --split '{}': need >= 2 macro-stage groups with at least one TP+EP group (size >= 2)", split);
+      if (sum_g != n)
+        fail("--parallel hybrid --split '{}': group sizes sum to {} != {} cards", split, sum_g, n);
+      if (bounds.size() != gsizes.size() + 1)
+        fail("--parallel hybrid --split '{}': {} layer cuts for {} groups (expected {})",
+             split, bounds.size() - 2, gsizes.size(), gsizes.size() - 1);
+      for (size_t gi = 0; gi < gsizes.size(); ++gi) {
+        const int lb = bounds[gi], le = bounds[gi + 1];
+        if (lb >= le || lb < 0 || le > mb.hp.n_layer)
+          fail("--parallel hybrid --split '{}': invalid layer range [{}, {}) for {} layers", split, lb, le, mb.hp.n_layer);
+        for (int r = 0; r < gsizes[gi]; ++r) ranges.emplace_back(lb, le);
+      }
+      pc.mode = ParallelMode::Hybrid;
+      pc.tp_stage_begin = (gsizes.back() > 1) ? (n - gsizes.back()) : -1;
+    } else {
+      std::vector<int> bounds{0};
+      {
+        std::stringstream ss(split);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+          if (!tok.empty()) bounds.push_back(std::stoi(tok));
+        }
+      }
+      const int n_prefix = static_cast<int>(bounds.size()) - 1;
+      if (n_prefix < 1 || n - n_prefix < 2)
+        fail("--parallel hybrid --split '{}': need 1..{} prefix boundaries (leaves >=2 terminal TP+EP ranks for {} cards)",
+             split, n - 2, n);
+      for (int i = 0; i < n_prefix; ++i) {
+        if (bounds[static_cast<size_t>(i)] >= bounds[static_cast<size_t>(i + 1)] || bounds[static_cast<size_t>(i + 1)] >= mb.hp.n_layer)
+          fail("--parallel hybrid --split '{}': invalid prefix boundary [{}, {}) for {} layers",
+               split, bounds[static_cast<size_t>(i)], bounds[static_cast<size_t>(i + 1)], mb.hp.n_layer);
+        ranges.emplace_back(bounds[static_cast<size_t>(i)], bounds[static_cast<size_t>(i + 1)]);
+      }
+      const int tp_lb = bounds.back();
+      for (int k = n_prefix; k < n; ++k) ranges.emplace_back(tp_lb, mb.hp.n_layer);
+      pc.mode = ParallelMode::Hybrid;
+      pc.tp_stage_begin = n_prefix;
     }
-    const int n_prefix = static_cast<int>(bounds.size()) - 1;
-    if (n_prefix < 1 || n - n_prefix < 2)
-      fail("--parallel hybrid --split '{}': need 1..{} prefix boundaries (leaves >=2 terminal TP+EP ranks for {} cards)",
-           split, n - 2, n);
-    for (int i = 0; i < n_prefix; ++i) {
-      if (bounds[static_cast<size_t>(i)] >= bounds[static_cast<size_t>(i + 1)] || bounds[static_cast<size_t>(i + 1)] >= mb.hp.n_layer)
-        fail("--parallel hybrid --split '{}': invalid prefix boundary [{}, {}) for {} layers",
-             split, bounds[static_cast<size_t>(i)], bounds[static_cast<size_t>(i + 1)], mb.hp.n_layer);
-      ranges.emplace_back(bounds[static_cast<size_t>(i)], bounds[static_cast<size_t>(i + 1)]);
-    }
-    const int tp_lb = bounds.back();
-    for (int k = n_prefix; k < n; ++k) ranges.emplace_back(tp_lb, mb.hp.n_layer);
-    pc.mode = ParallelMode::Hybrid;
-    pc.tp_stage_begin = n_prefix;
   } else {
     ranges = parse_split(split, mb.hp.n_layer, n);
   }
@@ -2077,18 +2704,25 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     s.sim_vram_applied = sim_vram_by_idx[card_idx];
     s.layer_begin = ranges[k].first;
     s.layer_end = ranges[k].second;
-    if (pc.mode == ParallelMode::TpEp && chosen_order.size() > 1) {
-      s.ep_rank = static_cast<int>(k);
-      s.ep_world = static_cast<int>(chosen_order.size());
-    } else if (pc.mode == ParallelMode::Hybrid && static_cast<int>(k) >= pc.tp_stage_begin) {
-      s.ep_rank = static_cast<int>(k) - pc.tp_stage_begin;
-      s.ep_world = static_cast<int>(chosen_order.size()) - pc.tp_stage_begin;
-    }
     if (card_idx < cpus.size()) s.s3_cpus = cpus[card_idx];
     if (card_idx < lcpus.size()) s.load_cpus = int_list(lcpus[card_idx]);
     if (card_idx < vram.size() && !vram[card_idx].empty()) s.expert_vram_gb = std::stod(vram[card_idx]);
     if (!stage_ram.empty()) s.expert_ram_gb = stage_ram[card_idx];
     pc.stages.push_back(s);
+  }
+  {
+    const auto grps = derive_stage_groups(pc.stages);
+    for (const auto& grp : grps) {
+      for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+        pc.stages[k].ep_rank = grp.is_tp_ep() ? static_cast<int>(k - grp.stage_begin) : 0;
+        pc.stages[k].ep_world = grp.is_tp_ep() ? static_cast<int>(grp.world()) : 1;
+      }
+    }
+    if (pc.mode == ParallelMode::Hybrid) {
+      pc.tp_stage_begin = (!grps.empty() && grps.back().is_tp_ep())
+                              ? static_cast<int>(grps.back().stage_begin)
+                              : -1;
+    }
   }
   pc.load_gap_s = std::stod(get("stage-load-gap", "0"));
   pc.stop_gap_s = std::stod(get("stage-stop-gap", "0"));

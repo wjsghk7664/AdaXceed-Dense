@@ -453,6 +453,49 @@ template <> struct DN4<T_Q8_1> {  // q: block 4 g + q (36 B: fp16 d, fp16 s, 32 
     return s;
   }
 };
+template <> struct DN4<T_BF16> {  // 128 BF16 values = 256 B; q in 0..3 = 32 values = 64 B = 16 u32
+  static constexpr int GB = 256, PB = 256, AL = 4, RAW = 16, NC = (PB + 16 - AL + 15) / 16;
+  static __device__ __forceinline__ void load(const uint8_t* grp, int q, uint32_t (&r)[RAW]) {
+    const uint8_t* a = grp + 64 * q;
+#pragma unroll
+    for (int i = 0; i < RAW; ++i) r[i] = lds32(a + 4 * i);
+  }
+  static __device__ __forceinline__ float d(const uint32_t (&)[RAW], int) { return 1.0f; }
+  static __device__ __forceinline__ float dot(const uint32_t (&r)[RAW], int, const float4 (&h)[8]) {
+    float s = 0.f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t w0 = r[2 * m], w1 = r[2 * m + 1];
+      s = fmaf(__uint_as_float(w0 << 16), h[m].x, s);
+      s = fmaf(__uint_as_float(w0 & 0xffff0000u), h[m].y, s);
+      s = fmaf(__uint_as_float(w1 << 16), h[m].z, s);
+      s = fmaf(__uint_as_float(w1 & 0xffff0000u), h[m].w, s);
+    }
+    return s;
+  }
+};
+template <> struct DN4<T_F16> {  // 128 F16 values = 256 B; q in 0..3 = 32 values = 64 B = 16 u32
+  static constexpr int GB = 256, PB = 256, AL = 4, RAW = 16, NC = (PB + 16 - AL + 15) / 16;
+  static __device__ __forceinline__ void load(const uint8_t* grp, int q, uint32_t (&r)[RAW]) {
+    const uint8_t* a = grp + 64 * q;
+#pragma unroll
+    for (int i = 0; i < RAW; ++i) r[i] = lds32(a + 4 * i);
+  }
+  static __device__ __forceinline__ float d(const uint32_t (&)[RAW], int) { return 1.0f; }
+  static __device__ __forceinline__ float dot(const uint32_t (&r)[RAW], int, const float4 (&h)[8]) {
+    float s = 0.f;
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r[2 * m]));
+      const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r[2 * m + 1]));
+      s = fmaf(f0.x, h[m].x, s);
+      s = fmaf(f0.y, h[m].y, s);
+      s = fmaf(f1.x, h[m].z, s);
+      s = fmaf(f1.y, h[m].w, s);
+    }
+    return s;
+  }
+};
 __device__ __forceinline__ float swiglu_hc3(float g, float u) {
   return __fmul_rn(g / (1.0f + __expf(-g)), u);
 }
@@ -553,7 +596,8 @@ __global__ void __launch_bounds__(160) expert_down4_kernel(const WindowHeader* h
 inline bool expert4_down_supported(int type, int H, int ff, int64_t down_row_bytes) {
   if (H <= 0 || ff <= 0 || H % 32 || ff % 128 || ff / 128 > 5 || down_row_bytes % 4) return false;  // one warp per 128-k group, <= 160 threads
   return type == T_IQ4_NL || type == T_Q8_0 || type == T_Q2_0 ||
-         type == T_Q4_0 || type == T_Q4_1 || type == T_Q5_0 || type == T_Q5_1 || type == T_Q8_1;
+         type == T_Q4_0 || type == T_Q4_1 || type == T_Q5_0 || type == T_Q5_1 || type == T_Q8_1 ||
+         type == T_BF16 || type == T_F16;
 }
 template <int F>
 inline int down4_smem(int nw) { return nw * 32 * DN4<F>::NC * 16 + nw * 32 * 4; }
@@ -564,7 +608,7 @@ inline void launch_expert_down4(int type, const exec::WindowHeader* hdr, const u
   const dim3 grid(static_cast<unsigned>(d.H / 32), static_cast<unsigned>(cells));
   switch (type) {
 #define X(T) case T: expert_down4_kernel<T><<<grid, 32 * nw, down4_smem<T>(nw), s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); break;
-    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1)
+    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
 #undef X
     default: vx::fail("launch_expert_down4: no v4 down kernel for ggml type {}", type);
   }
@@ -576,7 +620,7 @@ inline void launch_expert_down4_fused(int type, const exec::WindowHeader* hdr, c
   const dim3 grid(static_cast<unsigned>(d.H / 32), static_cast<unsigned>(cells));
   switch (type) {
 #define X(T) case T: expert_down4_kernel<T, true><<<grid, 32 * nw, down4_smem<T>(nw), s>>>(hdr, cell_ptr, gu_slab, down_row, nullptr, d, out, gate, up, cell_ent); break;
-    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1)
+    X(T_IQ4_NL) X(T_Q8_0) X(T_Q2_0) X(T_Q4_0) X(T_Q4_1) X(T_Q5_0) X(T_Q5_1) X(T_Q8_1) X(T_BF16) X(T_F16)
 #undef X
     default: vx::fail("launch_expert_down4_fused: no v4 down kernel for ggml type {}", type);
   }

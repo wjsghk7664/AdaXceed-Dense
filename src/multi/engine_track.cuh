@@ -3212,6 +3212,8 @@ struct Stage {
   uint32_t* done_ctr = nullptr;        // device [2]
   bool tp_ep = false;
   bool pp_in = false;
+  bool pp_out = false;
+  bool pp_in_host_link = false;
   size_t pp_slot_floats = 0;
   int pp_grid = 16;
   bool tpep_published = false;
@@ -3665,7 +3667,7 @@ bool tp_ep_moe_step(Engine::Impl& e, int l, int R, bool timed, cudaStream_t s, v
     const HcW* next_h = nullptr;
     if (l + 1 < static_cast<int>(e.L.size())) {
       if (l + 1 != e.ple_layer) next_h = &e.L[static_cast<size_t>(l + 1)].hc_attn;
-    } else {
+    } else if (e.le == e.n_model_layers) {
       next_h = &e.hc_out;
     }
     if (next_h && e.hc_q8s_will_run(*next_h)) {
@@ -3732,6 +3734,7 @@ void require_submission(Stage& s) {
   if (s.tp_ep) {
     if (!s.tpep_published) fail("s7: incomplete tp_ep peer links");
     if (s.pp_in && !s.incoming) fail("s7: incomplete hybrid pp->tp_ep incoming link");
+    if (s.pp_out && s.k == s.n - 1 && !s.outgoing) fail("s7: incomplete hybrid tp_ep->next outgoing link");
   } else {
     if ((s.k > 0 && !s.incoming) || (s.k + 1 < s.n && !s.outgoing)) fail("s7: incomplete pipeline links");
   }
@@ -3777,15 +3780,18 @@ void prepare_load(Engine::Impl& e) {
   const int k = o.count("stage") ? std::stoi(o.at("stage")) : 0;
   const bool tp_ep = o.count("mode") && o.at("mode") == "tp_ep";
   const bool pp_in = tp_ep && o.count("pp_in") && std::stoi(o.at("pp_in")) != 0;
+  const bool pp_out = tp_ep && o.count("pp_out") && std::stoi(o.at("pp_out")) != 0;
   const bool opt_host = tp_ep && o.count("host") && std::stoi(o.at("host")) != 0;
   if (n <= 1) return;
   if (k < 0 || k >= n) fail("s7: stage {} of {}", k, n);
   if (tp_ep) {
     if (n > kMaxTpEpPeers) fail("s7: tp_ep world {} exceeds kMaxTpEpPeers {}", n, kMaxTpEpPeers);
-    const bool span_ok = pp_in ? (!e.first_stage && e.lb > 0 && e.le == e.n_model_layers)
-                               : (e.first_stage && e.lb == 0 && e.le == e.n_model_layers);
-    if (!span_ok || (k == n - 1) != e.last_stage)
-      fail("s7: tp_ep rank {} of {} holds invalid layer span [{}, {}) of {} (pp_in={})", k, n, e.lb, e.le, e.n_model_layers, pp_in ? 1 : 0);
+    const bool lb_ok = pp_in ? (!e.first_stage && e.lb > 0) : (e.first_stage && e.lb == 0);
+    const bool le_ok = pp_out ? (e.le < e.n_model_layers && !e.last_stage)
+                              : (e.le == e.n_model_layers && ((k == n - 1) == e.last_stage));
+    if (!lb_ok || !le_ok)
+      fail("s7: tp_ep rank {} of {} holds invalid layer span [{}, {}) of {} (pp_in={} pp_out={})",
+           k, n, e.lb, e.le, e.n_model_layers, pp_in ? 1 : 0, pp_out ? 1 : 0);
   } else {
     if ((k == 0) != e.first_stage || (k == n - 1) != e.last_stage)
       fail("s7: stage {} of {} holds model layers [{}, {}) of {} (first / last stage mismatch)", k, n, e.lb, e.le, e.n_model_layers);
@@ -3802,15 +3808,21 @@ void prepare_load(Engine::Impl& e) {
   s->k = k, s->n = n, s->rows_cap = tp_ep ? std::max(e.rows_cap, 8) : e.rows_cap;
   s->tp_ep = tp_ep;
   s->pp_in = pp_in;
+  s->pp_out = pp_out;
   uint64_t bytes = 0;
   if (tp_ep) {
-    if (pp_in) {
+    if (pp_in || pp_out) {
       s->pp_slot_floats = static_cast<size_t>(e.rows_cap) * static_cast<size_t>(e.D.HCH);
       const size_t pf4 = std::max<size_t>(1, s->pp_slot_floats / 4);
       s->pp_grid = static_cast<int>(std::clamp<size_t>((pf4 + 1023) / 1024, 4, 32));
+    }
+    if (pp_in) {
       s->inview = e.dalloc<Inbox>(1, &bytes);
       s->seen = e.dalloc<uint32_t>(2 * kFlagStride, &bytes);
       s->done_ctr = e.dalloc<uint32_t>(2, &bytes);
+    }
+    if (pp_out && k == n - 1) {
+      s->link = e.dalloc<Link>(1, &bytes);
     }
     s->n_layers = static_cast<int>(e.L.size());
     s->H = e.D.H;
@@ -3948,8 +3960,19 @@ bool step(Step st, StepCtx& c) {
         e.ck();
         return false;  // every TP+EP rank runs its own input copy + embedding
       case Step::Head:
+        if (s->pp_out) {
+          if (s->k == s->n - 1) {
+            s7_send_kernel<<<s->pp_grid, 256, 0, c.st>>>(e.d_hdr, e.hyper, e.D.HCH, s->link, s->stamps_dev);
+            e.ck();
+          } else {
+            s7_stamp_kernel<<<1, 1, 0, c.st>>>(s->stamps_dev, 3);
+            e.ck();
+          }
+          return true;
+        }
         return e.tp_dense_active ? false : (s->k < s->n - 1);  // TP-dense: all ranks run vocab-parallel LM head
       case Step::Output:
+        if (s->pp_out) return true;
         s7_stamp_kernel<<<1, 1, 0, c.st>>>(s->stamps_dev, 3);
         e.ck();
         return s->k < s->n - 1;  // only terminal rank copies head outputs out
@@ -4008,6 +4031,7 @@ void end_window(Engine::Impl& e, const WindowIn&, StepOut&) {
     } else {
       a.busy_us += d(t[0], t[3]);
     }
+    if (s->pp_out && s->k == s->n - 1) a.send_us += d(t[3], t[4]);
     return;
   }
   if (s->stamps[5]) {  // the receive kernel gave up: the window's results are garbage
@@ -4082,8 +4106,13 @@ void link_stages(gpu::Engine& from, gpu::Engine& to, bool host_mailbox) {
   using gpu::s7track::kFlagStride;
   Stage* a = stage_of(from.impl());
   Stage* b = stage_of(to.impl());
-  if (!a || !b || b->k != a->k + 1 || !a->link || !b->inbox) fail("s7: link_stages needs stages K and K+1");
-  if (a->slot_floats != b->slot_floats) fail("s7: stages {} and {} size their windows differently ({} vs {} floats)", a->k, b->k, a->slot_floats, b->slot_floats);
+  const bool a_is_tpep_out = a && a->tp_ep && a->pp_out && a->link;
+  const bool a_is_pp = a && !a->tp_ep && a->link;
+  if ((!a_is_pp && !a_is_tpep_out) || !b || b->tp_ep || !b->inbox)
+    fail("s7: link_stages needs a sender stage (PP or pp_out tp_ep) and receiver PP stage");
+  if (a_is_pp && b->k != a->k + 1) fail("s7: link_stages needs stages K and K+1");
+  const size_t a_floats = a_is_tpep_out ? a->pp_slot_floats : a->slot_floats;
+  if (a_floats != b->slot_floats) fail("s7: stages {} and {} size their windows differently ({} vs {} floats)", a->k, b->k, a_floats, b->slot_floats);
   const bool same_edge_downgrade =
       a->outgoing && a->outgoing == b->incoming && !b->host_link && host_mailbox;
   if ((a->outgoing || b->incoming) && !same_edge_downgrade)
@@ -4166,9 +4195,10 @@ std::string check_link(gpu::Engine& from, gpu::Engine& to) {
     VX_CK(cudaMemset(dst, 0, nf * 4));
     VX_CK(cudaMemcpy(hb, &h, sizeof h, cudaMemcpyHostToDevice));
     b->stamps[5] = 0;
+    const int a_grid = a->tp_ep ? a->pp_grid : a->grid;
     if (from.device() == to.device()) {
       VX_CK(cudaSetDevice(from.device()));
-      s7_send_kernel<<<a->grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
+      s7_send_kernel<<<a_grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
       VX_CK(cudaGetLastError());
       (void)cudaStreamQuery(ea.st);
       s7_recv_kernel<<<b->grid, 256, 0, eb.st>>>(hb, b->inview, dst, eb.D.HCH, b->done_ctr, b->stamps_dev);
@@ -4179,7 +4209,7 @@ std::string check_link(gpu::Engine& from, gpu::Engine& to) {
       VX_CK(cudaGetLastError());
       (void)cudaStreamQuery(eb.st);
       VX_CK(cudaSetDevice(from.device()));
-      s7_send_kernel<<<a->grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
+      s7_send_kernel<<<a_grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
       VX_CK(cudaGetLastError());
       (void)cudaStreamQuery(ea.st);
     }
@@ -4471,9 +4501,11 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
   using gpu::s7track::Inbox;
   using gpu::s7track::Link;
   Stage* a = stage_of(from.impl());
-  if (!a || a->tp_ep || !a->link || dsts.empty())
-    fail("s7: link_pp_to_tpep requires a prefix PP sender stage and >= 1 tp_ep receiver");
+  const bool a_ok = a && a->link && (!a->tp_ep || a->pp_out);
+  if (!a_ok || dsts.empty())
+    fail("s7: link_pp_to_tpep requires a sender stage (PP or pp_out tp_ep) and >= 1 tp_ep receiver");
   if (a->outgoing) fail("s7: rebinding hybrid pp->tp_ep edge is unsupported");
+  const size_t a_floats = a->tp_ep ? a->pp_slot_floats : a->slot_floats;
   std::vector<Stage*> bs;
   bs.reserve(dsts.size());
   for (gpu::Engine* de : dsts) {
@@ -4481,8 +4513,8 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
     if (!b || !b->tp_ep || !b->pp_in || !b->inview || !b->seen || !b->done_ctr)
       fail("s7: link_pp_to_tpep receiver is not a pp_in tp_ep stage");
     if (b->incoming) fail("s7: hybrid receiver already has an incoming link");
-    if (b->pp_slot_floats != a->slot_floats)
-      fail("s7: hybrid slot_floats mismatch sender {} != receiver {}", a->slot_floats, b->pp_slot_floats);
+    if (b->pp_slot_floats != a_floats)
+      fail("s7: hybrid slot_floats mismatch sender {} != receiver {}", a_floats, b->pp_slot_floats);
     bs.push_back(b);
   }
   // 1-to-W broadcast over a single pinned, mapped, portable host mailbox owned by `from`.
@@ -4497,7 +4529,7 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
   }
   a->outgoing = edges.front();
   if (!a->hbox) {
-    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hbox, 2 * a->slot_floats, from.device()));
+    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hbox, 2 * a_floats, from.device()));
     VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hflag, 2 * kFlagStride, from.device()));
   }
   std::memset(a->hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
@@ -4506,7 +4538,7 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
   VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dd), a->hbox, 0));
   VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&df), a->hflag, 0));
   for (int sl = 0; sl < 2; ++sl) {
-    a->h_link.data[sl] = dd + static_cast<size_t>(sl) * a->slot_floats;
+    a->h_link.data[sl] = dd + static_cast<size_t>(sl) * a_floats;
     a->h_link.flag[sl] = df + static_cast<size_t>(sl) * kFlagStride;
   }
   VX_CK(cudaSetDevice(from.device()));
@@ -4519,7 +4551,7 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
       b->h_inview.seen[sl] = b->seen + static_cast<size_t>(sl) * kFlagStride;
     }
     b->h_inview.host = 1u;
-    b->host_link = true;
+    b->pp_in_host_link = true;
     VX_CK(cudaSetDevice(dsts[i]->device()));
     VX_CK(cudaMemset(b->seen, 0, 2 * kFlagStride * sizeof(uint32_t)));
     VX_CK(cudaMemcpy(b->inview, &b->h_inview, sizeof(Inbox), cudaMemcpyHostToDevice));
@@ -4573,7 +4605,8 @@ std::string check_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>&
       (void)cudaStreamQuery(eb.st);
     }
     VX_CK(cudaSetDevice(from.device()));
-    s7_send_kernel<<<a->grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
+    const int a_grid = a->tp_ep ? a->pp_grid : a->grid;
+    s7_send_kernel<<<a_grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
     VX_CK(cudaGetLastError());
     (void)cudaStreamQuery(ea.st);
     VX_CK(cudaStreamSynchronize(ea.st));
@@ -4606,7 +4639,7 @@ std::string check_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>&
 
 void bind_tp_ep_logits(MultiEngine& me, float* s2_logits) {
   using namespace gpu::s7track;
-  if (!me.has_tp_ep()) return;
+  if (!me.has_terminal_tp_ep()) return;
   for (size_t k = me.tp_begin(); k < me.n_stages(); ++k) {
     gpu::Engine& eng = me.stage(k);
     Stage* s = stage_of(eng.impl());
@@ -4619,7 +4652,7 @@ void bind_tp_ep_logits(MultiEngine& me, float* s2_logits) {
 
 void bind_tp_ep_mtp_logits(MultiEngine& me, float* s2_mtp_logits) {
   using namespace gpu::s7track;
-  if (!me.has_tp_ep()) return;
+  if (!me.has_terminal_tp_ep()) return;
   for (size_t k = me.tp_begin(); k < me.n_stages(); ++k) {
     gpu::Engine& eng = me.stage(k);
     Stage* s = stage_of(eng.impl());

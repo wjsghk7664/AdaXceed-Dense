@@ -374,42 +374,68 @@ using namespace vx::kern;
       if (vx_s7_opt_on() && controller_stages.size() > 1) {
         const bool eff_pass0 = pass0 && !side_hit;
         const bool async_p0 = tp_commit_async_on() && eff_pass0 && m_tp_active && is_mtp_controller() && sc.commit_pass0;
-        const bool has_tp = pipeline && pipeline->has_tp_ep();
-        const size_t tb = has_tp ? pipeline->tp_begin() : controller_stages.size();
-        for (size_t k = 0; k < tb; ++k) controller_stages[k]->begin_commit_attached(paths, pend_base_offs);
-        if (has_tp) {
-          pipeline->tp_run([&](size_t k) { controller_stages[k]->begin_commit_attached(paths, pend_base_offs); });
+        const size_t ng = pipeline ? pipeline->n_groups() : 0;
+        if (pipeline && ng > 0) {
+          for (size_t gi = 0; gi < ng; ++gi) {
+            pipeline->group_run(gi, [&](size_t k) { controller_stages[k]->begin_commit_attached(paths, pend_base_offs); });
+          }
           VX_CK(cudaSetDevice(prepared_device));
-        }
-        if (async_p0) {
-          for (size_t k = 0; k < tb; ++k) controller_stages[k]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/true);
-          for (size_t k = tb; k < controller_stages.size(); ++k) controller_stages[k]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/false);
-          VX_CK(cudaSetDevice(prepared_device));
-          std::vector<int> ids;
-          std::vector<int32_t> next;
-          ids.reserve(paths.size());
-          next.reserve(paths.size());
-          for (const auto& p : paths) { ids.push_back(p.base_req); next.push_back(p.next_token); }
-          issue_pass0(ids, next);
-          if (!p0.live) {
-            pipeline->tp_run([&](size_t k) {
-              Impl* stg = controller_stages[k];
-              VX_CK(cudaSetDevice(stg->prepared_device));
-              VX_CK(cudaStreamSynchronize(stg->st));
-            });
+          const auto& tgrp = pipeline->group(ng - 1);
+          if (async_p0 && tgrp.is_tp_ep()) {
+            for (size_t gi = 0; gi + 1 < ng; ++gi) {
+              const auto& grp = pipeline->group(gi);
+              if (grp.is_tp_ep()) {
+                pipeline->group_run(gi, [&](size_t k) {
+                  Impl* stg = controller_stages[k];
+                  VX_CK(cudaSetDevice(stg->prepared_device));
+                  VX_CK(cudaStreamSynchronize(stg->st));
+                });
+                VX_CK(cudaSetDevice(prepared_device));
+                for (size_t k = grp.stage_begin; k < grp.stage_end; ++k)
+                  controller_stages[k]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/false);
+              } else {
+                controller_stages[grp.stage_begin]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/true);
+              }
+            }
+            for (size_t k = tgrp.stage_begin; k < tgrp.stage_end; ++k)
+              controller_stages[k]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/false);
             VX_CK(cudaSetDevice(prepared_device));
+            std::vector<int> ids;
+            std::vector<int32_t> next;
+            ids.reserve(paths.size());
+            next.reserve(paths.size());
+            for (const auto& p : paths) { ids.push_back(p.base_req); next.push_back(p.next_token); }
+            issue_pass0(ids, next);
+            if (!p0.live) {
+              pipeline->group_run(ng - 1, [&](size_t k) {
+                Impl* stg = controller_stages[k];
+                VX_CK(cudaSetDevice(stg->prepared_device));
+                VX_CK(cudaStreamSynchronize(stg->st));
+              });
+              VX_CK(cudaSetDevice(prepared_device));
+            }
+          } else {
+            for (size_t gi = 0; gi < ng; ++gi) {
+              const auto& grp = pipeline->group(gi);
+              const bool is_term = (gi + 1 == ng);
+              if (grp.is_tp_ep()) {
+                pipeline->group_run(gi, [&](size_t k) {
+                  Impl* stg = controller_stages[k];
+                  VX_CK(cudaSetDevice(stg->prepared_device));
+                  VX_CK(cudaStreamSynchronize(stg->st));
+                });
+                VX_CK(cudaSetDevice(prepared_device));
+                for (size_t k = grp.stage_begin; k < grp.stage_end; ++k)
+                  controller_stages[k]->end_commit_attached(paths, is_term ? eff_pass0 : false, /*sync_stream=*/false);
+              } else {
+                controller_stages[grp.stage_begin]->end_commit_attached(paths, is_term ? eff_pass0 : false, /*sync_stream=*/true);
+              }
+            }
           }
         } else {
-          for (size_t k = 0; k < tb; ++k) controller_stages[k]->end_commit_attached(paths, /*pass0=*/false, /*sync_stream=*/true);
-          if (has_tp) {
-            pipeline->tp_run([&](size_t k) {
-              Impl* stg = controller_stages[k];
-              VX_CK(cudaSetDevice(stg->prepared_device));
-              VX_CK(cudaStreamSynchronize(stg->st));
-            });
-            VX_CK(cudaSetDevice(prepared_device));
-            for (size_t k = tb; k < controller_stages.size(); ++k) controller_stages[k]->end_commit_attached(paths, eff_pass0, /*sync_stream=*/false);
-          }
+          for (auto* stage : controller_stages) stage->begin_commit_attached(paths, pend_base_offs);
+          for (size_t k = 0; k < controller_stages.size(); ++k)
+            controller_stages[k]->end_commit_attached(paths, (k + 1 == controller_stages.size()) ? eff_pass0 : false, /*sync_stream=*/true);
         }
       } else {
         for (auto* stage : controller_stages) stage->commit_attached(paths, pass0 && !side_hit);
@@ -457,8 +483,11 @@ using namespace vx::kern;
   bool pw_earlier_offload() const {
     if (!pipeline) return false;
     const size_t n_pre = pw_n_stages() > 0 ? pw_n_stages() - 1 : 0;
-    for (size_t k = 0; k < n_pre && k < controller_stages.size(); ++k)
-      if (controller_stages[k] && controller_stages[k]->s3 && !controller_stages[k]->s3->all_vram_static()) return true;
+    for (size_t k = 0; k < n_pre; ++k) {
+      const auto& grp = pipeline->group(k);
+      for (size_t j = grp.stage_begin; j < grp.stage_end && j < controller_stages.size(); ++j)
+        if (controller_stages[j] && controller_stages[j]->s3 && !controller_stages[j]->s3->all_vram_static()) return true;
+    }
     return false;
   }
   int pw_rolling_mode() const {
@@ -478,9 +507,13 @@ using namespace vx::kern;
   }
   bool pw_all_stages_deep_alloc() const {
     if (!pipeline || controller_stages.empty()) return false;
-    const size_t lim = pipeline->is_hybrid() ? (pw_n_stages() - 1) : controller_stages.size();
-    for (size_t k = 0; k < lim && k < controller_stages.size(); ++k)
-      if (!controller_stages[k] || !controller_stages[k]->pw_deep_alloc()) return false;
+    const size_t ng = pipeline->n_groups();
+    const size_t lim = pipeline->has_terminal_tp_ep() ? (ng > 0 ? ng - 1 : 0) : ng;
+    for (size_t k = 0; k < lim; ++k) {
+      const auto& grp = pipeline->group(k);
+      for (size_t j = grp.stage_begin; j < grp.stage_end && j < controller_stages.size(); ++j)
+        if (!controller_stages[j] || !controller_stages[j]->pw_deep_alloc()) return false;
+    }
     return true;
   }
   int pw_wave_max() const {
@@ -488,8 +521,11 @@ using namespace vx::kern;
     const int n = static_cast<int>(pw_n_stages());
     const size_t n_pre = n > 0 ? static_cast<size_t>(n - 1) : 0;
     int min_snaps = controller_stages.empty() ? 1 : 8;
-    for (size_t k = 0; k < n_pre && k < controller_stages.size(); ++k)
-      if (controller_stages[k]) min_snaps = std::min(min_snaps, controller_stages[k]->pw_nsnaps);
+    for (size_t k = 0; k < n_pre; ++k) {
+      const auto& grp = pipeline->group(k);
+      for (size_t j = grp.stage_begin; j < grp.stage_end && j < controller_stages.size(); ++j)
+        if (controller_stages[j]) min_snaps = std::min(min_snaps, controller_stages[j]->pw_nsnaps);
+    }
     const int hard_max = (n >= 3 && !pw_earlier_offload() && min_snaps >= 2 && pw_all_stages_deep_alloc())
                              ? std::min({n, min_snaps + 1, 8})
                              : std::min(n, 2);
@@ -1225,12 +1261,11 @@ using namespace vx::kern;
   void pw_begin(int wi, size_t k) {
     pw_settle(k, false);  // b4: a doomed successor's undo, deferred until this stage's next window (async on same stream)
     PwWin& w = pw_win[wi];
-    const size_t N = pw_n_stages();
-    if (k + 1 == N && pipeline->is_hybrid()) {
-      const size_t tb = pipeline->tp_begin();
-      const size_t n_phys = pipeline->n_stages();
+    const size_t n_phys = pipeline->n_stages();
+    const auto& grp = pipeline->group(k);
+    if (grp.is_tp_ep()) {
       const int base_req = rq(w.req).base_req;
-      for (size_t j = tb; j < n_phys; ++j) {
+      for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
         gpu::Engine& ej = pipeline->stage(j);
         VX_CK(cudaSetDevice(ej.device()));
         ej.prepare_window(j + 1 < n_phys ? w.ws : w.w, false);
@@ -1238,12 +1273,12 @@ using namespace vx::kern;
           controller_stages[j]->pw_pre_root_take(wi, base_req, w.root_pos, w.root_pos + w.n);
         }
       }
-      pipeline->tp_run([&](size_t j) {
+      pipeline->group_run(k, [&](size_t j) {
         gpu::Engine& ej = pipeline->stage(j);
         VX_CK(cudaSetDevice(ej.device()));
         ej.stage_run(j + 1 < n_phys ? w.ws : w.w, false);
       });
-      pipeline->tp_run([&](size_t j) {
+      pipeline->group_run(k, [&](size_t j) {
         gpu::Engine& ej = pipeline->stage(j);
         VX_CK(cudaSetDevice(ej.device()));
         ej.launch_staged_run();
@@ -1251,42 +1286,43 @@ using namespace vx::kern;
       });
       VX_CK(cudaSetDevice(prepared_device));
       w.begun[k] = 1;
-      w.epoch[k] = pipeline->stage(n_phys - 1).impl().epoch;
+      w.epoch[k] = pipeline->stage(grp.stage_end - 1).impl().epoch;
       return;
     }
-    gpu::Engine& e = pipeline->stage(k);
+    const size_t j = grp.stage_begin;
+    gpu::Engine& e = pipeline->stage(j);
     VX_CK(cudaSetDevice(e.device()));
-    e.prepare_window(k + 1 < N ? w.ws : w.w, false);
-    if (k < controller_stages.size() && controller_stages[k]) {
-      controller_stages[k]->pw_pre_root_take(wi, rq(w.req).base_req, w.root_pos, w.root_pos + w.n);
+    e.prepare_window(j + 1 < n_phys ? w.ws : w.w, false);
+    if (j < controller_stages.size() && controller_stages[j]) {
+      controller_stages[j]->pw_pre_root_take(wi, rq(w.req).base_req, w.root_pos, w.root_pos + w.n);
     }
     VX_CK(cudaSetDevice(e.device()));
-    e.begin_run(k + 1 < N ? w.ws : w.w, false);
-    controller_stages[k]->ple_finish();  // b3: the deferred PLE gather now (serial: end_run's before_sync, right after the begins)
+    e.begin_run(j + 1 < n_phys ? w.ws : w.w, false);
+    controller_stages[j]->ple_finish();  // b3: the deferred PLE gather now (serial: end_run's before_sync, right after the begins)
     w.begun[k] = 1;
     w.epoch[k] = e.impl().epoch;
   }
   void pw_end(int wi, size_t k, gpu::StepOut* out) {
     PwWin& w = pw_win[wi];
     if (!w.begun[k] || w.ended[k]) fail("l1: end of window record {} on stage {} (begun {}, ended {})", wi, k, w.begun[k], w.ended[k]);
-    const size_t N = pw_n_stages();
-    if (k + 1 == N && pipeline->is_hybrid()) {
-      const size_t tb = pipeline->tp_begin();
-      const size_t n_phys = pipeline->n_stages();
-      std::vector<gpu::StepOut> tmps(n_phys - tb);
-      pipeline->tp_run([&](size_t j) {
+    const size_t n_phys = pipeline->n_stages();
+    const auto& grp = pipeline->group(k);
+    if (grp.is_tp_ep()) {
+      std::vector<gpu::StepOut> tmps(grp.world());
+      pipeline->group_run(k, [&](size_t j) {
         gpu::Engine& ej = pipeline->stage(j);
         VX_CK(cudaSetDevice(ej.device()));
-        ej.end_run(j + 1 < n_phys ? w.ws : w.w, (j + 1 == n_phys && out) ? *out : tmps[j - tb], false);
+        ej.end_run(j + 1 < n_phys ? w.ws : w.w, (j + 1 == n_phys && out) ? *out : tmps[j - grp.stage_begin], false);
       });
       VX_CK(cudaSetDevice(prepared_device));
       w.ended[k] = 1;
       return;
     }
-    gpu::Engine& e = pipeline->stage(k);
+    const size_t j = grp.stage_begin;
+    gpu::Engine& e = pipeline->stage(j);
     VX_CK(cudaSetDevice(e.device()));
     gpu::StepOut tmp;
-    e.end_run(k + 1 < N ? w.ws : w.w, out ? *out : tmp, false);
+    e.end_run(j + 1 < n_phys ? w.ws : w.w, out ? *out : tmp, false);
     w.ended[k] = 1;
   }
   void pw_window_init(PwWin& w) {
@@ -1476,18 +1512,24 @@ using namespace vx::kern;
     }
     return yi;
   }
-  // earlier stage k: X ended there; snapshot, X's whole path committed (next token = its successor's root)
+  // earlier macro-stage k: X ended there; snapshot, X's whole path committed (next token = its successor's root)
   void pw_spec_commit(int xi, size_t k, int32_t next) {
     const auto t0 = std::chrono::steady_clock::now();
     PwWin& x = pw_win[xi];
-    Impl* s = controller_stages[k];
+    const auto& grp = pipeline->group(k);
     internal::AcceptedPath p;
     p.base_req = rq(x.req).base_req;
     p.next_token = next;
     for (int j = 0; j < x.n; ++j) p.rows.push_back(j);
-    s->pw_snap_take(xi, p.base_req, x.root_pos, x.root_pos + x.n);
-    s->begin_commit_attached({p});
-    s->end_commit_attached({p}, false, false);
+    pipeline->group_run(k, [&](size_t j) {
+      Impl* s = controller_stages[j];
+      s->pw_snap_take(xi, p.base_req, x.root_pos, x.root_pos + x.n);
+      s->begin_commit_attached({p});
+    });
+    for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+      controller_stages[j]->end_commit_attached({p}, false, false);
+    }
+    VX_CK(cudaSetDevice(prepared_device));
     pw_c.spec_us += pw_us(t0);
     ++pw_c.spec_n;
   }
@@ -1626,13 +1668,16 @@ using namespace vx::kern;
     PwWin& y = pw_win[yi];
     ++pw_c.valid;
     for (size_t k = 0; k + 1 < N; ++k) {  // X's speculative commits were right: they stay
-      Impl* s = controller_stages[k];
-      if (!s->pw_snap_has(xi)) fail("l1: stage {} holds no speculative commit of the window", k);
-      s->pw_snap_drop(xi);
-      s->pw_pre_root_drop(xi);
+      const auto& grp = pipeline->group(k);
+      for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+        Impl* s = controller_stages[j];
+        if (!s->pw_snap_has(xi)) fail("l1: stage {} holds no speculative commit of the window", j);
+        s->pw_snap_drop(xi);
+        s->pw_pre_root_drop(xi);
+      }
     }
     if (controller_stages.back() != this) fail("l1: the controller is not the terminal stage");
-    if (pipeline->is_hybrid()) {
+    if (pipeline->has_terminal_tp_ep()) {
       const size_t tb = pipeline->tp_begin();
       pipeline->tp_run([&](size_t j) {
         controller_stages[j]->pw_pre_root_drop(xi);
@@ -1779,23 +1824,31 @@ using namespace vx::kern;
     return false;
   }
   bool pw_stage_busy(size_t k) const {
-    gpu::Engine& e = pipeline->stage(k);
-    VX_CK(cudaSetDevice(e.device()));
-    return cudaStreamQuery(e.impl().st) == cudaErrorNotReady;
+    const auto& grp = pipeline->group(k);
+    for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+      gpu::Engine& e = pipeline->stage(j);
+      VX_CK(cudaSetDevice(e.device()));
+      if (cudaStreamQuery(e.impl().st) == cudaErrorNotReady) return true;
+    }
+    return false;
   }
   void pw_settle(size_t k, bool sync = true) {
     if (k >= pw_pend.size() || !pw_pend[k].live) return;
     const auto t0 = std::chrono::steady_clock::now();
     PwPend p = pw_pend[k];
-    Impl* s = controller_stages[k];
+    const auto& grp = pipeline->group(k);
     if (p.z >= 0 && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k]) pw_end(p.z, k, nullptr);
-    if (p.restore) {
-      s->pw_snap_restore(p.snap_of);
-      ++pw_c.undo_n;
+    pipeline->group_run(k, [&](size_t j) {
+      Impl* s = controller_stages[j];
+      if (p.restore) s->pw_snap_restore(p.snap_of);
+      s->pw_pre_root_clear();
+      s->begin_commit_attached({p.acc});
+    });
+    if (p.restore) ++pw_c.undo_n;
+    for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+      controller_stages[j]->end_commit_attached({p.acc}, false, sync);
     }
-    s->pw_pre_root_clear();
-    s->begin_commit_attached({p.acc});
-    s->end_commit_attached({p.acc}, false, sync);
+    VX_CK(cudaSetDevice(prepared_device));
     pw_pend[k] = PwPend{};
     if (p.z >= 0 && !pw_in_q(p.z) && !pw_pend_uses(p.z)) pw_win[p.z].live = false;
     pw_c.settle_us += pw_us(t0);
@@ -1807,8 +1860,6 @@ using namespace vx::kern;
   void pw_abort_inflight() {
     if (!pipeline) return;
     const size_t N = pw_n_stages();
-    const size_t n_phys = pipeline->n_stages();
-    const size_t tb = pipeline->is_hybrid() ? pipeline->tp_begin() : (n_phys - 1);
     std::exception_ptr first_err;
     bool had_pw = !pw_q.empty();
     for (const auto& p : pw_pend)
@@ -1844,21 +1895,19 @@ using namespace vx::kern;
         if (!any_begun) continue;
         for (size_t k = 0; k < N; ++k) {
           if (!pw_win[wi].begun[k]) {
-            if (k + 1 == N && pipeline->is_hybrid()) {
-              for (size_t j = tb; j < n_phys; ++j) ++pipeline->stage(j).impl().epoch;
-            } else {
-              ++pipeline->stage(k).impl().epoch;
-            }
+            const auto& grp = pipeline->group(k);
+            for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) ++pipeline->stage(j).impl().epoch;
           }
         }
       }
+      const size_t term_begin = pipeline->group(N - 1).stage_begin;
       for (size_t k = 0; k < controller_stages.size(); ++k) {
         Impl* s = controller_stages[k];
         if (!s) continue;
         try {
           if (root_wi >= 0 && s->pw_pre_root_has(root_wi)) {
             s->pw_pre_root_restore(root_wi);
-          } else if (k + 1 < N && root_wi >= 0 && s->pw_snap_has(root_wi)) {
+          } else if (k < term_begin && root_wi >= 0 && s->pw_snap_has(root_wi)) {
             s->pw_snap_restore(root_wi);
           }
           s->pw_snap_clear();
@@ -1914,12 +1963,12 @@ using namespace vx::kern;
     }();
     const size_t N = pw_n_stages();
     const size_t n_phys = pipeline->n_stages();
-    const size_t tb = pipeline->is_hybrid() ? pipeline->tp_begin() : (n_phys - 1);
     PwWin& x = pw_win[pw_x];
     if (pw_q.size() >= 2) ++pw_c.doom;
     const auto t0 = std::chrono::steady_clock::now();
     pw_mtp_snap.live = false;
-    if (pipeline->is_hybrid()) {
+    if (pipeline->has_terminal_tp_ep()) {
+      const size_t tb = pipeline->tp_begin();
       pipeline->tp_run([&](size_t j) {
         controller_stages[j]->pw_pre_root_clear();
         controller_stages[j]->begin_commit_attached({acc});
@@ -1941,7 +1990,8 @@ using namespace vx::kern;
     if (pw_pend.size() < N) pw_pend.resize(N);
     std::vector<uint8_t> later(N, 0);
     for (size_t k = 0; k + 1 < N; ++k) {
-      Impl* s = controller_stages[k];
+      const auto& grp = pipeline->group(k);
+      Impl* s0 = controller_stages[grp.stage_begin];
       PwPend& p = pw_pend[k];
       if (p.live) fail("l1: stage {} still holds an undo", k);
       p = PwPend{};
@@ -1955,7 +2005,7 @@ using namespace vx::kern;
           zk = wi;
         }
       }
-      if (s->pw_snap_has(pw_x)) {
+      if (s0->pw_snap_has(pw_x)) {
         p.restore = true;
         p.snap_of = pw_x;
         p.z = zk;
@@ -1975,36 +2025,35 @@ using namespace vx::kern;
       if (wi < 0) continue;
       for (size_t k = 0; k < N; ++k) {
         if (!pw_win[wi].begun[k]) {
-          if (k + 1 == N && pipeline->is_hybrid()) {
-            for (size_t j = tb; j < n_phys; ++j) ++pipeline->stage(j).impl().epoch;
-          } else {
-            ++pipeline->stage(k).impl().epoch;
-          }
+          const auto& grp = pipeline->group(k);
+          for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) ++pipeline->stage(j).impl().epoch;
         }
       }
     }
-    // Settle non-deferred earlier stages in parallel with the terminal stage's commit
+    // Settle non-deferred earlier macro-stages in parallel with the terminal stage's commit
     {
       const auto ts0 = std::chrono::steady_clock::now();
       size_t n_settled = 0;
       for (size_t k = 0; k + 1 < N; ++k) {
         if (later[k] || !pw_pend[k].live) continue;
         PwPend& p = pw_pend[k];
-        Impl* s = controller_stages[k];
         if (p.z >= 0 && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k]) pw_end(p.z, k, nullptr);
-        if (p.restore) {
-          s->pw_snap_restore(p.snap_of);
-          ++pw_c.undo_n;
-        }
-        s->pw_pre_root_clear();
-        s->begin_commit_attached({p.acc});
+        pipeline->group_run(k, [&](size_t j) {
+          Impl* s = controller_stages[j];
+          if (p.restore) s->pw_snap_restore(p.snap_of);
+          s->pw_pre_root_clear();
+          s->begin_commit_attached({p.acc});
+        });
+        if (p.restore) ++pw_c.undo_n;
         ++n_settled;
       }
       for (size_t k = 0; k + 1 < N; ++k) {
         if (later[k] || !pw_pend[k].live) continue;
         PwPend p = pw_pend[k];
-        Impl* s = controller_stages[k];
-        s->end_commit_attached({p.acc}, false, !more);
+        const auto& grp = pipeline->group(k);
+        for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+          controller_stages[j]->end_commit_attached({p.acc}, false, !more);
+        }
         pw_pend[k] = PwPend{};
         if (p.z >= 0 && !pw_in_q(p.z) && !pw_pend_uses(p.z)) pw_win[p.z].live = false;
       }
@@ -2016,10 +2065,14 @@ using namespace vx::kern;
     // S3 as the serial commit does, on the stages whose next window starts clean (a deferred one: its next before_launch)
     if (vx_s7_opt_on()) {
       for (size_t k = 0; k < N; ++k) {
-        Impl* stage = controller_stages[k];
-        if (!stage || !stage->E || !stage->s3 || later[k]) continue;
-        if (more && stage->s3->pre_launch()) stage->s3->pre_begin(stage->E->epoch + 1);
-        else stage->s3->flush_deferred();
+        if (later[k]) continue;
+        const auto& grp = pipeline->group(k);
+        for (size_t j = grp.stage_begin; j < grp.stage_end && j < controller_stages.size(); ++j) {
+          Impl* stage = controller_stages[j];
+          if (!stage || !stage->E || !stage->s3) continue;
+          if (more && stage->s3->pre_launch()) stage->s3->pre_begin(stage->E->epoch + 1);
+          else stage->s3->flush_deferred();
+        }
       }
     }
     pw_c.undo_us += pw_us(t0);

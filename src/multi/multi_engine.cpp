@@ -199,12 +199,26 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   try {
   const double t0 = now_s();
   const int n = static_cast<int>(cfg_.stages.size());
-  const bool tp_ep_mode = (cfg_.mode == ParallelMode::TpEp && n > 1);
-  const bool hybrid_mode = (cfg_.mode == ParallelMode::Hybrid && cfg_.tp_stage_begin > 0 &&
-                            cfg_.tp_stage_begin < n && (n - cfg_.tp_stage_begin) > 1);
-  const int tp_b = tp_ep_mode ? 0 : (hybrid_mode ? cfg_.tp_stage_begin : n);
-  const int tp_w = (tp_ep_mode || hybrid_mode) ? (n - tp_b) : 1;
+  groups_ = derive_stage_groups(cfg_.stages);
+  std::vector<size_t> group_of_stage(static_cast<size_t>(n), 0);
+  bool any_tp_ep = false;
+  bool all_tp_ep = !groups_.empty();
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const auto& grp = groups_[gi];
+    if (grp.is_tp_ep()) any_tp_ep = true;
+    else all_tp_ep = false;
+    for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) group_of_stage[k] = gi;
+  }
+  const bool tp_ep_mode = (groups_.size() == 1 && groups_[0].is_tp_ep());
+  const bool hybrid_mode = (groups_.size() > 1 && any_tp_ep);
+  if (cfg_.mode == ParallelMode::TpEp && n > 1 && !tp_ep_mode)
+    fail("s7: tp_ep mode requires all {} ranks to share full model layers [0, {})", n, mb.hp.n_layer);
+  if (hybrid_mode) {
+    cfg_.mode = ParallelMode::Hybrid;
+    cfg_.tp_stage_begin = groups_.back().is_tp_ep() ? static_cast<int>(groups_.back().stage_begin) : -1;
+  }
   std::vector<LayerRange> layer_ranges;
+  layer_ranges.reserve(groups_.size());
   for (int k = 0; k < n; ++k) {
     const auto& stage = cfg_.stages[static_cast<size_t>(k)];
     if (!std::isfinite(stage.expert_ram_gb) ||
@@ -213,20 +227,9 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     if (tp_ep_mode && (stage.layer_begin != 0 || stage.layer_end != mb.hp.n_layer))
       fail("s7: tp_ep rank {} must span full model layers [0, {}), got [{}, {})",
            k, mb.hp.n_layer, stage.layer_begin, stage.layer_end);
-    if (!hybrid_mode || k <= tp_b) layer_ranges.push_back({stage.layer_begin, stage.layer_end});
   }
-  if (hybrid_mode) {
-    const int tp_lb = cfg_.stages[static_cast<size_t>(tp_b)].layer_begin;
-    for (int k = tp_b; k < n; ++k) {
-      const auto& st = cfg_.stages[static_cast<size_t>(k)];
-      if (st.layer_begin != tp_lb || st.layer_end != mb.hp.n_layer)
-        fail("s7: hybrid tp_ep rank {} must span [{}, {}), got [{}, {})",
-             k - tp_b, tp_lb, mb.hp.n_layer, st.layer_begin, st.layer_end);
-    }
-    validate_layer_partition(layer_ranges, mb.hp.n_layer);
-  } else if (!tp_ep_mode) {
-    validate_layer_partition(layer_ranges, mb.hp.n_layer);
-  }
+  for (const auto& grp : groups_) layer_ranges.push_back({grp.layer_begin, grp.layer_end});
+  validate_layer_partition(layer_ranges, mb.hp.n_layer);
   if (n > 1) {
     if (cfg_.base.spec_stage) fail("s7: supply one S2 attachment per stage, not a shared base attachment");
     const bool tree = static_cast<bool>(cfg_.stages.front().spec_stage);
@@ -239,7 +242,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   const auto s3o = cfg_.base.track_opts.count("s3") ? parse_opts(cfg_.base.track_opts.at("s3")) : std::map<std::string, std::string>{};
   // Reject invalid global per-layer top-k rows/stage partitions before any GPU probe or engine allocation.
   const auto topk_it = s3o.find("topk");
-  const auto stage_topk = (tp_ep_mode || topk_it == s3o.end())
+  const auto stage_topk = (all_tp_ep || topk_it == s3o.end())
                               ? std::vector<std::string>{}
                               : remap_layer_topk(read_file(topk_it->second), mb.hp.n_layer, mb.hp.n_expert_used, layer_ranges);
   // the cards as the cached probe sees them (name, VRAM, PCIe link, HBM, clock: the registry's card key per stage)
@@ -313,13 +316,18 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
     }
     if (dev_integrated) integrated_vram_b += vram_b;
-    uint64_t exp_b = 0, dense_b = (k + 1 == n) ? head_dense_b : 0;
+    const auto& grp_k = groups_[group_of_stage[static_cast<size_t>(k)]];
+    const bool is_tp_rank_k = grp_k.is_tp_ep();
+    const uint64_t gw_k = static_cast<uint64_t>(grp_k.world());
+    uint64_t exp_b = 0;
+    uint64_t dense_b = (grp_k.layer_end == mb.hp.n_layer)
+                           ? (is_tp_rank_k ? (head_dense_b + gw_k - 1) / gw_k : head_dense_b)
+                           : 0;
     for (int l = cfg_.stages[k].layer_begin; l < cfg_.stages[k].layer_end; ++l) {
       exp_b += layer_exp_b[static_cast<size_t>(l)];
       dense_b += layer_dense_b[static_cast<size_t>(l)];
     }
-    const bool is_tp_rank_k = tp_ep_mode || (hybrid_mode && k >= tp_b);
-    if (is_tp_rank_k) exp_b = (exp_b + static_cast<uint64_t>(tp_w) - 1) / static_cast<uint64_t>(tp_w);
+    if (is_tp_rank_k) exp_b = (exp_b + gw_k - 1) / gw_k;
     const uint64_t mtp_b = cfg_.stages[k].spec_stage ? cfg_.stages[k].spec_stage->ledger.total_device_bytes : 0;
     const uint64_t fixed_b = dense_b + mtp_b + 750000000ull;
     uint64_t vram_cap_b = vram_b > fixed_b ? vram_b - fixed_b : 0;
@@ -372,21 +380,23 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
     const StageSpec& s = cfg_.stages[k];
+    const size_t gi = group_of_stage[static_cast<size_t>(k)];
+    const StageGroup& grp = groups_[gi];
+    const bool is_tp_rank = grp.is_tp_ep();
+    const bool in_terminal_group = (gi + 1 == groups_.size());
     gpu::Config sc = cfg_.base;
     sc.device = s.device;
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
-    const bool is_tp_rank = tp_ep_mode || (hybrid_mode && k >= tp_b);
     if (is_tp_rank) {
-      sc.ep_rank = (s.ep_world > 1) ? s.ep_rank : (k - tp_b);
-      sc.ep_world = (s.ep_world > 1) ? s.ep_world : tp_w;
+      sc.ep_rank = static_cast<int>(static_cast<size_t>(k) - grp.stage_begin);
+      sc.ep_world = static_cast<int>(grp.world());
       if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s3") == sc.tracks_off.end())
         sc.tracks_off.push_back("s3");
-      if (hybrid_mode) {
-        sc.prefill_allowed = false;
-        if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s4") == sc.tracks_off.end())
-          sc.tracks_off.push_back("s4");
-      }
+    } else if (hybrid_mode) {
+      // Hybrid PP prefix stages use zero deferred S4 reservation so 100% decode expert residency is preserved;
+      // S4 prefill workspace is lazily sized within live free VRAM at the first S4 prefill (same as TP+EP).
+      if (sc.prefill_workspace_bytes < 0) sc.prefill_workspace_bytes = 0;
     }
     // Selection happens before Engine sizes its expert cache. S2 owns allocation and S1's on_load performs
     // the actual pool/stream/header/hyper binding; attaching to an already constructed Decode engine is too late.
@@ -398,7 +408,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       sc.loss_workspace_bytes = ledger.total_device_bytes - ledger.mtp_bytes;
       if (ledger.device != sc.device || ledger.layer_begin != sc.layer_begin || ledger.layer_end != sc.layer_end ||
           ledger.last_stage != (k + 1 == n)) fail("s7: S2 allocation does not match stage {}", k);
-      if (!is_tp_rank && k + 1 < n && (ledger.has_drafter || ledger.mtp_bytes)) fail("s7: only the last stage may own the MTP drafter");
+      if (!(in_terminal_group && is_tp_rank) && k + 1 < n && (ledger.has_drafter || ledger.mtp_bytes))
+        fail("s7: only the terminal stage/group may own the MTP drafter");
     }
     if (s.expert_vram_gb >= 0) sc.expert_vram_gb = s.expert_vram_gb;
     if (s.expert_ram_gb >= 0) sc.expert_ram_gb = s.expert_ram_gb;
@@ -437,13 +448,13 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       tmp_files_.push_back(p);
     }
     if (is_tp_rank) {
-      if (tp_w > 1) {
+      if (grp.world() > 1) {
         bool tp_host = (cfg_.link == "host");
         if (!tp_host && cfg_.link == "auto") {
-          for (int a = tp_b; a < n && !tp_host; ++a)
-            for (int b = tp_b; b < n && !tp_host; ++b) {
-              const int da = cfg_.stages[static_cast<size_t>(a)].device;
-              const int db = cfg_.stages[static_cast<size_t>(b)].device;
+          for (size_t a = grp.stage_begin; a < grp.stage_end && !tp_host; ++a)
+            for (size_t b = grp.stage_begin; b < grp.stage_end && !tp_host; ++b) {
+              const int da = cfg_.stages[a].device;
+              const int db = cfg_.stages[b].device;
               if (da == db) continue;
               int ok = 0, native_atomic = 0;
               if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
@@ -454,9 +465,12 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               }
             }
         }
-        sc.track_opts["s7"] = hybrid_mode
-            ? std::format("mode=tp_ep;stage={};stages={};pp_in=1{}", k - tp_b, tp_w, tp_host ? ";host=1" : "")
-            : std::format("mode=tp_ep;stage={};stages={}{}", k, n, tp_host ? ";host=1" : "");
+        const bool pp_in = (gi > 0);
+        const bool pp_out = (gi + 1 < groups_.size());
+        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}",
+                                          static_cast<size_t>(k) - grp.stage_begin, grp.world(),
+                                          pp_in ? ";pp_in=1" : "", pp_out ? ";pp_out=1" : "",
+                                          tp_host ? ";host=1" : "");
       }
     } else {
       auto so = s3o;
@@ -465,7 +479,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (topk_it != s3o.end()) {
         const auto p = (tmp / std::format("topk_stage{}.txt", k)).string();
         std::ofstream f(p);
-        f << stage_topk[static_cast<size_t>(k)];
+        f << stage_topk[gi];
         f.close();
         if (!f) fail("s7: cannot write stage topk table {}", p);
         so["topk"] = p;
@@ -522,18 +536,18 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
       const char* env_ws_lend = std::getenv("VX_WS_LEND");
       const bool ws_lend_default_on = !env_ws_lend || !*env_ws_lend || std::atoi(env_ws_lend) != 0;
-      if (ws_lend_default_on && sc.prefill_allowed && !so.count("ws_lend") &&
+      if (ws_lend_default_on && !hybrid_mode && sc.prefill_allowed && !so.count("ws_lend") &&
           sc.sel.mode == kern::Mode::Default && !sc.sel.require_batch_invariance) {
         so["ws_lend"] = "1";
       }
       if (!so.empty() || cfg_.base.track_opts.count("s3")) sc.track_opts["s3"] = join_opts(so);
-      if (n > 1) sc.track_opts["s7"] = std::format("stage={};stages={}", k, hybrid_mode ? (tp_b + 1) : n);
+      if (groups_.size() > 1) sc.track_opts["s7"] = std::format("stage={};stages={}", gi, groups_.size());
     }
     stage_configs.push_back(std::move(sc));
   }
-  // S3 owns the effective policy/grade decision. Every multi-stage PP load prepares actual records first;
-  // TP+EP disables S3 and loads each rank's disjoint [ep_lo, ep_hi) expert slice directly.
-  const bool prepare_pipeline = (n > 1 && !tp_ep_mode);
+  // S3 owns the effective policy/grade decision. Every multi-stage PP/mixed load prepares actual records first;
+  // pure TP+EP (single or chained groups with no S3 stages) loads each rank's disjoint [ep_lo, ep_hi) slice directly.
+  const bool prepare_pipeline = (n > 1 && !all_tp_ep);
   bool requires_parent = false, has_identity = false;
   std::vector<offload::loss::StagePlanRecord> stage_plans;
   if (prepare_pipeline) stage_plans.reserve(cfg_.stages.size());
@@ -631,7 +645,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   // the links: the receiver's VRAM through peer access from the sender's card (or the same card), else the host mailbox
   // (pinned host memory both cards map: boards without P2P between them; PipelineConfig::link = "host" forces it)
   if (cfg_.link != "auto" && cfg_.link != "p2p" && cfg_.link != "host") fail("s7: link mode {}: auto, p2p or host", cfg_.link);
-  auto enable_tp_group_links = [&](int begin_idx, int end_idx) {
+  group_tp_ep_host_link_.assign(groups_.size(), false);
+  auto enable_tp_group_links = [&](size_t gi, int begin_idx, int end_idx) {
     std::vector<gpu::Engine*> tp_ptrs;
     tp_ptrs.reserve(static_cast<size_t>(end_idx - begin_idx));
     for (int k = begin_idx; k < end_idx; ++k) tp_ptrs.push_back(st_[static_cast<size_t>(k)].get());
@@ -677,10 +692,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       err = check_tp_ep_links(tp_ptrs);
     }
     if (!err.empty()) fail("s7: tp_ep link check failed: {}", err);
-    tp_ep_host_link_ = host;
+    if (gi < group_tp_ep_host_link_.size()) group_tp_ep_host_link_[gi] = host;
+    tp_ep_host_link_ = tp_ep_host_link_ || host;
   };
-  auto link_pp_pair = [&](int k) {
-    const int a = cfg_.stages[k].device, b = cfg_.stages[k + 1].device;
+  auto link_pp_pair_idx = [&](size_t src_idx, size_t dst_idx) {
+    const int a = cfg_.stages[src_idx].device, b = cfg_.stages[dst_idx].device;
     bool host = false;
     if (a != b) {
       int ok = 0;
@@ -706,37 +722,48 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
         if (e == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
       }
     }
-    link_stages(*st_[k], *st_[k + 1], host);
-    std::string err = check_link(*st_[k], *st_[k + 1]);
+    link_stages(*st_[src_idx], *st_[dst_idx], host);
+    std::string err = check_link(*st_[src_idx], *st_[dst_idx]);
     if (!err.empty() && !host && cfg_.link == "auto") {
       host = true;
-      link_stages(*st_[k], *st_[k + 1], host);
-      err = check_link(*st_[k], *st_[k + 1]);
+      link_stages(*st_[src_idx], *st_[dst_idx], host);
+      err = check_link(*st_[src_idx], *st_[dst_idx]);
     }
     if (!err.empty()) fail("s7: link check failed: {}", err);
   };
-  if (tp_ep_mode) {
-    enable_tp_group_links(0, n);
-  } else if (hybrid_mode) {
-    for (int k = 0; k + 1 < tp_b; ++k) link_pp_pair(k);
-    std::vector<gpu::Engine*> tp_ptrs;
-    for (int k = tp_b; k < n; ++k) tp_ptrs.push_back(st_[static_cast<size_t>(k)].get());
-    link_pp_to_tpep(*st_[static_cast<size_t>(tp_b - 1)], tp_ptrs);
-    enable_tp_group_links(tp_b, n);
-    std::string err = check_pp_to_tpep(*st_[static_cast<size_t>(tp_b - 1)], tp_ptrs);
-    if (!err.empty()) fail("s7: hybrid pp->tp_ep link check failed: {}", err);
-  } else {
-    for (int k = 0; k + 1 < n; ++k) link_pp_pair(k);
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const auto& grp = groups_[gi];
+    if (grp.is_tp_ep()) {
+      enable_tp_group_links(gi, static_cast<int>(grp.stage_begin), static_cast<int>(grp.stage_end));
+    }
   }
-  if ((tp_ep_mode || hybrid_mode) && tp_w > 1) {
-    std::vector<int> devs;
-    devs.reserve(static_cast<size_t>(tp_w));
-    for (int k = tp_b; k < n; ++k) devs.push_back(st_[static_cast<size_t>(k)]->device());
-    tp_pool_ = std::make_unique<TpLaunchPool>(devs, static_cast<size_t>(tp_b));
+  for (size_t gi = 0; gi + 1 < groups_.size(); ++gi) {
+    const size_t src_idx = groups_[gi].stage_end - 1;
+    const auto& next_g = groups_[gi + 1];
+    if (next_g.is_tp_ep()) {
+      std::vector<gpu::Engine*> dsts;
+      dsts.reserve(next_g.world());
+      for (size_t k = next_g.stage_begin; k < next_g.stage_end; ++k) dsts.push_back(st_[k].get());
+      link_pp_to_tpep(*st_[src_idx], dsts);
+      std::string err = check_pp_to_tpep(*st_[src_idx], dsts);
+      if (!err.empty()) fail("s7: inter-group {}->{} link check failed: {}", gi, gi + 1, err);
+    } else {
+      link_pp_pair_idx(src_idx, next_g.stage_begin);
+    }
+  }
+  group_pools_.resize(groups_.size());
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const auto& grp = groups_[gi];
+    if (grp.world() > 1) {
+      std::vector<int> devs;
+      devs.reserve(grp.world());
+      for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) devs.push_back(st_[k]->device());
+      group_pools_[gi] = std::make_unique<TpLaunchPool>(devs, grp.stage_begin);
+    }
   }
   t_load_ = now_s() - t0;
   } catch (...) {
-    tp_pool_.reset();
+    group_pools_.clear();
     const auto original = std::current_exception();
     // Body catch (not a constructor function-try-block): members still exist.
     // Finish/retain every linked peer before automatic unique_ptr destruction.
@@ -774,7 +801,7 @@ void MultiEngine::begin_close() {
 
 void MultiEngine::close() {
   if (closed_) return;
-  tp_pool_.reset();
+  group_pools_.clear();
   begin_close();  // no stage close()/wait until every stage was sealed
   for (auto& stage : st_) stage->close();
   closed_ = true;
@@ -870,13 +897,20 @@ void MultiEngine::close_request(int req) {
   for (auto& e : st_) e->close_request(req);
 }
 int MultiEngine::position(int req) const { return st_.back()->position(req); }
-void MultiEngine::tp_run(const std::function<void(size_t)>& fn) const {
-  if (tp_pool_ && tp_world() > 1) {
-    tp_pool_->run(fn);
+void MultiEngine::group_run(size_t g, const std::function<void(size_t)>& fn) const {
+  const auto& grp = groups_.at(g);
+  if (g < group_pools_.size() && group_pools_[g] && grp.world() > 1) {
+    group_pools_[g]->run(fn);
     return;
   }
-  const size_t tb = has_tp_ep() ? tp_begin() : 0;
-  for (size_t k = tb; k < st_.size(); ++k) fn(k);
+  for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) fn(k);
+}
+void MultiEngine::tp_run(const std::function<void(size_t)>& fn) const {
+  if (has_terminal_tp_ep()) {
+    group_run(groups_.size() - 1, fn);
+    return;
+  }
+  for (size_t k = 0; k < st_.size(); ++k) fn(k);
 }
 
 bool MultiEngine::paged_kv_enabled() const {
@@ -1092,28 +1126,30 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
       }
     }
 
-    const size_t tb = tp_pool_ ? tp_pool_->base_k : n;
-    // Phase 2: stage_run on prefix stages 0..tb-1, then TP+EP ranks tb..n-1 in parallel.
+    // Phase 2: stage_run across macro-stage groups (parallel within each TP+EP group).
     std::vector<uint8_t> staged_flags(n, 0);
     std::exception_ptr stage_err;
-    for (size_t k = 0; k < tb; ++k) {
-      try {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->stage_run(w_for(m, k), timed);
-        staged_flags[k] = 1;
-      } catch (...) {
-        stage_err = std::current_exception();
-        break;
+    for (size_t gi = 0; gi < groups_.size() && !stage_err; ++gi) {
+      const auto& grp = groups_[gi];
+      if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+        group_pools_[gi]->run([&](size_t k) {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->stage_run(w_for(m, k), timed);
+          staged_flags[k] = 1;
+        });
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+          if (group_pools_[gi]->errs[r] && !stage_err) stage_err = group_pools_[gi]->errs[r];
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end && !stage_err; ++k) {
+          try {
+            VX_S7CK(cudaSetDevice(st_[k]->device()));
+            st_[k]->stage_run(w_for(m, k), timed);
+            staged_flags[k] = 1;
+          } catch (...) {
+            stage_err = std::current_exception();
+          }
+        }
       }
-    }
-    if (!stage_err && tp_pool_) {
-      tp_pool_->run([&](size_t k) {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->stage_run(w_for(m, k), timed);
-        staged_flags[k] = 1;
-      });
-      for (size_t r = 0; r < tp_pool_->errs.size(); ++r)
-        if (tp_pool_->errs[r] && !stage_err) stage_err = tp_pool_->errs[r];
     }
     if (stage_err) {
       for (size_t j = 0; j < n; ++j) {
@@ -1129,27 +1165,30 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
     std::vector<std::vector<gpu::Engine::ReqStateSnap>> req_snaps(n);
     for (size_t k = 0; k < n; ++k) req_snaps[k] = st_[k]->snapshot_window_requests(w_for(m, k));
 
-    // Phase 3: launch_staged_run on prefix stages, then simultaneous TP+EP launch.
+    // Phase 3: launch_staged_run across macro-stage groups in order (simultaneous launch inside each TP+EP group).
     std::vector<uint8_t> launched_flags(n, 0);
     std::exception_ptr launch_err;
-    for (size_t k = 0; k < tb; ++k) {
-      try {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->launch_staged_run();
-        launched_flags[k] = 1;
-      } catch (...) {
-        launch_err = std::current_exception();
-        break;
+    for (size_t gi = 0; gi < groups_.size() && !launch_err; ++gi) {
+      const auto& grp = groups_[gi];
+      if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+        group_pools_[gi]->run([&](size_t k) {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->launch_staged_run();
+          launched_flags[k] = 1;
+        });
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+          if (group_pools_[gi]->errs[r] && !launch_err) launch_err = group_pools_[gi]->errs[r];
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end && !launch_err; ++k) {
+          try {
+            VX_S7CK(cudaSetDevice(st_[k]->device()));
+            st_[k]->launch_staged_run();
+            launched_flags[k] = 1;
+          } catch (...) {
+            launch_err = std::current_exception();
+          }
+        }
       }
-    }
-    if (!launch_err && tp_pool_) {
-      tp_pool_->run([&](size_t k) {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->launch_staged_run();
-        launched_flags[k] = 1;
-      });
-      for (size_t r = 0; r < tp_pool_->errs.size(); ++r)
-        if (tp_pool_->errs[r] && !launch_err) launch_err = tp_pool_->errs[r];
     }
     if (launch_err) {
       for (size_t j = 0; j < n; ++j) {
@@ -1164,29 +1203,33 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
       std::rethrow_exception(launch_err);
     }
 
-    // Phase 4: drain end_run across ALL launched stages without breaking early on RequestError.
+    // Phase 4: drain end_run across ALL launched groups without breaking early on RequestError.
     std::exception_ptr first_err;
     std::exception_ptr fatal_err;
-    for (size_t k = 0; k < tb; ++k) {
-      try {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->end_run(w_for(m, k), k + 1 < n ? tmp : outs[m], timed);
-      } catch (...) {
-        const auto cur = std::current_exception();
-        if (!first_err) first_err = cur;
-        if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
-      }
-    }
-    if (tp_pool_) {
-      std::vector<gpu::StepOut> tmps(n > tb ? n - tb : 0);
-      tp_pool_->run([&](size_t k) {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->end_run(w_for(m, k), k + 1 < n ? tmps[k - tb] : outs[m], timed);
-      });
-      for (size_t r = 0; r < tp_pool_->errs.size(); ++r) {
-        if (const auto& cur = tp_pool_->errs[r]) {
-          if (!first_err) first_err = cur;
-          if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+    for (size_t gi = 0; gi < groups_.size(); ++gi) {
+      const auto& grp = groups_[gi];
+      if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+        std::vector<gpu::StepOut> tmps(grp.world());
+        group_pools_[gi]->run([&](size_t k) {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->end_run(w_for(m, k), k + 1 < n ? tmps[k - grp.stage_begin] : outs[m], timed);
+        });
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
+          if (const auto& cur = group_pools_[gi]->errs[r]) {
+            if (!first_err) first_err = cur;
+            if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+          }
+        }
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+          try {
+            VX_S7CK(cudaSetDevice(st_[k]->device()));
+            st_[k]->end_run(w_for(m, k), k + 1 < n ? tmp : outs[m], timed);
+          } catch (...) {
+            const auto cur = std::current_exception();
+            if (!first_err) first_err = cur;
+            if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+          }
         }
       }
     }
@@ -1287,28 +1330,30 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
     std::rethrow_exception(err);
   }
 
-  const size_t tb = tp_pool_ ? tp_pool_->base_k : n;
-  // Phase 2: stage_run on prefix stages 0..tb-1, then TP+EP ranks tb..n-1 in parallel.
+  // Phase 2: stage_run across macro-stage groups (parallel within each TP+EP group).
   std::vector<uint8_t> staged_flags(n, 0);
   std::exception_ptr stage_err;
-  for (size_t k = 0; k < tb; ++k) {
-    try {
-      VX_S7CK(cudaSetDevice(st_[k]->device()));
-      st_[k]->stage_run(w_stage(k), timed);
-      staged_flags[k] = 1;
-    } catch (...) {
-      stage_err = std::current_exception();
-      break;
+  for (size_t gi = 0; gi < groups_.size() && !stage_err; ++gi) {
+    const auto& grp = groups_[gi];
+    if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+      group_pools_[gi]->run([&](size_t k) {
+        VX_S7CK(cudaSetDevice(st_[k]->device()));
+        st_[k]->stage_run(w_stage(k), timed);
+        staged_flags[k] = 1;
+      });
+      for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+        if (group_pools_[gi]->errs[r] && !stage_err) stage_err = group_pools_[gi]->errs[r];
+    } else {
+      for (size_t k = grp.stage_begin; k < grp.stage_end && !stage_err; ++k) {
+        try {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->stage_run(w_stage(k), timed);
+          staged_flags[k] = 1;
+        } catch (...) {
+          stage_err = std::current_exception();
+        }
+      }
     }
-  }
-  if (!stage_err && tp_pool_) {
-    tp_pool_->run([&](size_t k) {
-      VX_S7CK(cudaSetDevice(st_[k]->device()));
-      st_[k]->stage_run(w_stage(k), timed);
-      staged_flags[k] = 1;
-    });
-    for (size_t r = 0; r < tp_pool_->errs.size(); ++r)
-      if (tp_pool_->errs[r] && !stage_err) stage_err = tp_pool_->errs[r];
   }
   if (stage_err) {
     for (size_t j = 0; j < n; ++j) {
@@ -1326,12 +1371,12 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
 
   // Phase 3 + 4: launch_staged_run + drain end_run.
   bool need_s1_logits = false;
-  if (has_tp_ep() && w.kind != gpu::WindowKind::Tree) {
+  if (has_terminal_tp_ep() && w.kind != gpu::WindowKind::Tree) {
     for (const auto& r : w.rows)
       if (r.flags & exec::kRowLogits) { need_s1_logits = true; break; }
   }
   const int s1_R = static_cast<int>(w.rows.size());
-  const bool mat_s1_logits = need_s1_logits && has_tp_ep() && st_[tp_begin()]->s1_logits_deferred(s1_R);
+  const bool mat_s1_logits = need_s1_logits && has_terminal_tp_ep() && st_[tp_begin()]->s1_logits_deferred(s1_R);
 
   const double t0 = now_s();
   std::vector<uint8_t> launched_flags(n, 0);
@@ -1339,16 +1384,16 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
   gpu::StepOut tmp, complete;
   std::exception_ptr first_err;
   std::exception_ptr fatal_err;
-  if (tp_pool_ && tb == 0 && !mat_s1_logits) {
+  if (groups_.size() == 1 && !group_pools_.empty() && group_pools_[0] && !mat_s1_logits) {
     std::vector<gpu::StepOut> tmps(n > 0 ? n - 1 : 0);
-    tp_pool_->run([&](size_t k) {
+    group_pools_[0]->run([&](size_t k) {
       VX_S7CK(cudaSetDevice(st_[k]->device()));
       st_[k]->launch_staged_run();
       launched_flags[k] = 1;
       st_[k]->end_run(w_stage(k), k + 1 < n ? tmps[k] : complete, timed);
     });
-    for (size_t r = 0; r < tp_pool_->errs.size(); ++r) {
-      if (const auto& cur = tp_pool_->errs[r]) {
+    for (size_t r = 0; r < group_pools_[0]->errs.size(); ++r) {
+      if (const auto& cur = group_pools_[0]->errs[r]) {
         if (!launched_flags[r] && !launch_err) launch_err = cur;
         if (!first_err) first_err = cur;
         if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
@@ -1367,25 +1412,29 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
       std::rethrow_exception(launch_err);
     }
   } else {
-    for (size_t k = 0; k < tb; ++k) {
-      try {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->launch_staged_run();
-        launched_flags[k] = 1;
-      } catch (...) {
-        launch_err = std::current_exception();
-        break;
+    for (size_t gi = 0; gi < groups_.size() && !launch_err; ++gi) {
+      const auto& grp = groups_[gi];
+      const bool do_mat = mat_s1_logits && (gi + 1 == groups_.size());
+      if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+        group_pools_[gi]->run([&](size_t k) {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->launch_staged_run();
+          launched_flags[k] = 1;
+          if (do_mat) st_[k]->materialize_s1_logits(s1_R);
+        });
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+          if (group_pools_[gi]->errs[r] && !launch_err) launch_err = group_pools_[gi]->errs[r];
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end && !launch_err; ++k) {
+          try {
+            VX_S7CK(cudaSetDevice(st_[k]->device()));
+            st_[k]->launch_staged_run();
+            launched_flags[k] = 1;
+          } catch (...) {
+            launch_err = std::current_exception();
+          }
+        }
       }
-    }
-    if (!launch_err && tp_pool_) {
-      tp_pool_->run([&](size_t k) {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->launch_staged_run();
-        launched_flags[k] = 1;
-        if (mat_s1_logits) st_[k]->materialize_s1_logits(s1_R);
-      });
-      for (size_t r = 0; r < tp_pool_->errs.size(); ++r)
-        if (tp_pool_->errs[r] && !launch_err) launch_err = tp_pool_->errs[r];
     }
     if (launch_err) {
       for (size_t j = 0; j < n; ++j) {
@@ -1399,26 +1448,30 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
       seal_quietly();
       std::rethrow_exception(launch_err);
     }
-    for (size_t k = 0; k < tb; ++k) {
-      try {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->end_run(w_stage(k), k + 1 < n ? tmp : complete, timed);
-      } catch (...) {
-        const auto cur = std::current_exception();
-        if (!first_err) first_err = cur;
-        if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
-      }
-    }
-    if (tp_pool_) {
-      std::vector<gpu::StepOut> tmps(n > tb ? n - tb : 0);
-      tp_pool_->run([&](size_t k) {
-        VX_S7CK(cudaSetDevice(st_[k]->device()));
-        st_[k]->end_run(w_stage(k), k + 1 < n ? tmps[k - tb] : complete, timed);
-      });
-      for (size_t r = 0; r < tp_pool_->errs.size(); ++r) {
-        if (const auto& cur = tp_pool_->errs[r]) {
-          if (!first_err) first_err = cur;
-          if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+    for (size_t gi = 0; gi < groups_.size(); ++gi) {
+      const auto& grp = groups_[gi];
+      if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
+        std::vector<gpu::StepOut> tmps(grp.world());
+        group_pools_[gi]->run([&](size_t k) {
+          VX_S7CK(cudaSetDevice(st_[k]->device()));
+          st_[k]->end_run(w_stage(k), k + 1 < n ? tmps[k - grp.stage_begin] : complete, timed);
+        });
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
+          if (const auto& cur = group_pools_[gi]->errs[r]) {
+            if (!first_err) first_err = cur;
+            if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+          }
+        }
+      } else {
+        for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+          try {
+            VX_S7CK(cudaSetDevice(st_[k]->device()));
+            st_[k]->end_run(w_stage(k), k + 1 < n ? tmp : complete, timed);
+          } catch (...) {
+            const auto cur = std::current_exception();
+            if (!first_err) first_err = cur;
+            if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
+          }
         }
       }
     }
@@ -1448,35 +1501,47 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
 
 std::string MultiEngine::load_report() const {
   std::string s;
-  for (size_t k = 0; k < st_.size(); ++k) {
-    const StageSpec& sp = cfg_.stages[k];
-    char bus[32] = {};
-    if (cudaDeviceGetPCIBusId(bus, sizeof bus, sp.device) != cudaSuccess) bus[0] = 0;
-    if (is_tp_ep() || (is_hybrid() && k >= tp_begin())) {
-      s += std::format("== {}tp_ep rank {} of {}: device {} (PCI {}), model layers [{}, {}){}, MoE all-reduce over {}\n",
-                       is_hybrid() ? "hybrid " : "", k - tp_begin(), tp_world(), sp.device, bus, sp.layer_begin, sp.layer_end,
-                       sp.s3_cpus.empty() ? "" : std::format(", S3 CPU lane {}", sp.s3_cpus),
-                       cfg_.link == "host" ? "host mailbox" : "P2P");
-    } else {
-      const char* in = k == 0 ? "" : host_link(*st_[k]) ? ", input over the host mailbox" : sp.device == cfg_.stages[k - 1].device ? ", input on the same card" : ", input over P2P";
-      s += std::format("== stage {} of {}: device {} (PCI {}), model layers [{}, {}){}{}\n", k, st_.size(), sp.device, bus, sp.layer_begin,
-                       sp.layer_end, sp.s3_cpus.empty() ? "" : std::format(", S3 CPU lane {}", sp.s3_cpus), in);
-    }
-    VX_S7CK(cudaSetDevice(sp.device));
-    s += st_[k]->load_report();
-    const auto& attached = sp.spec_stage ? sp.spec_stage : cfg_.base.spec_stage;
-    if (attached) {
-      const auto& a = attached->ledger;
-      s += std::format("s7 S2 allocation before expert placement: {} bytes (window {}, activations {}, local scratch {}, MTP {}, sampler {})\n",
-                       a.total_device_bytes, a.window_bytes, a.activation_bytes, a.local_scratch_bytes, a.mtp_bytes, a.sampler_bytes);
+  for (size_t gi = 0; gi < groups_.size(); ++gi) {
+    const auto& grp = groups_[gi];
+    for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+      const StageSpec& sp = cfg_.stages[k];
+      char bus[32] = {};
+      if (cudaDeviceGetPCIBusId(bus, sizeof bus, sp.device) != cudaSuccess) bus[0] = 0;
+      if (grp.is_tp_ep()) {
+        s += std::format("== {}tp_ep group {}/{} rank {}/{}: device {} (PCI {}), model layers [{}, {}){}, MoE all-reduce over {}\n",
+                         is_hybrid() ? "hybrid " : "", gi, groups_.size(), k - grp.stage_begin, grp.world(),
+                         sp.device, bus, sp.layer_begin, sp.layer_end,
+                         sp.s3_cpus.empty() ? "" : std::format(", S3 CPU lane {}", sp.s3_cpus),
+                         host_link(*st_[k]) ? "host mailbox" : "P2P");
+      } else {
+        const char* in = gi == 0 ? "" : host_link(*st_[k]) ? ", input over the host mailbox" : sp.device == cfg_.stages[k - 1].device ? ", input on the same card" : ", input over P2P";
+        s += std::format("== stage {} of {}: device {} (PCI {}), model layers [{}, {}){}{}\n", k, st_.size(), sp.device, bus, sp.layer_begin,
+                         sp.layer_end, sp.s3_cpus.empty() ? "" : std::format(", S3 CPU lane {}", sp.s3_cpus), in);
+      }
+      VX_S7CK(cudaSetDevice(sp.device));
+      s += st_[k]->load_report();
+      const auto& attached = sp.spec_stage ? sp.spec_stage : cfg_.base.spec_stage;
+      if (attached) {
+        const auto& a = attached->ledger;
+        s += std::format("s7 S2 allocation before expert placement: {} bytes (window {}, activations {}, local scratch {}, MTP {}, sampler {})\n",
+                         a.total_device_bytes, a.window_bytes, a.activation_bytes, a.local_scratch_bytes, a.mtp_bytes, a.sampler_bytes);
+      }
     }
   }
   if (is_tp_ep()) {
     s += std::format("tp_ep: {} rank(s), links checked (all-to-all MoE all-reduce), load {:.1f} s\n",
                      st_.size(), t_load_);
   } else if (is_hybrid()) {
-    s += std::format("hybrid: {} prefix PP stage(s) + terminal TP-EP-{} ({} cards total), links checked, load {:.1f} s\n",
-                     tp_begin(), tp_world(), st_.size(), t_load_);
+    std::string chain;
+    for (size_t gi = 0; gi < groups_.size(); ++gi) {
+      if (gi > 0) chain += " -> ";
+      const auto& g = groups_[gi];
+      chain += g.is_tp_ep()
+                   ? std::format("TP-EP-{}[{},{})", g.world(), g.layer_begin, g.layer_end)
+                   : std::format("PP[{},{})", g.layer_begin, g.layer_end);
+    }
+    s += std::format("hybrid: {} ({} cards total), links checked, load {:.1f} s\n",
+                     chain, st_.size(), t_load_);
   } else {
     s += std::format("pipeline: {} stage(s), links checked (pattern through every inbox slot), load {:.1f} s\n",
                      st_.size(), t_load_);
@@ -1489,45 +1554,39 @@ std::string MultiEngine::io_report() const {
   return "";
 }
 std::vector<gpu::LayerTime> MultiEngine::layer_times() const {
-  if (is_tp_ep()) return st_.back()->layer_times();
   std::vector<gpu::LayerTime> v;
-  const size_t lim = is_hybrid() ? tp_begin() : st_.size();
-  for (size_t k = 0; k < lim; ++k) {
-    const auto t = st_[k]->layer_times();
-    v.insert(v.end(), t.begin(), t.end());
-  }
-  if (is_hybrid()) {
-    const auto t = st_.back()->layer_times();
+  for (const auto& grp : groups_) {
+    const auto t = st_[grp.stage_end - 1]->layer_times();
     v.insert(v.end(), t.begin(), t.end());
   }
   return v;
 }
 std::vector<gpu::Counters> MultiEngine::counters() const {
   std::vector<gpu::Counters> v;
-  const size_t lim = has_tp_ep() ? tp_begin() : st_.size();
-  for (size_t k = 0; k < lim; ++k) {
-    VX_S7CK(cudaSetDevice(st_[k]->device()));
-    const auto c = st_[k]->counters();
-    v.insert(v.end(), c.begin(), c.end());
-  }
-  if (has_tp_ep()) {
-    std::vector<gpu::Counters> agg;
-    for (size_t k = tp_begin(); k < st_.size(); ++k) {
-      VX_S7CK(cudaSetDevice(st_[k]->device()));
-      const auto c = st_[k]->counters();
-      if (agg.empty()) {
-        agg = c;
-      } else {
-        const size_t m = std::min(agg.size(), c.size());
-        for (size_t i = 0; i < m; ++i) {
-          agg[i].cells += c[i].cells;
-          agg[i].misses += c[i].misses;
-          agg[i].miss_bytes += c[i].miss_bytes;
-          agg[i].windows = std::max(agg[i].windows, c[i].windows);
+  for (const auto& grp : groups_) {
+    if (!grp.is_tp_ep()) {
+      VX_S7CK(cudaSetDevice(st_[grp.stage_begin]->device()));
+      const auto c = st_[grp.stage_begin]->counters();
+      v.insert(v.end(), c.begin(), c.end());
+    } else {
+      std::vector<gpu::Counters> agg;
+      for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
+        VX_S7CK(cudaSetDevice(st_[k]->device()));
+        const auto c = st_[k]->counters();
+        if (agg.empty()) {
+          agg = c;
+        } else {
+          const size_t m = std::min(agg.size(), c.size());
+          for (size_t i = 0; i < m; ++i) {
+            agg[i].cells += c[i].cells;
+            agg[i].misses += c[i].misses;
+            agg[i].miss_bytes += c[i].miss_bytes;
+            agg[i].windows = std::max(agg[i].windows, c[i].windows);
+          }
         }
       }
+      v.insert(v.end(), agg.begin(), agg.end());
     }
-    v.insert(v.end(), agg.begin(), agg.end());
   }
   return v;
 }
