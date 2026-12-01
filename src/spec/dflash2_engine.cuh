@@ -472,6 +472,19 @@ struct D2DraftCtrl {
   int32_t t1_token; // -1 for vanilla DFlash2; >= 0 for DMTP Native-MTP T1 in slot 1
 };
 
+static constexpr int kMaxBatchReqs = 8;
+static constexpr int kMaxBatchRows = 64;
+
+struct D2BatchCtrl {
+  int32_t n_batch;
+  int32_t B;
+  int32_t slot[kMaxBatchReqs];
+  int32_t anchor[kMaxBatchReqs];
+  int32_t start_pos[kMaxBatchReqs];
+  int32_t ctx_len[kMaxBatchReqs];
+  int32_t t1_token[kMaxBatchReqs];
+};
+
 __global__ void d2_set_blk_tokens_kernel(const D2DraftCtrl* __restrict__ ctrl, int B, int32_t mask_tok,
                                          int32_t* __restrict__ out_toks) {
   const int i = static_cast<int>(threadIdx.x);
@@ -479,6 +492,320 @@ __global__ void d2_set_blk_tokens_kernel(const D2DraftCtrl* __restrict__ ctrl, i
     if (i == 0) out_toks[i] = ctrl->anchor;
     else if (i == 1 && ctrl->t1_token >= 0) out_toks[i] = ctrl->t1_token;
     else out_toks[i] = mask_tok;
+  }
+}
+
+__global__ void d2_set_blk_tokens_batch_kernel(const D2BatchCtrl* __restrict__ ctrl, int32_t mask_tok,
+                                               int32_t* __restrict__ out_toks) {
+  const int b = static_cast<int>(blockIdx.x);
+  const int i = static_cast<int>(threadIdx.x);
+  const int B = ctrl->B;
+  if (b >= ctrl->n_batch || i >= B) return;
+  int32_t tok = mask_tok;
+  if (i == 0) tok = ctrl->anchor[b];
+  else if (i == 1 && ctrl->t1_token[b] >= 0) tok = ctrl->t1_token[b];
+  out_toks[b * B + i] = tok;
+}
+
+__global__ void d2_dmtp_t1_norm_concat_batch_kernel(const float* __restrict__ hidden_all,
+                                                    const float* __restrict__ mtp_hid_slots,
+                                                    const float* __restrict__ norm1,
+                                                    const float* __restrict__ norm2,
+                                                    const D2BatchCtrl* __restrict__ ctrl,
+                                                    int H, float eps,
+                                                    __half* __restrict__ out_cat_f16) {
+  __shared__ float smem[32];
+  const int part = static_cast<int>(blockIdx.x); // 0 = E(T1), 1 = h_MTP
+  const int b = static_cast<int>(blockIdx.y);
+  if (part >= 2 || b >= ctrl->n_batch) return;
+  const int B = ctrl->B;
+  const int slot = ctrl->slot[b];
+  const float* x = (part == 0) ? (hidden_all + static_cast<int64_t>(b * B + 1) * H)
+                               : (mtp_hid_slots + static_cast<int64_t>(slot) * H);
+  const float* w = (part == 0) ? norm1 : norm2;
+  __half* dst = out_cat_f16 + static_cast<int64_t>(b * 2 + part) * H;
+  float ss = 0.0f;
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    const float v = x[i];
+    ss = fmaf(v, v, ss);
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) smem[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    float s = (lane < nwarps) ? smem[lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) smem[0] = rsqrtf(s / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float inv = smem[0];
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    dst[i] = __float2half_rn(x[i] * inv * w[i]);
+  }
+}
+
+__global__ void d2_dmtp_t1_add_residual_batch_kernel(float* __restrict__ hidden_all,
+                                                     const float* __restrict__ delta_all,
+                                                     int n_batch, int B, int H) {
+  const int b = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (b < n_batch && i < H) {
+    hidden_all[static_cast<int64_t>(b * B + 1) * H + i] += delta_all[static_cast<int64_t>(b) * H + i];
+  }
+}
+
+__global__ void d2_gdcc_batch_kernel(const float* __restrict__ x, const float* __restrict__ dyn,
+                                     const float* __restrict__ base, int total_rows, int B, int H, int groups, int stage,
+                                     __half* __restrict__ out_f16, float* __restrict__ residual_io) {
+  const int row = static_cast<int>(blockIdx.y);
+  const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (row >= total_rows || c >= H) return;
+  const int t_local = row % B;
+  const int g = c >> 4;
+  const float* dt = dyn + static_cast<int64_t>(row) * (4 * groups) + stage * (2 * groups);
+  const float* bs = base + static_cast<int64_t>(stage) * (2 * H);
+  const float k0 = bs[c] + dt[g];
+  float acc = k0 * x[static_cast<int64_t>(row) * H + c];
+  if (t_local > 0) {
+    const float k1 = bs[H + c] + dt[groups + g];
+    acc = fmaf(k1, x[static_cast<int64_t>(row - 1) * H + c], acc);
+  }
+  if (out_f16) out_f16[static_cast<int64_t>(row) * H + c] = __float2half_rn(acc);
+  if (residual_io) residual_io[static_cast<int64_t>(row) * H + c] += acc;
+}
+
+__global__ void d2_qkv_prep_f16_batch_kernel(const __half* __restrict__ qkv_f16, int row_stride,
+                                             const float* __restrict__ q_norm_w,
+                                             const float* __restrict__ k_norm_w,
+                                             const D2BatchCtrl* __restrict__ ctrl,
+                                             int total_rows, int B, float eps,
+                                             __half* __restrict__ q_out,
+                                             __half* __restrict__ k_out,
+                                             __half* __restrict__ v_out) {
+  __shared__ float s_x[128];
+  __shared__ float s_warp[4];
+  const int h = static_cast<int>(blockIdx.x); // 0..47
+  const int row = static_cast<int>(blockIdx.y); // 0..total_rows-1
+  const int tid = static_cast<int>(threadIdx.x); // 0..127
+  if (h >= 48 || row >= total_rows || tid >= 128) return;
+
+  if (h >= 40) {
+    const int hv = h - 40;
+    v_out[(static_cast<int64_t>(row) * 8 + hv) * 128 + tid] =
+        qkv_f16[static_cast<int64_t>(row) * row_stride + 5120 + hv * 128 + tid];
+    return;
+  }
+
+  const bool is_q = (h < 32);
+  const int col_off = is_q ? (h * 128) : (4096 + (h - 32) * 128);
+  const float* norm_w = is_q ? q_norm_w : k_norm_w;
+  const float v = __half2float(qkv_f16[static_cast<int64_t>(row) * row_stride + col_off + tid]);
+  s_x[tid] = v;
+  float ss = v * v;
+  const int lane = tid & 31, warp = tid >> 5;
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) s_warp[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 4) ? s_warp[lane] : 0.0f;
+    for (int off = 2; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+    if (lane == 0) s_warp[0] = rsqrtf(tot / 128.0f + eps);
+  }
+  __syncthreads();
+  const float rr = s_warp[0];
+  s_x[tid] = v * rr * norm_w[tid];
+  __syncthreads();
+
+  const int b = row / B;
+  const int t_local = row - b * B;
+  const int pos = ctrl->start_pos[b] + t_local;
+  const int j = tid & 63;
+  const float inv_freq = exp2f(static_cast<float>(-2 * j) * 0.10381025296523007f);
+  const float ang = static_cast<float>(pos) * inv_freq;
+  float s, c;
+  __sincosf(ang, &s, &c);
+  const float x0 = s_x[j];
+  const float x1 = s_x[j + 64];
+  const float y = (tid < 64) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+  if (is_q) {
+    q_out[(static_cast<int64_t>(row) * 32 + h) * 128 + tid] = __float2half_rn(y);
+  } else {
+    k_out[(static_cast<int64_t>(row) * 8 + (h - 32)) * 128 + tid] = __float2half_rn(y);
+  }
+}
+
+// Multi-slot Batched Sliding-Window GQA Attention:
+// Grid = dim3(B, 8 KV heads, n_batch) so all B tokens of (b, hkv) dispatch together and share V100 L2 cache!
+__global__ void d2_gqa_attn_batch_kernel(const __half* __restrict__ q_all,        // [n_batch * B, 32, 128]
+                                         const __half* __restrict__ k_cache_pool, // [kv_slots, max_ctx, 8, 128]
+                                         const __half* __restrict__ v_cache_pool, // [kv_slots, max_ctx, 8, 128]
+                                         int64_t kv_slot_stride,
+                                         const __half* __restrict__ k_noise,      // [n_batch * B, 8, 128]
+                                         const __half* __restrict__ v_noise,      // [n_batch * B, 8, 128]
+                                         const D2BatchCtrl* __restrict__ ctrl,
+                                         int B, int sliding_window,
+                                         __half* __restrict__ out_all) {          // [n_batch * B, 32, 128]
+  __shared__ float s_q[4][128];
+  __shared__ float s_m[8];
+  __shared__ float s_l[8];
+  __shared__ float s_o[8][128];
+
+  const int t = static_cast<int>(blockIdx.x);   // 0..B-1
+  const int hkv = static_cast<int>(blockIdx.y); // 0..7
+  const int b = static_cast<int>(blockIdx.z);   // 0..n_batch-1
+  const int tid = static_cast<int>(threadIdx.x);// 0..255
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  if (t >= B || hkv >= 8 || b >= ctrl->n_batch) return;
+
+  const int row = b * B + t;
+  const int slot = ctrl->slot[b];
+  const int ctx_len = ctrl->ctx_len[b];
+  const int start_pos = ctrl->start_pos[b];
+  const __half* k_cache = k_cache_pool + static_cast<int64_t>(slot) * kv_slot_stride;
+  const __half* v_cache = v_cache_pool + static_cast<int64_t>(slot) * kv_slot_stride;
+  const __half* k_noise_b = k_noise + static_cast<int64_t>(b * B) * 8 * 128;
+  const __half* v_noise_b = v_noise + static_cast<int64_t>(b * B) * 8 * 128;
+
+  const int hq_base = hkv * 4;
+#pragma unroll
+  for (int idx = tid; idx < 512; idx += 256) {
+    const int g = idx >> 7;
+    const int d = idx & 127;
+    s_q[g][d] = __half2float(q_all[(static_cast<int64_t>(row) * 32 + hq_base + g) * 128 + d]);
+  }
+  __syncthreads();
+
+  const int q_pos = start_pos + t;
+  const int k_lo = max(0, q_pos - (sliding_window - 1));
+  const int k_ctx_hi = min(ctx_len, q_pos + sliding_window);
+  const int n_ctx = max(0, k_ctx_hi - k_lo);
+  const int total_k = n_ctx + B;
+
+  const float scale = 0.08838834764831845f;
+  const int c4 = lane * 4;
+  float qv[4][4];
+  float ov[4][4];
+  float mi[4];
+  float li[4];
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    qv[g][0] = s_q[g][c4 + 0];
+    qv[g][1] = s_q[g][c4 + 1];
+    qv[g][2] = s_q[g][c4 + 2];
+    qv[g][3] = s_q[g][c4 + 3];
+    ov[g][0] = 0.f; ov[g][1] = 0.f; ov[g][2] = 0.f; ov[g][3] = 0.f;
+    mi[g] = -1e30f;
+    li[g] = 0.f;
+  }
+
+  for (int idx = warp; idx < total_k; idx += 8) {
+    const __half* kp;
+    const __half* vp;
+    if (idx < n_ctx) {
+      const int kpos = k_lo + idx;
+      const int64_t off = (static_cast<int64_t>(kpos) * 8 + hkv) * 128;
+      kp = k_cache + off;
+      vp = v_cache + off;
+    } else {
+      const int u = idx - n_ctx;
+      const int64_t off = (static_cast<int64_t>(u) * 8 + hkv) * 128;
+      kp = k_noise_b + off;
+      vp = v_noise_b + off;
+    }
+    const uint2 kpack = *reinterpret_cast<const uint2*>(kp + c4);
+    const float2 kf0 = __half22float2(*reinterpret_cast<const __half2*>(&kpack.x));
+    const float2 kf1 = __half22float2(*reinterpret_cast<const __half2*>(&kpack.y));
+    const uint2 vpack = *reinterpret_cast<const uint2*>(vp + c4);
+    const float2 vf0 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.x));
+    const float2 vf1 = __half22float2(*reinterpret_cast<const __half2*>(&vpack.y));
+
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+      float dot = qv[g][0] * kf0.x + qv[g][1] * kf0.y + qv[g][2] * kf1.x + qv[g][3] * kf1.y;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+      const float sc = dot * scale;
+      const float m_new = fmaxf(mi[g], sc);
+      const float a = (li[g] > 0.f) ? __expf(mi[g] - m_new) : 0.f;
+      const float bv = __expf(sc - m_new);
+      ov[g][0] = fmaf(ov[g][0], a, bv * vf0.x);
+      ov[g][1] = fmaf(ov[g][1], a, bv * vf0.y);
+      ov[g][2] = fmaf(ov[g][2], a, bv * vf1.x);
+      ov[g][3] = fmaf(ov[g][3], a, bv * vf1.y);
+      li[g] = li[g] * a + bv;
+      mi[g] = m_new;
+    }
+  }
+
+#pragma unroll
+  for (int g = 0; g < 4; ++g) {
+    if (lane == 0) {
+      s_m[warp] = mi[g];
+      s_l[warp] = li[g];
+    }
+    s_o[warp][c4 + 0] = ov[g][0];
+    s_o[warp][c4 + 1] = ov[g][1];
+    s_o[warp][c4 + 2] = ov[g][2];
+    s_o[warp][c4 + 3] = ov[g][3];
+    __syncthreads();
+
+    if (tid < 128) {
+      float m_all = s_m[0];
+#pragma unroll
+      for (int w = 1; w < 8; ++w) m_all = fmaxf(m_all, s_m[w]);
+      float num = 0.f, den = 0.f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) {
+        if (s_l[w] > 0.f) {
+          const float fac = __expf(s_m[w] - m_all);
+          num = fmaf(s_o[w][tid], fac, num);
+          den = fmaf(s_l[w], fac, den);
+        }
+      }
+      const float out_val = (den > 0.f) ? (num / den) : 0.f;
+      out_all[(static_cast<int64_t>(row) * 32 + hq_base + g) * 128 + tid] = __float2half_rn(out_val);
+    }
+    __syncthreads();
+  }
+}
+
+// Gather DMTP scored rows [1 .. B-2] per request + final RMSNorm -> contiguous [n_batch * M_per, H] fp16
+__global__ void d2_dmtp_gather_norm_batch_kernel(const float* __restrict__ hidden_all,
+                                                 const float* __restrict__ w,
+                                                 int n_batch, int B, int M_per, int H, float eps,
+                                                 __half* __restrict__ out_f16) {
+  __shared__ float smem[32];
+  const int mg = static_cast<int>(blockIdx.x);
+  if (mg >= n_batch * M_per) return;
+  const int b = mg / M_per;
+  const int ml = mg - b * M_per;
+  const float* xr = hidden_all + static_cast<int64_t>(b * B + 1 + ml) * H;
+  float ss = 0.0f;
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    const float v = xr[i];
+    ss = fmaf(v, v, ss);
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) smem[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < static_cast<int>(blockDim.x >> 5)) ? smem[lane] : 0.0f;
+    for (int off = 16; off > 0; off >>= 1) tot += __shfl_down_sync(0xffffffffu, tot, off);
+    if (lane == 0) smem[0] = rsqrtf(tot / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float rr = smem[0];
+  __half* y16 = out_f16 + static_cast<int64_t>(mg) * H;
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    y16[i] = __float2half_rn(xr[i] * rr * w[i]);
   }
 }
 
@@ -2921,6 +3248,118 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
   }
 }
 
+// Multi-slot Parallel CandidateSelector: grid = n_batch (1 CTA/req), block = 512 (16 warps = 1 warp/candidate).
+__global__ void d2_candidate_select_batch_kernel(const float* __restrict__ unary_all,   // [n_batch * M_per, 16]
+                                                 const int32_t* __restrict__ cands_all, // [n_batch * M_per, 16]
+                                                 const float* __restrict__ hs_all,      // [n_batch * M_per, 256]
+                                                 const __half* __restrict__ pred_cb,    // [V, 256]
+                                                 const __half* __restrict__ succ_cb,    // [V, 256]
+                                                 const D2BatchCtrl* __restrict__ ctrl,
+                                                 int M_per, int rank,
+                                                 int32_t* __restrict__ out_tokens_all,  // [n_batch, 32]
+                                                 float* __restrict__ out_probs_all) {   // [n_batch, 16]
+  __shared__ float s_ph[256];
+  __shared__ float s_scores[kTopK];
+  __shared__ int32_t s_pred;
+  const int b = static_cast<int>(blockIdx.x);
+  if (b >= ctrl->n_batch) return;
+  const int tid = static_cast<int>(threadIdx.x); // 0..511
+  const int lane = tid & 31;
+  const int k = tid >> 5; // 0..15
+
+  const int64_t row_base = static_cast<int64_t>(b) * M_per;
+  const float* unary = unary_all + row_base * kTopK;
+  const int32_t* cands = cands_all + row_base * kTopK;
+  const float* hs = hs_all + row_base * rank;
+  int32_t* out_tokens = out_tokens_all + static_cast<int64_t>(b) * 32;
+  float* out_probs = out_probs_all ? (out_probs_all + static_cast<int64_t>(b) * 16) : nullptr;
+
+  if (tid == 0) {
+    s_pred = (ctrl->t1_token[b] >= 0) ? ctrl->t1_token[b] : ctrl->anchor[b];
+  }
+  __syncthreads();
+
+  for (int pos = 0; pos < M_per; ++pos) {
+    const int32_t pred = s_pred;
+    if (rank == 256) {
+      if (tid < 32) {
+        const int r0 = tid * 8;
+        const uint4 p = *reinterpret_cast<const uint4*>(pred_cb + static_cast<int64_t>(pred) * 256 + r0);
+        const float4 h0 = *reinterpret_cast<const float4*>(hs + static_cast<int64_t>(pos) * 256 + r0);
+        const float4 h1 = *reinterpret_cast<const float4*>(hs + static_cast<int64_t>(pos) * 256 + r0 + 4);
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&p.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&p.y));
+        const float2 p2 = __half22float2(*reinterpret_cast<const __half2*>(&p.z));
+        const float2 p3 = __half22float2(*reinterpret_cast<const __half2*>(&p.w));
+        *reinterpret_cast<float4*>(s_ph + r0)     = make_float4(p0.x * h0.x, p0.y * h0.y, p1.x * h0.z, p1.y * h0.w);
+        *reinterpret_cast<float4*>(s_ph + r0 + 4) = make_float4(p2.x * h1.x, p2.y * h1.y, p3.x * h1.z, p3.y * h1.w);
+      }
+    } else if (tid < rank) {
+      s_ph[tid] = __half2float(pred_cb[static_cast<int64_t>(pred) * rank + tid]) *
+                  hs[static_cast<int64_t>(pos) * rank + tid];
+    }
+    __syncthreads();
+
+    if (k < kTopK) {
+      const int32_t cid = cands[pos * kTopK + k];
+      float acc = 0.0f;
+      if (rank == 256) {
+        const int r0 = lane * 8;
+        const uint4 sv = *reinterpret_cast<const uint4*>(succ_cb + static_cast<int64_t>(cid) * 256 + r0);
+        const float4 ph0 = *reinterpret_cast<const float4*>(s_ph + r0);
+        const float4 ph1 = *reinterpret_cast<const float4*>(s_ph + r0 + 4);
+        const float2 s0 = __half22float2(*reinterpret_cast<const __half2*>(&sv.x));
+        const float2 s1 = __half22float2(*reinterpret_cast<const __half2*>(&sv.y));
+        const float2 s2 = __half22float2(*reinterpret_cast<const __half2*>(&sv.z));
+        const float2 s3 = __half22float2(*reinterpret_cast<const __half2*>(&sv.w));
+        acc = ph0.x * s0.x + ph0.y * s0.y + ph0.z * s1.x + ph0.w * s1.y
+            + ph1.x * s2.x + ph1.y * s2.y + ph1.z * s3.x + ph1.w * s3.y;
+      } else {
+        const __half* srow = succ_cb + static_cast<int64_t>(cid) * rank;
+        for (int r = lane; r < rank; r += 32) {
+          acc = fmaf(s_ph[r], __half2float(srow[r]), acc);
+        }
+      }
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+      if (lane == 0) s_scores[k] = unary[pos * kTopK + k] + acc;
+    }
+    __syncthreads();
+
+    if (k == 0) {
+      const float my_s = (lane < kTopK) ? s_scores[lane] : -1e30f;
+      float best_s = my_s;
+      int best_k = lane;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffu, best_s, off);
+        const int ok = __shfl_xor_sync(0xffffffffu, best_k, off);
+        if (os > best_s || (os == best_s && ok < best_k)) { best_s = os; best_k = ok; }
+      }
+      const float my_s2 = (lane < kTopK && lane != best_k) ? my_s : -1e30f;
+      float sec_s = my_s2;
+      int sec_k = lane;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) {
+        const float os = __shfl_xor_sync(0xffffffffu, sec_s, off);
+        const int ok = __shfl_xor_sync(0xffffffffu, sec_k, off);
+        if (os > sec_s || (os == sec_s && ok < sec_k)) { sec_s = os; sec_k = ok; }
+      }
+      float e = (lane < kTopK) ? __expf(my_s - best_s) : 0.0f;
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) e += __shfl_xor_sync(0xffffffffu, e, off);
+      if (lane == 0) {
+        const int32_t tok = cands[pos * kTopK + best_k];
+        out_tokens[pos] = tok;
+        out_tokens[16 + pos] = cands[pos * kTopK + sec_k];
+        if (out_probs) out_probs[pos] = (e > 0.0f) ? (1.0f / e) : 0.99f;
+        s_pred = tok;
+      }
+    }
+    __syncthreads();
+  }
+}
+
 struct D2Mat {
   int N = 0, K = 0;
   __half* d_f16 = nullptr;
@@ -2986,6 +3425,9 @@ class DFlash2Engine {
   int dev = -1;
   int max_ctx = 4096;
   int max_block = 16;
+  int kv_slots = 1;
+  int max_batch_rows = 16;
+  size_t kv_slot_stride = 0;
   int vocab_head = kVocab;
   bool quant_q8 = false;
   int quant_q4_mode = 0; // 0=Q8 all, 1=head, 2=all, 3=head+mlp, 4=Q8 head + Q4 mlp, 5=Q8 head + Q4 all body
@@ -3002,10 +3444,10 @@ class DFlash2Engine {
   float* d_t1_norm1 = nullptr;
   float* d_t1_norm2 = nullptr;
   D2Mat t1_fc;
-  float* d_mtp_hid = nullptr;
-  float* h_mtp_hid = nullptr;
-  __half* d_t1_cat = nullptr;   // [8, 2*kH] (padded to 8 rows for FP16 Tensor Core matmul_f32)
-  float* d_t1_delta = nullptr;  // [8, kH]
+  float* d_mtp_hid = nullptr;   // [kMaxBatchReqs, kH] (slot 0 = offset 0 for N==1 CUDA Graph!)
+  float* h_mtp_hid = nullptr;   // [kMaxBatchReqs, kH] pinned
+  __half* d_t1_cat = nullptr;   // [kMaxBatchReqs, 2*kH]
+  float* d_t1_delta = nullptr;  // [kMaxBatchReqs, kH]
   D2Layer layers[kLayers];
   D2Mat sel_hproj;
   __half* d_pred_cb = nullptr;
@@ -3019,6 +3461,7 @@ class DFlash2Engine {
   __half* d_k_cache[kLayers] = {};
   __half* d_v_cache[kLayers] = {};
   int ctx_len = 0;
+  int slot_ctx_len[kMaxBatchReqs] = {};
 
   int max_ctx_batch = 512;
   __half* d_tap_in = nullptr;
@@ -3030,6 +3473,8 @@ class DFlash2Engine {
 
   D2DraftCtrl* d_ctrl = nullptr;
   D2DraftCtrl* h_ctrl = nullptr;
+  D2BatchCtrl* d_bctrl = nullptr;
+  D2BatchCtrl* h_bctrl = nullptr;
   cudaGraphExec_t graph_exec[17] = {};
   cudaGraphExec_t ingest_graph_exec[17] = {};
 
@@ -3103,13 +3548,14 @@ class DFlash2Engine {
     auto fdev = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
     fdev(d_pred_cb); fdev(d_succ_cb); fdev(d_emb_raw); fdev(d_vocab_map);
     fdev(d_tap_in); fdev(d_ctx_f32); fdev(d_ctx_f16); fdev(d_kv_tmp); fdev(d_pos_tmp);
-    fdev(d_ctrl);
+    fdev(d_ctrl); fdev(d_bctrl);
     fdev(d_blk_toks); fdev(d_hidden); fdev(d_norm_f32); fdev(d_norm_f16); fdev(d_dyn); fdev(d_conv_f16);
     fdev(d_qkv_f16); fdev(d_q_f16); fdev(d_k_f16); fdev(d_v_f16);
     fdev(d_attn_f16); fdev(d_o_f32); fdev(d_gu_f16); fdev(d_act_f16); fdev(d_down_f32);
     fdev(d_logits); fdev(d_part_v); fdev(d_part_i); fdev(d_top_v); fdev(d_top_i); fdev(d_hs_f32); fdev(d_splitk_buf);
     fdev(d_out_toks); fdev(d_out_probs);
     if (h_ctrl) { cudaFreeHost(h_ctrl); h_ctrl = nullptr; }
+    if (h_bctrl) { cudaFreeHost(h_bctrl); h_bctrl = nullptr; }
     if (h_pos_tmp) { cudaFreeHost(h_pos_tmp); h_pos_tmp = nullptr; }
     if (h_out_toks) { cudaFreeHost(h_out_toks); h_out_toks = nullptr; }
     if (h_out_probs) { cudaFreeHost(h_out_probs); h_out_probs = nullptr; }
@@ -3233,7 +3679,8 @@ class DFlash2Engine {
   }
 
   void init(int device_id, const std::string& dflash2_dir, const std::string& target_gguf_shard1,
-            const std::string& compact_vocab_txt = "", bool use_q8 = false, int max_context = 4096) {
+            const std::string& compact_vocab_txt = "", bool use_q8 = false, int max_context = 4096,
+            int max_kv_slots = 1) {
     dev = device_id;
     max_ctx = max_context;
     quant_q8 = use_q8;
@@ -3275,11 +3722,11 @@ class DFlash2Engine {
       d_t1_norm1 = load_bf16_as_f32(sf, "mtp_prefix_conditioner.norm1.weight", kH);
       d_t1_norm2 = load_bf16_as_f32(sf, "mtp_prefix_conditioner.norm2.weight", kH);
       load_mat(sf, "mtp_prefix_conditioner.linear_fc.weight", kH, 2 * kH, t1_fc, true, false);
-      D2_CK(cudaMalloc(&d_mtp_hid, static_cast<size_t>(kH) * sizeof(float)));
-      D2_CK(cudaMallocHost(&h_mtp_hid, static_cast<size_t>(kH) * sizeof(float)));
-      D2_CK(cudaMalloc(&d_t1_cat, static_cast<size_t>(8) * (2 * kH) * sizeof(__half)));
-      D2_CK(cudaMemset(d_t1_cat, 0, static_cast<size_t>(8) * (2 * kH) * sizeof(__half)));
-      D2_CK(cudaMalloc(&d_t1_delta, static_cast<size_t>(8) * kH * sizeof(float)));
+      D2_CK(cudaMalloc(&d_mtp_hid, static_cast<size_t>(kMaxBatchReqs) * kH * sizeof(float)));
+      D2_CK(cudaMallocHost(&h_mtp_hid, static_cast<size_t>(kMaxBatchReqs) * kH * sizeof(float)));
+      D2_CK(cudaMalloc(&d_t1_cat, static_cast<size_t>(kMaxBatchReqs) * (2 * kH) * sizeof(__half)));
+      D2_CK(cudaMemset(d_t1_cat, 0, static_cast<size_t>(kMaxBatchReqs) * (2 * kH) * sizeof(__half)));
+      D2_CK(cudaMalloc(&d_t1_delta, static_cast<size_t>(kMaxBatchReqs) * kH * sizeof(float)));
     }
     for (int l = 0; l < kLayers; ++l) {
       const std::string p = "layers." + std::to_string(l) + ".";
@@ -3389,7 +3836,20 @@ class DFlash2Engine {
       }
     }
 
-    const size_t kv_elems = static_cast<size_t>(max_ctx) * kKVDim;
+    kv_slots = 1;
+    if (is_dmtp && max_kv_slots > 1) {
+      size_t free_b = 0, tot_b = 0;
+      (void)cudaMemGetInfo(&free_b, &tot_b);
+      const size_t per_slot_kv = static_cast<size_t>(kLayers) * 2 * static_cast<size_t>(max_ctx) * kKVDim * sizeof(__half);
+      const size_t budget_b = std::min<size_t>(4ULL << 30, free_b > (1ULL << 30) ? (free_b / 3) : 0);
+      const int by_mem = (per_slot_kv > 0) ? static_cast<int>(budget_b / per_slot_kv) : 1;
+      kv_slots = std::clamp(max_kv_slots, 1, std::min(kMaxBatchReqs, std::max(1, by_mem)));
+    }
+    max_batch_rows = (is_dmtp && kv_slots > 1) ? std::max(max_block, kMaxBatchRows) : max_block;
+    kv_slot_stride = static_cast<size_t>(max_ctx) * kKVDim;
+    for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_ctx_len[sl] = 0;
+
+    const size_t kv_elems = static_cast<size_t>(kv_slots) * kv_slot_stride;
     for (int l = 0; l < kLayers; ++l) {
       D2_CK(cudaMalloc(&d_k_cache[l], kv_elems * sizeof(__half)));
       D2_CK(cudaMalloc(&d_v_cache[l], kv_elems * sizeof(__half)));
@@ -3403,32 +3863,35 @@ class DFlash2Engine {
 
     D2_CK(cudaMalloc(&d_ctrl, sizeof(D2DraftCtrl)));
     D2_CK(cudaMallocHost(&h_ctrl, sizeof(D2DraftCtrl)));
-    D2_CK(cudaMalloc(&d_blk_toks, max_block * sizeof(int32_t)));
-    D2_CK(cudaMalloc(&d_hidden, static_cast<size_t>(max_block) * kH * sizeof(float)));
-    D2_CK(cudaMalloc(&d_norm_f32, static_cast<size_t>(max_block) * kH * sizeof(float)));
-    D2_CK(cudaMalloc(&d_norm_f16, static_cast<size_t>(max_block) * kH * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_dyn, static_cast<size_t>(max_block) * kConvProj * sizeof(float)));
-    D2_CK(cudaMalloc(&d_conv_f16, static_cast<size_t>(max_block) * kH * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_qkv_f16, static_cast<size_t>(max_block) * (kQDim + 2 * kKVDim) * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_q_f16, static_cast<size_t>(max_block) * kQDim * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_k_f16, static_cast<size_t>(max_block) * kKVDim * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_v_f16, static_cast<size_t>(max_block) * kKVDim * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_attn_f16, static_cast<size_t>(max_block) * kQDim * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_o_f32, static_cast<size_t>(max_block) * kH * sizeof(float)));
-    D2_CK(cudaMalloc(&d_gu_f16, static_cast<size_t>(max_block) * (2 * kInter) * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_act_f16, static_cast<size_t>(max_block) * kInter * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_down_f32, static_cast<size_t>(max_block) * kH * sizeof(float)));
-    D2_CK(cudaMalloc(&d_logits, static_cast<size_t>(max_block) * vocab_head * sizeof(__half)));
-    D2_CK(cudaMalloc(&d_part_v, static_cast<size_t>(max_block) * kTopParts * kTopK * sizeof(float)));
-    D2_CK(cudaMalloc(&d_part_i, static_cast<size_t>(max_block) * kTopParts * kTopK * sizeof(int32_t)));
-    D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(max_block) * kTopK * sizeof(float)));
-    D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(max_block) * kTopK * sizeof(int32_t)));
-    D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(max_block) * kSelRank * sizeof(float)));
+    D2_CK(cudaMalloc(&d_bctrl, sizeof(D2BatchCtrl)));
+    D2_CK(cudaMallocHost(&h_bctrl, sizeof(D2BatchCtrl)));
+    const int alloc_rows = max_batch_rows;
+    D2_CK(cudaMalloc(&d_blk_toks, static_cast<size_t>(alloc_rows) * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_hidden, static_cast<size_t>(alloc_rows) * kH * sizeof(float)));
+    D2_CK(cudaMalloc(&d_norm_f32, static_cast<size_t>(alloc_rows) * kH * sizeof(float)));
+    D2_CK(cudaMalloc(&d_norm_f16, static_cast<size_t>(alloc_rows) * kH * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_dyn, static_cast<size_t>(alloc_rows) * kConvProj * sizeof(float)));
+    D2_CK(cudaMalloc(&d_conv_f16, static_cast<size_t>(alloc_rows) * kH * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_qkv_f16, static_cast<size_t>(alloc_rows) * (kQDim + 2 * kKVDim) * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_q_f16, static_cast<size_t>(alloc_rows) * kQDim * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_k_f16, static_cast<size_t>(alloc_rows) * kKVDim * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_v_f16, static_cast<size_t>(alloc_rows) * kKVDim * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_attn_f16, static_cast<size_t>(alloc_rows) * kQDim * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_o_f32, static_cast<size_t>(alloc_rows) * kH * sizeof(float)));
+    D2_CK(cudaMalloc(&d_gu_f16, static_cast<size_t>(alloc_rows) * (2 * kInter) * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_act_f16, static_cast<size_t>(alloc_rows) * kInter * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_down_f32, static_cast<size_t>(alloc_rows) * kH * sizeof(float)));
+    D2_CK(cudaMalloc(&d_logits, static_cast<size_t>(alloc_rows) * vocab_head * sizeof(__half)));
+    D2_CK(cudaMalloc(&d_part_v, static_cast<size_t>(alloc_rows) * kTopParts * kTopK * sizeof(float)));
+    D2_CK(cudaMalloc(&d_part_i, static_cast<size_t>(alloc_rows) * kTopParts * kTopK * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_top_v, static_cast<size_t>(alloc_rows) * kTopK * sizeof(float)));
+    D2_CK(cudaMalloc(&d_top_i, static_cast<size_t>(alloc_rows) * kTopK * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_hs_f32, static_cast<size_t>(alloc_rows) * kSelRank * sizeof(float)));
     D2_CK(cudaMalloc(&d_splitk_buf, static_cast<size_t>(1500000) * sizeof(float)));
-    D2_CK(cudaMalloc(&d_out_toks, 2 * max_block * sizeof(int32_t)));
-    D2_CK(cudaMalloc(&d_out_probs, max_block * sizeof(float)));
-    D2_CK(cudaMallocHost(&h_out_toks, 2 * max_block * sizeof(int32_t)));
-    D2_CK(cudaMallocHost(&h_out_probs, max_block * sizeof(float)));
+    D2_CK(cudaMalloc(&d_out_toks, static_cast<size_t>(kMaxBatchReqs) * 32 * sizeof(int32_t)));
+    D2_CK(cudaMalloc(&d_out_probs, static_cast<size_t>(kMaxBatchReqs) * 16 * sizeof(float)));
+    D2_CK(cudaMallocHost(&h_out_toks, static_cast<size_t>(kMaxBatchReqs) * 32 * sizeof(int32_t)));
+    D2_CK(cudaMallocHost(&h_out_probs, static_cast<size_t>(kMaxBatchReqs) * 16 * sizeof(float)));
     // Enable 96 KB shared memory carveout on Volta sm_70 so 2 CTAs/SM run concurrently in Flash WMMA GQA!
     cudaFuncSetAttribute(d2_gqa_flash_wmma_kernel<20>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     cudaFuncSetAttribute(d2_gqa_flash_wmma_kernel<10>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -3600,9 +4063,18 @@ class DFlash2Engine {
     if (rc != 0) throw std::runtime_error("dflash2: cublasGemmEx(f16) failed rc=" + std::to_string(rc));
   }
 
-  void reset() { ctx_len = 0; }
+  void reset() {
+    ctx_len = 0;
+    for (int sl = 0; sl < kMaxBatchReqs; ++sl) slot_ctx_len[sl] = 0;
+  }
 
-  void enqueue_ingest_body(int chunk) {
+  void reset_slot(int slot) {
+    if (slot >= 0 && slot < kMaxBatchReqs) slot_ctx_len[slot] = 0;
+    if (slot == 0) ctx_len = 0;
+  }
+
+  void enqueue_ingest_body(int chunk, int slot = 0) {
+    const size_t kv_off = static_cast<size_t>(slot) * kv_slot_stride;
     if (chunk <= 16 && fc.use_q8 && !fc.use_q4 && (fc.K % 512 == 0) && chunk * fc.N * 8 <= 1048576) {
       const int nx = ((fc.N >> 3) + 3) / 4;
       d2_q8_mma64_kernel<4, 256, false, 8><<<dim3(nx, 1, 8), 128, 0, st>>>(
@@ -3616,26 +4088,28 @@ class DFlash2Engine {
     d2_rmsnorm_f32_kernel<<<chunk, 256, 0, st>>>(d_ctx_f32, d_hidden_norm, chunk, kH, kEps, nullptr, d_ctx_f16);
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
+      __half* kc = d_k_cache[l] + kv_off;
+      __half* vc = d_v_cache[l] + kv_off;
       if (chunk <= 16 && L.kv_proj.use_q8 && !L.kv_proj.use_q4 && (L.kv_proj.K % 256 == 0)) {
         const int nx = ((L.kv_proj.N >> 3) + 3) / 4;
         d2_q8_mma64_kernel<4, 256, false, 4><<<dim3(nx, 1, 4), 128, 0, st>>>(
             reinterpret_cast<const uint8_t*>(L.kv_proj.d_q8), reinterpret_cast<const __half2*>(L.kv_proj.d_q8s),
             L.kv_proj.N, L.kv_proj.K, d_ctx_f16, chunk, d_splitk_buf, nullptr);
         d2_splitk_kv_ingest_kernel<<<dim3(2 * kKVHeads, chunk), 128, 0, st>>>(
-            d_splitk_buf, 4, L.d_k_norm, d_pos_tmp, chunk, kEps, d_k_cache[l], d_v_cache[l], max_ctx);
+            d_splitk_buf, 4, L.d_k_norm, d_pos_tmp, chunk, kEps, kc, vc, max_ctx);
       } else {
         matmul_f32(L.kv_proj, d_ctx_f16, chunk, d_kv_tmp);
         d2_head_rmsnorm_rope_kernel<<<dim3(kKVHeads, chunk), 128, 0, st>>>(
             d_kv_tmp, 2 * kKVDim, 0, L.d_k_norm, d_pos_tmp, nullptr, 0, chunk, kKVHeads, kEps, kRopeTheta,
-            nullptr, d_k_cache[l], max_ctx);
+            nullptr, kc, max_ctx);
         d2_scatter_v_kernel<<<dim3((kKVDim + 255) / 256, chunk), 256, 0, st>>>(
-            d_kv_tmp, 2 * kKVDim, kKVDim, d_pos_tmp, chunk, kKVHeads, d_v_cache[l], max_ctx);
+            d_kv_tmp, 2 * kKVDim, kKVDim, d_pos_tmp, chunk, kKVHeads, vc, max_ctx);
       }
     }
   }
 
-  void ingest_context_host(const uint16_t* h_tap_fp16, const int32_t* h_positions, int count) {
-    if (count <= 0) return;
+  void ingest_context_host(const uint16_t* h_tap_fp16, const int32_t* h_positions, int count, int slot = 0) {
+    if (count <= 0 || slot < 0 || slot >= kv_slots) return;
     D2_CK(cudaSetDevice(dev));
     int done = 0;
     while (done < count) {
@@ -3645,14 +4119,14 @@ class DFlash2Engine {
       std::memcpy(h_pos_tmp, h_positions + done, static_cast<size_t>(chunk) * sizeof(int32_t));
       D2_CK(cudaMemcpyAsync(d_pos_tmp, h_pos_tmp,
                             static_cast<size_t>(chunk) * sizeof(int32_t), cudaMemcpyHostToDevice, st));
-      if (chunk >= 1 && chunk <= 16) {
+      if (slot == 0 && chunk >= 1 && chunk <= 16) {
         if (!ingest_graph_exec[chunk]) {
-          enqueue_ingest_body(chunk);
+          enqueue_ingest_body(chunk, 0);
           D2_CK(cudaStreamSynchronize(st));
           cudaGraph_t g = nullptr;
           D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
           try {
-            enqueue_ingest_body(chunk);
+            enqueue_ingest_body(chunk, 0);
             D2_CK(cudaStreamEndCapture(st, &g));
             D2_CK(cudaGraphInstantiate(&ingest_graph_exec[chunk], g, nullptr, nullptr, 0));
             cudaGraphDestroy(g);
@@ -3672,11 +4146,12 @@ class DFlash2Engine {
           D2_CK(cudaGraphLaunch(ingest_graph_exec[chunk], st));
         }
       } else {
-        enqueue_ingest_body(chunk);
+        enqueue_ingest_body(chunk, slot);
       }
       for (int j = 0; j < chunk; ++j) {
-        if (h_positions[done + j] + 1 > ctx_len) ctx_len = h_positions[done + j] + 1;
+        if (h_positions[done + j] + 1 > slot_ctx_len[slot]) slot_ctx_len[slot] = h_positions[done + j] + 1;
       }
+      if (slot == 0) ctx_len = slot_ctx_len[0];
       done += chunk;
     }
   }
@@ -4015,6 +4490,129 @@ class DFlash2Engine {
     for (int m = 0; m < M; ++m) {
       out_toks[m] = tmp_top[static_cast<size_t>(m) * kTopK];
       if (out_probs) out_probs[m] = 0.99f;
+    }
+  }
+
+  // Multi-slot Batched DMTP (N = 1..8 concurrent requests in ONE GPU forward pass):
+  // Shares all 5 draft layers + 64K Q8 LM-Head weight reads across all N requests!
+  // out_toks_flat: [n_batch * 16], out_probs_flat: [n_batch * 16] (first M_per = B - 2 valid per req).
+  void draft_batch_dmtp(int n_batch, const int32_t* slots, const int32_t* anchors,
+                        const int32_t* t1_tokens, const int32_t* start_pos,
+                        const int32_t* ctx_lens, const bool* need_h2d,
+                        int block_size, cudaEvent_t wait_ev,
+                        int32_t* out_toks_flat, float* out_probs_flat) {
+    if (!is_dmtp || n_batch <= 0 || n_batch > kMaxBatchReqs) return;
+    const int B = std::min(block_size, max_batch_rows / n_batch);
+    const int M_per = B - 2;
+    if (M_per <= 0) return;
+    const int R_tot = n_batch * B;
+    const int M_tot = n_batch * M_per;
+    D2_CK(cudaSetDevice(dev));
+
+    bool any_h2d = false;
+    for (int b = 0; b < n_batch; ++b) {
+      if (need_h2d && need_h2d[b]) { any_h2d = true; break; }
+    }
+    if (wait_ev) {
+      if (any_h2d) {
+        D2_CK(cudaEventSynchronize(wait_ev));
+      } else {
+        D2_CK(cudaStreamWaitEvent(st, wait_ev, 0));
+      }
+    }
+    if (any_h2d) {
+      for (int b = 0; b < n_batch; ++b) {
+        if (need_h2d[b]) {
+          const int sl = slots[b];
+          D2_CK(cudaMemcpyAsync(d_mtp_hid + static_cast<size_t>(sl) * kH,
+                                h_mtp_hid + static_cast<size_t>(sl) * kH,
+                                static_cast<size_t>(kH) * sizeof(float), cudaMemcpyHostToDevice, st));
+        }
+      }
+    }
+
+    h_bctrl->n_batch = n_batch;
+    h_bctrl->B = B;
+    for (int b = 0; b < n_batch; ++b) {
+      h_bctrl->slot[b] = slots[b];
+      h_bctrl->anchor[b] = anchors[b];
+      h_bctrl->start_pos[b] = start_pos[b];
+      h_bctrl->ctx_len[b] = ctx_lens[b];
+      h_bctrl->t1_token[b] = t1_tokens[b];
+    }
+    D2_CK(cudaMemcpyAsync(d_bctrl, h_bctrl, sizeof(D2BatchCtrl), cudaMemcpyHostToDevice, st));
+
+    const int qkv_stride = kQDim + 2 * kKVDim;
+    d2_set_blk_tokens_batch_kernel<<<n_batch, 32, 0, st>>>(d_bctrl, kMaskTok, d_blk_toks);
+    d2_embed_iq4xs_kernel<<<dim3(kH / 256, R_tot), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, R_tot, kH, d_hidden);
+
+    // Batched T1 residual conditioner (1 Tensor Core pass over all n_batch requests)
+    d2_dmtp_t1_norm_concat_batch_kernel<<<dim3(2, n_batch), 256, 0, st>>>(
+        d_hidden, d_mtp_hid, d_t1_norm1, d_t1_norm2, d_bctrl, kH, kEps, d_t1_cat);
+    matmul_f32(t1_fc, d_t1_cat, n_batch, d_t1_delta);
+    d2_dmtp_t1_add_residual_batch_kernel<<<dim3((kH + 255) / 256, n_batch), 256, 0, st>>>(
+        d_hidden, d_t1_delta, n_batch, B, kH);
+
+    for (int l = 0; l < kLayers; ++l) {
+      const auto& L = layers[l];
+      d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_in_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
+      matmul_f32(L.attn_kproj, d_norm_f16, R_tot, d_dyn);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_norm_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
+      matmul_f16(L.qkv_proj, d_conv_f16, R_tot, d_qkv_f16);
+      d2_qkv_prep_f16_batch_kernel<<<dim3(kQHeads + 2 * kKVHeads, R_tot), 128, 0, st>>>(
+          d_qkv_f16, qkv_stride, L.d_q_norm, L.d_k_norm, d_bctrl, R_tot, B, kEps, d_q_f16, d_k_f16, d_v_f16);
+      d2_gqa_attn_batch_kernel<<<dim3(B, kKVHeads, n_batch), 256, 0, st>>>(
+          d_q_f16, d_k_cache[l], d_v_cache[l], static_cast<int64_t>(kv_slot_stride),
+          d_k_f16, d_v_f16, d_bctrl, B, kWindow, d_attn_f16);
+      matmul_f32(L.o_proj, d_attn_f16, R_tot, d_o_f32);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_o_f32, d_dyn, L.d_attn_base, R_tot, B, kH, kConvGroups, 1, nullptr, d_hidden);
+
+      d2_rmsnorm_f32_kernel<<<R_tot, 256, 0, st>>>(d_hidden, L.d_post_norm, R_tot, kH, kEps, d_norm_f32, d_norm_f16);
+      matmul_f32(L.mlp_kproj, d_norm_f16, R_tot, d_dyn);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_norm_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 0, d_conv_f16, nullptr);
+      if (L.gate_up_proj.use_q8 && !L.gate_up_proj.use_q4 && (L.gate_up_proj.K % 64 == 0)) {
+        const int nx = ((kInter >> 3) + 3) / 4;
+        const int mb = (R_tot + 15) >> 4;
+        d2_q8_mma64_swiglu_kernel<256><<<dim3(nx, mb, 1), 256, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(L.gate_up_proj.d_q8), reinterpret_cast<const __half2*>(L.gate_up_proj.d_q8s),
+            kInter, L.gate_up_proj.K, d_conv_f16, R_tot, d_act_f16);
+      } else {
+        matmul_f16(L.gate_up_proj, d_conv_f16, R_tot, d_gu_f16);
+        d2_swiglu_interleaved_f16_kernel<<<dim3((kInter + 255) / 256, R_tot), 256, 0, st>>>(d_gu_f16, d_act_f16, R_tot, kInter);
+      }
+      matmul_f32(L.down_proj, d_act_f16, R_tot, d_down_f32);
+      d2_gdcc_batch_kernel<<<dim3((kH + 255) / 256, R_tot), 256, 0, st>>>(
+          d_down_f32, d_dyn, L.d_mlp_base, R_tot, B, kH, kConvGroups, 1, nullptr, d_hidden);
+    }
+
+    // Gather scored rows [1 .. B-2] per request + Final RMSNorm -> single 64K Q8 LM-Head pass!
+    d2_dmtp_gather_norm_batch_kernel<<<M_tot, 256, 0, st>>>(
+        d_hidden, d_norm, n_batch, B, M_per, kH, kEps, d_norm_f16);
+    matmul_f16(head_f16, d_norm_f16, M_tot, d_logits);
+
+    if (vocab_head == 65536) {
+      d2_topk_stage1_f16_v64k_kernel<16><<<dim3(16, M_tot), 256, 0, st>>>(d_logits, vocab_head, d_vocab_map, d_part_v, d_part_i);
+      d2_topk_stage2_warp_kernel<16><<<M_tot, 32, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
+    } else {
+      d2_topk_stage1_f16_kernel<<<dim3(kTopParts, M_tot), 256, 0, st>>>(d_logits, vocab_head, d_vocab_map, d_part_v, d_part_i);
+      d2_topk_stage2_kernel<<<M_tot, 256, 0, st>>>(d_part_v, d_part_i, d_top_v, d_top_i);
+    }
+
+    matmul_f32(sel_hproj, d_norm_f16, M_tot, d_hs_f32);
+    d2_candidate_select_batch_kernel<<<n_batch, 512, 0, st>>>(
+        d_top_v, d_top_i, d_hs_f32, d_pred_cb, d_succ_cb, d_bctrl, M_per, kSelRank, d_out_toks, d_out_probs);
+    D2_CK(cudaMemcpyAsync(h_out_toks, d_out_toks, static_cast<size_t>(n_batch) * 32 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaMemcpyAsync(h_out_probs, d_out_probs, static_cast<size_t>(n_batch) * 16 * sizeof(float), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaStreamSynchronize(st));
+
+    for (int b = 0; b < n_batch; ++b) {
+      for (int m = 0; m < M_per; ++m) {
+        out_toks_flat[b * 16 + m] = h_out_toks[b * 32 + m];
+        if (out_probs_flat) out_probs_flat[b * 16 + m] = h_out_probs[b * 16 + m];
+      }
     }
   }
 };

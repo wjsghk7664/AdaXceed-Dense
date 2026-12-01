@@ -37,6 +37,12 @@ void note_dmtp_skip_low_t1(Session*) {}
 bool kick_dmtp_async(Session*, int, int32_t, int, int32_t) { return false; }
 bool propose_dmtp_chain(Session*, int, int32_t, int, int32_t, float, int, int32_t, bool,
                         std::vector<int32_t>&, std::vector<float>&, double*) { return false; }
+int dmtp_max_batch_slots(const Session*) { return 0; }
+bool capture_dmtp_hidden_slot(Session*, int, const float*, int, cudaStream_t) { return false; }
+bool propose_dmtp_batch(Session*, const std::vector<DmtpBatchReq>&,
+                        std::vector<std::vector<int32_t>>&,
+                        std::vector<std::vector<float>>&,
+                        std::vector<uint8_t>&, double*) { return false; }
 void reset_stats(Session*) {}
 std::string stats_report(Session*) { return {}; }
 

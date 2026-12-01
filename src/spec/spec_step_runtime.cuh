@@ -1109,8 +1109,12 @@
         RootQ& r = out[i];
         r.tok.assign(h_topk_tok + row * K, h_topk_tok + (row + 1) * K);
         r.p.assign(h_topk_p + row * K, h_topk_p + (row + 1) * K);
-        if (rs.size() == 1 && dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
-          r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+        if (dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
+          if (rs.size() == 1 && rs[i] == 0) {
+            r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+          } else if (rs[i] >= 0 && rs[i] < dflash2::dmtp_max_batch_slots(dflash2_sess)) {
+            r.dmtp_hid_staged = dflash2::capture_dmtp_hidden_slot(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+          }
         }
         if (i < want_z.size() && want_z[i]) {
           ensure_mtp_logits(true);
@@ -1219,8 +1223,12 @@
       RootQ& r = out[i];
       r.tok.assign(h_topk_tok + row * K, h_topk_tok + (row + 1) * K);
       r.p.assign(h_topk_p + row * K, h_topk_p + (row + 1) * K);
-      if (rs.size() == 1 && dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
-        r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+      if (dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
+        if (rs.size() == 1 && rs[i] == 0) {
+          r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+        } else if (rs[i] >= 0 && rs[i] < dflash2::dmtp_max_batch_slots(dflash2_sess)) {
+          r.dmtp_hid_staged = dflash2::capture_dmtp_hidden_slot(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+        }
       }
       if (i < want_z.size() && want_z[i]) {
         ensure_mtp_logits(true);
@@ -1712,7 +1720,9 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_dmtp_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && !(pw_mode() && N == 1);
+    const bool d2_dmtp_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
+    const bool d2_dmtp_batch_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
+                                  (dflash2::dmtp_max_batch_slots(dflash2_sess) > 1) && !(pw_mode() && N == 1);
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
       const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
@@ -1964,12 +1974,12 @@
     // DMTP (Experimental: Native MTP T1 + DFlash2 Parallel Continuation): collects Worker-0 async draft
     // right after pass-0 MTP & 0-ms suffix takeover, gated by T1 confidence so low-confidence prose
     // windows fall back cleanly to cheap sequential Native MTP passes.
+    static const bool dmtp_force_t1 = [] {
+      const char* s = std::getenv("VX_DMTP_FORCE_T1");
+      return s && *s && std::atoi(s) != 0;
+    }();
     if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && cap_dmtp >= 2) {
-      static const bool dmtp_force_t1 = [] {
-        const char* s = std::getenv("VX_DMTP_FORCE_T1");
-        return s && *s && std::atoi(s) != 0;
-      }();
       const DraftTree& bt = bs[0].tree();
       const int32_t eos_tok = E ? E->eos : -1;
       bool have_t1 = (bt.nodes.size() >= 2);
@@ -2002,6 +2012,80 @@
             if (ple_ahead_on()) {
               if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
               ple_seen[0] = sfx_trees[0].nodes.size();
+            }
+          }
+        }
+      }
+    } else if (d2_dmtp_batch_on) {
+      // Multi-slot Batched DMTP (N = 2..8 concurrent requests or tail N = 1 on slot > 0 in ONE GPU pass):
+      const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
+      const int32_t eos_tok = E ? E->eos : -1;
+      std::vector<dflash2::DmtpBatchReq> breqs;
+      std::vector<size_t> b_idx;
+      std::vector<uint8_t> b_forced;
+      breqs.reserve(N);
+      b_idx.reserve(N);
+      b_forced.reserve(N);
+      bool any_pass_t1 = false;
+      for (size_t i = 0; i < N; ++i) {
+        if (sfx_done[i] || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
+        if (i >= rootq.size() || !rootq[i].ok || !rootq[i].dmtp_hid_staged) continue;
+        if (rs[i] < 0 || rs[i] >= max_slots) continue;
+        const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_i = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
+        if (cap_i < 2) continue;
+        const DraftTree& bt = bs[i].tree();
+        bool have_t1 = (bt.nodes.size() >= 2);
+        int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
+        float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
+        uint8_t forced_t1 = 0;
+        if (!have_t1 && dmtp_force_t1 && !rootq[i].tok.empty() && rootq[i].tok[0] >= 0) {
+          t1_tok = rootq[i].tok[0];
+          t1_p = rootq[i].p.empty() ? 0.5f : rootq[i].p[0];
+          have_t1 = true;
+          forced_t1 = 1;
+        }
+        if (!have_t1 || t1_tok == eos_tok) continue;
+        const bool is_rel = (cfgs[i] != nullptr && cfgs[i]->relaxed());
+        const float min_t1 = dflash2::dmtp_min_t1_p(dflash2_sess, is_rel);
+        if (t1_p >= min_t1) any_pass_t1 = true;
+        dflash2::DmtpBatchReq br{};
+        br.req = rs[i];
+        br.root_token = roots[i];
+        br.root_pos = rq(rs[i]).pos;
+        br.t1_token = t1_tok;
+        br.t1_prob = t1_p;
+        br.cap = cap_i;
+        br.eos_token = eos_tok;
+        br.is_relaxed = is_rel;
+        breqs.push_back(br);
+        b_idx.push_back(i);
+        b_forced.push_back(forced_t1);
+      }
+      if (!breqs.empty() && !any_pass_t1) {
+        dflash2::note_dmtp_skip_low_t1(dflash2_sess);
+      } else if (!breqs.empty()) {
+        std::vector<std::vector<int32_t>> ext_toks_all;
+        std::vector<std::vector<float>> ext_q_all;
+        std::vector<uint8_t> handled;
+        double dms = 0.0;
+        if (dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms)) {
+          draft_ms_sum += dms;
+          for (size_t k = 0; k < breqs.size(); ++k) {
+            if (!handled[k]) continue;
+            const size_t idx = b_idx[k];
+            sfx_trees[idx] = bs[idx].tree();
+            if (b_forced[k]) append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
+            if (!ext_toks_all[k].empty()) {
+              append_chain_suffix(sfx_trees[idx], ext_toks_all[k].data(), static_cast<int>(ext_toks_all[k].size()));
+            }
+            sfx_done[idx] = 1;
+            if (ple_ahead_on()) {
+              if (ple_seen[idx] < sfx_trees[idx].nodes.size()) ple_ahead_nodes(rq(rs[idx]), sfx_trees[idx], ple_seen[idx]);
+              ple_seen[idx] = sfx_trees[idx].nodes.size();
             }
           }
         }
@@ -3818,12 +3902,12 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
   dflash2_tap_dev = dev;
 }
 
-inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf) {
+inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
   if (!dflash2::enabled() || dflash2_sess) return;
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
   const int vc = D.vocab > 0 ? D.vocab : 248320;
-  const int mctx = (E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096;
+  const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
   dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx);
 }
 
@@ -4046,7 +4130,7 @@ struct PipelineCaller {
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
     result->impl_->dflash2_alloc_tap();
-    result->impl_->dflash2_init_session(mf);
+    result->impl_->dflash2_init_session(mf, cfg.max_context);
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();

@@ -123,6 +123,26 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         std::vector<float>& out_ext_q,
                         double* out_ms);
 
+// Multi-slot batched DMTP (N = 1..8 concurrent requests in ONE GPU pass):
+int dmtp_max_batch_slots(const Session* s);
+bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,
+                              int hidden_dim, cudaStream_t target_st);
+struct DmtpBatchReq {
+  int req = -1;
+  int32_t root_token = -1;
+  int root_pos = 0;
+  int32_t t1_token = -1;
+  float t1_prob = 0.0f;
+  int cap = 0;
+  int32_t eos_token = -1;
+  bool is_relaxed = false;
+};
+bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
+                        std::vector<std::vector<int32_t>>& out_ext_tokens,
+                        std::vector<std::vector<float>>& out_ext_q,
+                        std::vector<uint8_t>& out_handled,
+                        double* out_ms);
+
 void reset_stats(Session* s);
 std::string stats_report(Session* s);
 

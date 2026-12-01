@@ -463,7 +463,7 @@ struct SpecEngine::Impl {
   float d2_mtp_next_p = 0.0f;
   bool d2_mtp_next_rel = false;
   void dflash2_alloc_tap();
-  void dflash2_init_session(const gguf::ModelFiles& mf);
+  void dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint = 0);
   void dflash2_release();
   std::unique_ptr<SideDrafterPool> side_pool;
   TreePolicy side_last_pol{};
