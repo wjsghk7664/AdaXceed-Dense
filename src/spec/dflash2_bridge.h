@@ -41,6 +41,7 @@ void enqueue_tap_final_mixed(const exec::WindowHeader* d_hdr, int R_bucket,
                              void* tap_buf, int max_rows, cudaStream_t st);
 
 struct Session;
+bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-conditioned model
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
@@ -102,6 +103,25 @@ int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
                 double* out_wait_ms);
 
 int hybrid_handoff_depth(); // env VX_DFLASH2_HANDOFF_D (default 2)
+
+// DMTP (Experimental: Native MTP T1 + DFlash2 Parallel Continuation):
+// 1) capture_dmtp_hidden(): stages target post-norm MTP head input `d_mixed_row[hidden_dim]`
+//    asynchronously (direct GPU-to-GPU P2P when supported, else pinned async D2H).
+// 2) dmtp_min_t1_p(): effective T1 confidence gate (0 when VX_DMTP_FULL=1 or gate disabled).
+// 3) kick_dmtp_async(): non-blocking dispatch on Worker 0 right after pass-0 collect so DMTP
+//    overlaps with PLE prefetch, TreeBuilder, and suffix matching (~200 ns on main thread).
+// 4) propose_dmtp_chain(): collects the async DMTP result (or launches on demand if not kicked /
+//    T1 changed) and applies discrete bucket-aware cutoff (R=2/4/8/16) or full B-2 emission.
+bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidden_dim, cudaStream_t target_st);
+float dmtp_min_t1_p(const Session* s, bool is_relaxed);
+void note_dmtp_skip_low_t1(Session* s);
+bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
+bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
+                        int32_t t1_token, float t1_prob,
+                        int cap, int32_t eos_token, bool is_relaxed,
+                        std::vector<int32_t>& out_ext_tokens,
+                        std::vector<float>& out_ext_q,
+                        double* out_ms);
 
 void reset_stats(Session* s);
 std::string stats_report(Session* s);

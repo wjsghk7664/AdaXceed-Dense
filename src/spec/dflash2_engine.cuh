@@ -469,13 +469,132 @@ struct D2DraftCtrl {
   int32_t anchor;
   int32_t start_pos;
   int32_t ctx_len;
-  int32_t pad;
+  int32_t t1_token; // -1 for vanilla DFlash2; >= 0 for DMTP Native-MTP T1 in slot 1
 };
 
 __global__ void d2_set_blk_tokens_kernel(const D2DraftCtrl* __restrict__ ctrl, int B, int32_t mask_tok,
                                          int32_t* __restrict__ out_toks) {
   const int i = static_cast<int>(threadIdx.x);
-  if (i < B) out_toks[i] = (i == 0) ? ctrl->anchor : mask_tok;
+  if (i < B) {
+    if (i == 0) out_toks[i] = ctrl->anchor;
+    else if (i == 1 && ctrl->t1_token >= 0) out_toks[i] = ctrl->t1_token;
+    else out_toks[i] = mask_tok;
+  }
+}
+
+// DMTP T1 conditioner pre-projection: Block 0 = RMSNorm(E(T1), norm1) -> out[0..H-1],
+// Block 1 = RMSNorm(h_MTP, norm2) -> out[H..2H-1] (matches T1Conditioner in sglang-dmtp).
+__global__ void d2_dmtp_t1_norm_concat_kernel(const float* __restrict__ t1_emb,
+                                              const float* __restrict__ mtp_hid,
+                                              const float* __restrict__ norm1,
+                                              const float* __restrict__ norm2,
+                                              int H, float eps,
+                                              __half* __restrict__ out_cat_f16) {
+  __shared__ float smem[32];
+  const int b = static_cast<int>(blockIdx.x); // 0 = E(T1), 1 = h_MTP
+  if (b >= 2) return;
+  const float* x = (b == 0) ? t1_emb : mtp_hid;
+  const float* w = (b == 0) ? norm1 : norm2;
+  __half* dst = out_cat_f16 + static_cast<int64_t>(b) * H;
+  float ss = 0.0f;
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    const float v = x[i];
+    ss = fmaf(v, v, ss);
+  }
+  const int lane = static_cast<int>(threadIdx.x) & 31;
+  const int warp = static_cast<int>(threadIdx.x) >> 5;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, off);
+  if (lane == 0) smem[warp] = ss;
+  __syncthreads();
+  if (warp == 0) {
+    const int nwarps = static_cast<int>(blockDim.x) >> 5;
+    float s = (lane < nwarps) ? smem[lane] : 0.0f;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+    if (lane == 0) smem[0] = rsqrtf(s / static_cast<float>(H) + eps);
+  }
+  __syncthreads();
+  const float inv = smem[0];
+  for (int i = static_cast<int>(threadIdx.x); i < H; i += static_cast<int>(blockDim.x)) {
+    dst[i] = __float2half_rn(x[i] * inv * w[i]);
+  }
+}
+
+__global__ void d2_dmtp_t1_add_residual_kernel(float* __restrict__ t1_emb_io,
+                                               const float* __restrict__ delta, int H) {
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (i < H) t1_emb_io[i] += delta[i];
+}
+
+// Helper: exact dot product of 4 packed Q8 bytes (pre-xored 0x80) with 4 FP16 inputs in FP32.
+__device__ __forceinline__ float d2_dot4_q8_h4(uint32_t q4, uint32_t h01, uint32_t h23) {
+  const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&h01));
+  const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&h23));
+  const float q0 = static_cast<float>(static_cast<int>( q4        & 0xffu) - 128);
+  const float q1 = static_cast<float>(static_cast<int>((q4 >>  8) & 0xffu) - 128);
+  const float q2 = static_cast<float>(static_cast<int>((q4 >> 16) & 0xffu) - 128);
+  const float q3 = static_cast<float>(static_cast<int>((q4 >> 24) & 0xffu) - 128);
+  return fmaf(q3, f23.y, fmaf(q2, f23.x, fmaf(q1, f01.y, q0 * f01.x)));
+}
+
+// Fused M=1 Q8_0 GEMV + Residual Add for DMTP `mtp_prefix_conditioner.linear_fc` ([N, K] x [K] -> y_io[N] += delta):
+//   - Consumes the exact lane-native `d2_pack_f16_to_q8_mma64_kernel` layout (N%8==0, K%64==0).
+//   - 1 warp computes all 8 output rows in a tile simultaneously (4 lanes per row across K), 0 SMEM, 0 split-K,
+//     100% coalesced 16B uint4 weight loads + L1-cached 10 KB FP16 input vector, in-place residual add!
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+d2_q8_gemv_add_kernel(const uint8_t* __restrict__ w_qs,
+                      const __half2* __restrict__ w_sc2,
+                      int N, int K,
+                      const __half* __restrict__ x_f16,
+                      float* __restrict__ y_io) {
+  const int tid  = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const int warp = tid >> 5;
+  const int nt8  = static_cast<int>(blockIdx.x) * WARPS + warp;
+  const int K64  = K >> 6;
+  if (nt8 >= (N >> 3) || K64 <= 0) return;
+
+  const int h  = lane >> 4;
+  const int qp = (lane & 15) >> 2;
+  const int t4 = lane & 3;
+  const int rr = (h << 2) | t4;  // 0..7 output row inside this 8-row tile
+  const int c0 = qp << 3;        // 0, 8, 16, 24 column offset within each 32-col sub-block
+
+  const int64_t tile0 = static_cast<int64_t>(nt8) * K64;
+  const uint4* wp = reinterpret_cast<const uint4*>(w_qs + tile0 * 512) + lane;
+  const __half2* sp = w_sc2 + tile0 * 8 + rr;
+
+  uint4 qv_cur = __ldg(wp);
+  __half2 sc_cur = __ldg(sp);
+  float acc = 0.0f;
+
+#pragma unroll 1
+  for (int k64 = 0; k64 < K64; ++k64) {
+    uint4 qv_nxt{};
+    __half2 sc_nxt{};
+    if (k64 + 1 < K64) {
+      qv_nxt = __ldg(wp + static_cast<int64_t>(k64 + 1) * 32);
+      sc_nxt = __ldg(sp + static_cast<int64_t>(k64 + 1) * 8);
+    }
+    const __half* xp = x_f16 + (k64 << 6) + c0;
+    const uint4 xv0 = __ldg(reinterpret_cast<const uint4*>(xp));
+    const uint4 xv1 = __ldg(reinterpret_cast<const uint4*>(xp + 32));
+    const float sc0 = __low2float(sc_cur);
+    const float sc1 = __high2float(sc_cur);
+    const float s0 = d2_dot4_q8_h4(qv_cur.x, xv0.x, xv0.y) + d2_dot4_q8_h4(qv_cur.y, xv0.z, xv0.w);
+    const float s1 = d2_dot4_q8_h4(qv_cur.z, xv1.x, xv1.y) + d2_dot4_q8_h4(qv_cur.w, xv1.z, xv1.w);
+    acc = fmaf(s0, sc0, fmaf(s1, sc1, acc));
+    qv_cur = qv_nxt;
+    sc_cur = sc_nxt;
+  }
+
+  acc += __shfl_xor_sync(0xffffffffu, acc, 4);
+  acc += __shfl_xor_sync(0xffffffffu, acc, 8);
+  if (qp == 0) {
+    y_io[nt8 * 8 + rr] += acc;
+  }
 }
 
 // One-time GPU Q6_K -> FP16 dequantizer for LM-head (`[V, 2560]` -> cuBLAS FP16 Tensor Core GEMM!)
@@ -2716,7 +2835,9 @@ __global__ void d2_candidate_select_kernel(const float* __restrict__ unary,     
   const int tid = static_cast<int>(threadIdx.x); // 0..511
   const int lane = tid & 31;
   const int k = tid >> 5; // 0..15 (1 warp per candidate!)
-  if (tid == 0) s_pred = ctrl ? ctrl->anchor : anchor_token_arg;
+  if (tid == 0) {
+    s_pred = (ctrl && ctrl->t1_token >= 0) ? ctrl->t1_token : (ctrl ? ctrl->anchor : anchor_token_arg);
+  }
   __syncthreads();
 
   for (int pos = 0; pos < M; ++pos) {
@@ -2876,6 +2997,15 @@ class DFlash2Engine {
   D2Mat fc;
   float* d_hidden_norm = nullptr;
   float* d_norm = nullptr;
+  // Optional DMTP T1 residual conditioner (`mtp_prefix_conditioner.*`)
+  bool is_dmtp = false;
+  float* d_t1_norm1 = nullptr;
+  float* d_t1_norm2 = nullptr;
+  D2Mat t1_fc;
+  float* d_mtp_hid = nullptr;
+  float* h_mtp_hid = nullptr;
+  __half* d_t1_cat = nullptr;   // [8, 2*kH] (padded to 8 rows for FP16 Tensor Core matmul_f32)
+  float* d_t1_delta = nullptr;  // [8, kH]
   D2Layer layers[kLayers];
   D2Mat sel_hproj;
   __half* d_pred_cb = nullptr;
@@ -2944,9 +3074,17 @@ class DFlash2Engine {
     if (handle) { cublas.destroy_fn(handle); handle = nullptr; }
     if (st) { cudaStreamDestroy(st); st = nullptr; }
     fc.free();
+    t1_fc.free();
     head_f16.free();
     if (d_hidden_norm) { cudaFree(d_hidden_norm); d_hidden_norm = nullptr; }
     if (d_norm) { cudaFree(d_norm); d_norm = nullptr; }
+    if (d_t1_norm1) { cudaFree(d_t1_norm1); d_t1_norm1 = nullptr; }
+    if (d_t1_norm2) { cudaFree(d_t1_norm2); d_t1_norm2 = nullptr; }
+    if (d_mtp_hid) { cudaFree(d_mtp_hid); d_mtp_hid = nullptr; }
+    if (d_t1_cat) { cudaFree(d_t1_cat); d_t1_cat = nullptr; }
+    if (d_t1_delta) { cudaFree(d_t1_delta); d_t1_delta = nullptr; }
+    if (h_mtp_hid) { cudaFreeHost(h_mtp_hid); h_mtp_hid = nullptr; }
+    is_dmtp = false;
     for (int l = 0; l < kLayers; ++l) {
       auto& L = layers[l];
       if (L.d_in_norm) cudaFree(L.d_in_norm);
@@ -3112,10 +3250,37 @@ class DFlash2Engine {
     if (cublas.set_math_fn) cublas.set_math_fn(handle, CublasApi::MATH_TC);
 
     SafetensorsFile sf;
-    sf.open(dflash2_dir + "/model.safetensors");
+    {
+      std::string st_path;
+      const auto ends_with = [](const std::string& s, const char* suf) {
+        const size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+      };
+      if (ends_with(dflash2_dir, ".safetensors")) {
+        st_path = dflash2_dir;
+      } else {
+        const std::string p1 = dflash2_dir + "/model.safetensors";
+        const std::string p2 = dflash2_dir + "/model-00001-of-00001.safetensors";
+        if (std::ifstream(p1, std::ios::binary).good()) st_path = p1;
+        else if (std::ifstream(p2, std::ios::binary).good()) st_path = p2;
+        else st_path = p1;
+      }
+      sf.open(st_path);
+    }
     load_mat(sf, "fc.weight", kH, 5 * kH, fc, true, q4_all);
     d_hidden_norm = load_bf16_as_f32(sf, "hidden_norm.weight", kH);
     d_norm = load_bf16_as_f32(sf, "norm.weight", kH);
+    is_dmtp = (sf.tensors.count("mtp_prefix_conditioner.linear_fc.weight") > 0);
+    if (is_dmtp) {
+      d_t1_norm1 = load_bf16_as_f32(sf, "mtp_prefix_conditioner.norm1.weight", kH);
+      d_t1_norm2 = load_bf16_as_f32(sf, "mtp_prefix_conditioner.norm2.weight", kH);
+      load_mat(sf, "mtp_prefix_conditioner.linear_fc.weight", kH, 2 * kH, t1_fc, true, false);
+      D2_CK(cudaMalloc(&d_mtp_hid, static_cast<size_t>(kH) * sizeof(float)));
+      D2_CK(cudaMallocHost(&h_mtp_hid, static_cast<size_t>(kH) * sizeof(float)));
+      D2_CK(cudaMalloc(&d_t1_cat, static_cast<size_t>(8) * (2 * kH) * sizeof(__half)));
+      D2_CK(cudaMemset(d_t1_cat, 0, static_cast<size_t>(8) * (2 * kH) * sizeof(__half)));
+      D2_CK(cudaMalloc(&d_t1_delta, static_cast<size_t>(8) * kH * sizeof(float)));
+    }
     for (int l = 0; l < kLayers; ++l) {
       const std::string p = "layers." + std::to_string(l) + ".";
       auto& L = layers[l];
@@ -3517,10 +3682,26 @@ class DFlash2Engine {
   }
 
   void enqueue_draft_body(int B, bool use_selector) {
-    const int M = B - 1;
+    // DMTP runs all B query rows [A, T1*, MASK...] through the 5 draft layers, then scores rows 1..B-2
+    // (M = B - 2: for B=8, rows 1..6 predict T2..T7 conditioned on Native MTP T1 -> 7 total drafts = R=8 verify).
+    const int M = is_dmtp ? std::max(0, B - 2) : (B - 1);
     const int qkv_stride = kQDim + 2 * kKVDim;
     d2_set_blk_tokens_kernel<<<1, 32, 0, st>>>(d_ctrl, B, kMaskTok, d_blk_toks);
     d2_embed_iq4xs_kernel<<<dim3(kH / 256, B), 8, 0, st>>>(d_emb_raw, emb_row_bytes, d_blk_toks, B, kH, d_hidden);
+    if (is_dmtp && B >= 2) {
+      d2_dmtp_t1_norm_concat_kernel<<<2, 256, 0, st>>>(d_hidden + kH, d_mtp_hid, d_t1_norm1, d_t1_norm2, kH, kEps, d_t1_cat);
+      if (t1_fc.use_q8 && !t1_fc.use_q4 && (t1_fc.N % 8 == 0) && (t1_fc.K % 64 == 0)) {
+        constexpr int WARPS = 4;
+        const int grid_x = ((t1_fc.N >> 3) + WARPS - 1) / WARPS;
+        d2_q8_gemv_add_kernel<WARPS><<<grid_x, WARPS * 32, 0, st>>>(
+            reinterpret_cast<const uint8_t*>(t1_fc.d_q8),
+            reinterpret_cast<const __half2*>(t1_fc.d_q8s),
+            t1_fc.N, t1_fc.K, d_t1_cat, d_hidden + kH);
+      } else {
+        matmul_f32(t1_fc, d_t1_cat, 1, d_t1_delta);
+        d2_dmtp_t1_add_residual_kernel<<<(kH + 255) / 256, 256, 0, st>>>(d_hidden + kH, d_t1_delta, kH);
+      }
+    }
 
     for (int l = 0; l < kLayers; ++l) {
       const auto& L = layers[l];
@@ -3639,7 +3820,7 @@ class DFlash2Engine {
     h_ctrl->anchor = anchor_token;
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
-    h_ctrl->pad = 0;
+    h_ctrl->t1_token = -1;
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (!graph_exec[B]) {
@@ -3679,7 +3860,7 @@ class DFlash2Engine {
     h_ctrl->anchor = anchor_token;
     h_ctrl->start_pos = start_pos;
     h_ctrl->ctx_len = ctx_len;
-    h_ctrl->pad = 0;
+    h_ctrl->t1_token = -1;
     D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
 
     if (use_selector && B >= 2 && B <= 16) {
@@ -3732,6 +3913,108 @@ class DFlash2Engine {
     for (int m = 0; m < M; ++m) {
       out_toks[m] = h_out_toks[m];
       if (out_probs) out_probs[m] = h_out_probs[m];
+    }
+  }
+
+  // Async staged DMTP launch: assumes `d_mtp_hid` was either populated directly via GPU-to-GPU P2P
+  // (`need_h2d_copy == false`, ordered by `wait_ev`) or staged in pinned `h_mtp_hid` (`need_h2d_copy == true`).
+  // Launches the CUDA Graph on `st` and synchronizes `st` (called on Worker 0 or sync fallback).
+  void run_draft_block_dmtp_staged(int32_t anchor_token, int32_t t1_token,
+                                   int start_pos, int block_size,
+                                   bool need_h2d_copy, cudaEvent_t wait_ev,
+                                   int32_t* out_toks, float* out_probs = nullptr) {
+    const int B = std::min(block_size, max_block);
+    const int M = B - 2;
+    if (!is_dmtp || M <= 0 || t1_token < 0) return;
+    D2_CK(cudaSetDevice(dev));
+
+    if (wait_ev) {
+      if (need_h2d_copy) {
+        D2_CK(cudaEventSynchronize(wait_ev));
+      } else {
+        D2_CK(cudaStreamWaitEvent(st, wait_ev, 0));
+      }
+    }
+    if (need_h2d_copy) {
+      D2_CK(cudaMemcpyAsync(d_mtp_hid, h_mtp_hid, static_cast<size_t>(kH) * sizeof(float), cudaMemcpyHostToDevice, st));
+    }
+
+    h_ctrl->anchor = anchor_token;
+    h_ctrl->start_pos = start_pos;
+    h_ctrl->ctx_len = ctx_len;
+    h_ctrl->t1_token = t1_token;
+    D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
+
+    if (B >= 3 && B <= 16) {
+      if (!graph_exec[B]) {
+        enqueue_draft_body(B, true);
+        D2_CK(cudaStreamSynchronize(st));
+        cudaGraph_t g = nullptr;
+        D2_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed));
+        try {
+          enqueue_draft_body(B, true);
+          D2_CK(cudaStreamEndCapture(st, &g));
+          D2_CK(cudaGraphInstantiate(&graph_exec[B], g, nullptr, nullptr, 0));
+          cudaGraphDestroy(g);
+          g = nullptr;
+        } catch (...) {
+          cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+          if (cudaStreamIsCapturing(st, &cs) == cudaSuccess && cs != cudaStreamCaptureStatusNone) {
+            cudaGraph_t abandoned = nullptr;
+            (void)cudaStreamEndCapture(st, &abandoned);
+            if (abandoned) cudaGraphDestroy(abandoned);
+          }
+          (void)cudaGetLastError();
+          if (g) cudaGraphDestroy(g);
+          throw;
+        }
+      } else {
+        D2_CK(cudaGraphLaunch(graph_exec[B], st));
+        D2_CK(cudaStreamSynchronize(st));
+      }
+      for (int m = 0; m < M; ++m) {
+        out_toks[m] = h_out_toks[m];
+        if (out_probs) out_probs[m] = h_out_probs[m];
+      }
+      return;
+    }
+
+    enqueue_draft_body(B, true);
+    D2_CK(cudaStreamSynchronize(st));
+    for (int m = 0; m < M; ++m) {
+      out_toks[m] = h_out_toks[m];
+      if (out_probs) out_probs[m] = h_out_probs[m];
+    }
+  }
+
+  // DMTP block drafting: conditions slot 1 on Native MTP `t1_token` + `h_mtp_hidden_f32[kH]`,
+  // runs all B rows (default B=8) via CUDA Graph, and emits M = B - 2 continuation tokens (T2..T_{B-1}).
+  void draft_block_dmtp(int32_t anchor_token, int32_t t1_token, const float* h_mtp_hidden_f32,
+                        int start_pos, int block_size,
+                        int32_t* out_toks, float* out_probs = nullptr, bool use_selector = true) {
+    const int B = std::min(block_size, max_block);
+    const int M = B - 2;
+    if (!is_dmtp || M <= 0 || t1_token < 0 || !h_mtp_hidden_f32) return;
+    D2_CK(cudaSetDevice(dev));
+    std::memcpy(h_mtp_hid, h_mtp_hidden_f32, static_cast<size_t>(kH) * sizeof(float));
+    if (use_selector) {
+      run_draft_block_dmtp_staged(anchor_token, t1_token, start_pos, block_size,
+                                  /*need_h2d_copy=*/true, /*wait_ev=*/nullptr, out_toks, out_probs);
+      return;
+    }
+    D2_CK(cudaMemcpyAsync(d_mtp_hid, h_mtp_hid, static_cast<size_t>(kH) * sizeof(float), cudaMemcpyHostToDevice, st));
+    h_ctrl->anchor = anchor_token;
+    h_ctrl->start_pos = start_pos;
+    h_ctrl->ctx_len = ctx_len;
+    h_ctrl->t1_token = t1_token;
+    D2_CK(cudaMemcpyAsync(d_ctrl, h_ctrl, sizeof(D2DraftCtrl), cudaMemcpyHostToDevice, st));
+    enqueue_draft_body(B, false);
+    std::vector<int32_t> tmp_top(static_cast<size_t>(M) * kTopK);
+    D2_CK(cudaMemcpyAsync(tmp_top.data(), d_top_i, tmp_top.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    D2_CK(cudaStreamSynchronize(st));
+    for (int m = 0; m < M; ++m) {
+      out_toks[m] = tmp_top[static_cast<size_t>(m) * kTopK];
+      if (out_probs) out_probs[m] = 0.99f;
     }
   }
 };

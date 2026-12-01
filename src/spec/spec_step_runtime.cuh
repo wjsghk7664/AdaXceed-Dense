@@ -1034,6 +1034,7 @@
     std::vector<int32_t> tok;
     std::vector<float> p;
     std::vector<float> z;
+    bool dmtp_hid_staged = false;  // DMTP: post-norm Native MTP head input `mixed` staged asynchronously
     bool ok = false;
   };
   std::vector<RootQ> run_true_steps(const std::vector<int>& rs, bool keep_last_unknown, const std::vector<uint8_t>& want_z,
@@ -1108,6 +1109,9 @@
         RootQ& r = out[i];
         r.tok.assign(h_topk_tok + row * K, h_topk_tok + (row + 1) * K);
         r.p.assign(h_topk_p + row * K, h_topk_p + (row + 1) * K);
+        if (rs.size() == 1 && dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
+          r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+        }
         if (i < want_z.size() && want_z[i]) {
           ensure_mtp_logits(true);
           r.z.resize(static_cast<size_t>(D.vocab));
@@ -1215,6 +1219,9 @@
       RootQ& r = out[i];
       r.tok.assign(h_topk_tok + row * K, h_topk_tok + (row + 1) * K);
       r.p.assign(h_topk_p + row * K, h_topk_p + (row + 1) * K);
+      if (rs.size() == 1 && dflash2_sess && dflash2::is_dmtp(dflash2_sess) && mixed && D.H > 0) {
+        r.dmtp_hid_staged = dflash2::capture_dmtp_hidden(dflash2_sess, rs[i], mixed + static_cast<size_t>(row) * D.H, D.H, st);
+      }
       if (i < want_z.size() && want_z[i]) {
         ensure_mtp_logits(true);
         r.z.resize(static_cast<size_t>(D.vocab));
@@ -1293,7 +1300,7 @@
                                std::vector<Decider*>& decs) {
     const size_t N = rs.size();
     std::vector<DraftTree> out(N);
-    if (dflash2_sess && dflash2::live_enabled() && !mtp && N == 1) {
+    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
       const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
                                    (!cfgs[0] || (!cfgs[0]->grammar && cfgs[0]->repeat_penalty == 1.f &&
                                                  cfgs[0]->presence_penalty == 0.f && cfgs[0]->frequency_penalty == 0.f &&
@@ -1705,6 +1712,31 @@
       }
     }
     gmark(G_P0_COLLECT);
+    const bool d2_dmtp_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && !(pw_mode() && N == 1);
+    const int cap_dmtp = [&]() -> int {
+      if (!d2_dmtp_on) return 0;
+      const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
+      // Use pols[0].max_nodes so VX_PROSE_CAP3=1 (intended for sequential MTP) does not clip single-pass parallel DMTP.
+      const int pol_max = std::max<int>({pols[0].max_nodes, eff_pols[0].max_nodes, eff_pols[0].burst_max_nodes});
+      return std::max(0, std::min<int>({pol_max, std::min(Rm, Rw) - 1, ctx_room}));
+    }();
+    if (d2_dmtp_on && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
+        !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && !rootq[0].tok.empty() && cap_dmtp >= 2) {
+      int32_t k_tok = rootq[0].tok[0];
+      float k_p = rootq[0].p.empty() ? 0.0f : rootq[0].p[0];
+      const size_t nk = std::min(rootq[0].tok.size(), rootq[0].p.size());
+      for (size_t k = 1; k < nk; ++k) {
+        if (rootq[0].p[k] > k_p || (rootq[0].p[k] == k_p && rootq[0].tok[k] < k_tok)) {
+          k_p = rootq[0].p[k];
+          k_tok = rootq[0].tok[k];
+        }
+      }
+      const int32_t eos_tok0 = E ? E->eos : -1;
+      const bool is_rel0 = (cfgs[0] != nullptr && cfgs[0]->relaxed());
+      if (k_tok >= 0 && k_tok != eos_tok0 && k_p >= dflash2::dmtp_min_t1_p(dflash2_sess, is_rel0)) {
+        (void)dflash2::kick_dmtp_async(dflash2_sess, rs[0], roots[0], rq(rs[0]).pos, k_tok);
+      }
+    }
     if (pw_mode() && N == 1 && rootq.size() == 1) pw_note_draft(eff_pols[0], decs[0], rootq[0].tok, rootq[0].p, rootq[0].ok);  // L1
     if (!vx_mtp_fast_chain_on()) ple_ahead_new();
     // q of a drafted node: top-k from the device (deterministic trees), or the exact q' of the request's transforms
@@ -1858,7 +1890,7 @@
     std::vector<uint8_t> d2_tried(N, 0);
     std::vector<DraftTree> sfx_trees(N);
     std::vector<SuffixMatch> sfx_prev(N);
-    const bool d2_hybrid_on = mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && (N == 1) && !(pw_mode() && N == 1);
+    const bool d2_hybrid_on = mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
     const int d2_handoff_d = d2_hybrid_on ? dflash2::hybrid_handoff_depth() : 999;
     auto sfx_eligible = [&](size_t i) -> bool {
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
@@ -1926,6 +1958,52 @@
         if (sfx_done[i] && ple_ahead_on()) {
           if (ple_seen[i] < sfx_trees[i].nodes.size()) ple_ahead_nodes(rq(rs[i]), sfx_trees[i], ple_seen[i]);
           ple_seen[i] = sfx_trees[i].nodes.size();
+        }
+      }
+    }
+    // DMTP (Experimental: Native MTP T1 + DFlash2 Parallel Continuation): collects Worker-0 async draft
+    // right after pass-0 MTP & 0-ms suffix takeover, gated by T1 confidence so low-confidence prose
+    // windows fall back cleanly to cheap sequential Native MTP passes.
+    if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
+        !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && cap_dmtp >= 2) {
+      static const bool dmtp_force_t1 = [] {
+        const char* s = std::getenv("VX_DMTP_FORCE_T1");
+        return s && *s && std::atoi(s) != 0;
+      }();
+      const DraftTree& bt = bs[0].tree();
+      const int32_t eos_tok = E ? E->eos : -1;
+      bool have_t1 = (bt.nodes.size() >= 2);
+      int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
+      float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
+      bool forced_t1 = false;
+      if (!have_t1 && dmtp_force_t1 && !rootq[0].tok.empty() && rootq[0].tok[0] >= 0) {
+        t1_tok = rootq[0].tok[0];
+        t1_p = rootq[0].p.empty() ? 0.5f : rootq[0].p[0];
+        have_t1 = true;
+        forced_t1 = true;
+      }
+      if (have_t1 && t1_tok != eos_tok) {
+        const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
+        const float min_t1 = dflash2::dmtp_min_t1_p(dflash2_sess, is_rel);
+        if (t1_p < min_t1) {
+          dflash2::note_dmtp_skip_low_t1(dflash2_sess);
+        } else {
+          std::vector<int32_t> ext_toks;
+          std::vector<float> ext_q;
+          double dms = 0.0;
+          if (dflash2::propose_dmtp_chain(dflash2_sess, rs[0], roots[0], rq(rs[0]).pos,
+                                          t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms)) {
+            draft_ms_sum += dms;
+            sfx_trees[0] = bt;
+            if (forced_t1) append_chain_suffix(sfx_trees[0], &t1_tok, 1);
+            if (!ext_toks.empty())
+              append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
+            sfx_done[0] = 1;
+            if (ple_ahead_on()) {
+              if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
+              ple_seen[0] = sfx_trees[0].nodes.size();
+            }
+          }
         }
       }
     }

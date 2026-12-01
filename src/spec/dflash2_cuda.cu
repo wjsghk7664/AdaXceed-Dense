@@ -265,6 +265,49 @@ struct Session {
   bool use_suffix = false;
   bool bucket_pad = false;
   bool use_q8 = true;
+  bool is_dmtp = false;
+  bool dmtp_full = false;
+  bool dmtp_p2p_env = true;
+  bool dmtp_p2p_ok = false;
+  bool dmtp_early_kick = true;
+  bool dmtp_bucket_cost = true;
+  float gamma_dmtp = 1.00f;
+  float gamma_dmtp_relax = 0.85f;
+  float dmtp_min_t1_p = 0.55f;
+  float dmtp_min_t1_p_relax = 0.40f;
+  float dmtp_r2_ms = 9.60f;
+  float dmtp_r4_ms = 10.70f;
+  float dmtp_r8_ms = 14.50f;
+  float dmtp_r16_ms = 18.50f;
+  cudaEvent_t dmtp_hid_ev = nullptr;
+  bool dmtp_hid_need_h2d = true;
+  int dmtp_hid_req = -1;
+  struct DmtpJob {
+    uint64_t seq = 0;
+    int req = -1;
+    int32_t root = -1;
+    int pos = 0;
+    int32_t t1_tok = -1;
+    int B = 8;
+    bool need_h2d = true;
+  };
+  struct DmtpResult {
+    bool valid = false;
+    int req = -1;
+    int32_t root = -1;
+    int pos = 0;
+    int32_t t1_tok = -1;
+    int B = 8;
+    int32_t toks[16] = {};
+    float probs[16] = {};
+    double draft_ms = 0.0;
+    double wait_ingest_ms = 0.0;
+  };
+  DmtpJob dmtp_job{};
+  DmtpResult dmtp_res{};
+  uint64_t dmtp_submitted_seq = 0;
+  std::atomic<uint64_t> dmtp_job_seq{0};
+  std::atomic<uint64_t> dmtp_done_seq{0};
   std::string tap_dir;
   std::string model_dir;
   std::string vocab_file;
@@ -482,6 +525,28 @@ struct Session {
   double total_worker_ms = 0.0;
   double total_l45_lead_ms = 0.0;
   double total_a1_after_commit_ms = 0.0;
+  uint64_t total_dmtp_drafts = 0;
+  uint64_t total_dmtp_ext_toks = 0;
+  uint64_t total_dmtp_skipped_low_t1 = 0;
+  uint64_t total_dmtp_early_hits = 0;
+  double total_dmtp_ms = 0.0;
+  double total_dmtp_wait_ms = 0.0;
+
+  void wait_dmtp_idle() {
+    if (worker_thr.joinable() && dmtp_submitted_seq > 0) {
+      const uint64_t dtgt = dmtp_submitted_seq;
+      if (dmtp_done_seq.load(std::memory_order_acquire) < dtgt) {
+        wake_worker0();
+        while (dmtp_done_seq.load(std::memory_order_acquire) < dtgt) {
+#if defined(_MSC_VER)
+          _mm_pause();
+#elif defined(__x86_64__)
+          __builtin_ia32_pause();
+#endif
+        }
+      }
+    }
+  }
 
   void wait_worker_idle() {
     if (worker_thr.joinable()) {
@@ -492,6 +557,7 @@ struct Session {
         __builtin_ia32_pause();
 #endif
       }
+      wait_dmtp_idle();
       if (early_l45_on && last_armed_l45_seq > 0 && h_l45_done) {
         const uint64_t d = *h_l45_done;
         if (d > 0) {
@@ -774,6 +840,7 @@ struct Session {
     worker_pinned_cpu = pin_thread_to_device_numa(draft_device, "VX_DFLASH2_WORKER_CPU");
     cudaSetDevice(draft_device);
     uint64_t last_seq = 0;
+    uint64_t last_dmtp_seq = 0;
     while (true) {
       auto poll_l45 = [&]() -> uint64_t {
         if (!early_l45_on || !h_l45_done) return 0ULL;
@@ -787,12 +854,14 @@ struct Session {
 
       uint64_t cur = job_seq.load(std::memory_order_acquire);
       uint64_t cur_l45 = poll_l45();
-      if (cur == last_seq && cur_l45 == 0ULL) {
+      uint64_t cur_dmtp = dmtp_job_seq.load(std::memory_order_acquire);
+      if (cur == last_seq && cur_l45 == 0ULL && cur_dmtp == last_dmtp_seq) {
         auto spin_t0 = std::chrono::steady_clock::now();
         while (true) {
           cur = job_seq.load(std::memory_order_acquire);
           cur_l45 = poll_l45();
-          if (cur != last_seq || cur_l45 != 0ULL) break;
+          cur_dmtp = dmtp_job_seq.load(std::memory_order_acquire);
+          if (cur != last_seq || cur_l45 != 0ULL || cur_dmtp != last_dmtp_seq) break;
           if (worker_stop.load(std::memory_order_acquire)) return;
           if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - spin_t0).count() > 25.0) {
             std::unique_lock<std::mutex> lk(wake_mu);
@@ -800,12 +869,14 @@ struct Session {
             wake_cv.wait(lk, [&] {
               return worker_stop.load(std::memory_order_acquire) ||
                      job_seq.load(std::memory_order_acquire) != last_seq ||
+                     dmtp_job_seq.load(std::memory_order_acquire) != last_dmtp_seq ||
                      (early_l45_on && h_l45_done && *h_l45_done > w0_l45_seq) ||
                      (early_l45_on && h_l45_armed && *h_l45_armed > w0_l45_seq);
             });
             worker_sleeping.store(false, std::memory_order_release);
             cur = job_seq.load(std::memory_order_acquire);
             cur_l45 = poll_l45();
+            cur_dmtp = dmtp_job_seq.load(std::memory_order_acquire);
             break;
           }
 #if defined(__x86_64__)
@@ -816,7 +887,7 @@ struct Session {
       if (cur_l45 != 0ULL) {
         do_early_l45_w0(cur_l45);
       }
-      if (cur == last_seq) {
+      if (cur == last_seq && cur_dmtp == last_dmtp_seq) {
         if (worker_stop.load(std::memory_order_acquire)) return;
         continue;
       }
@@ -900,6 +971,28 @@ struct Session {
         res.worker_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
         res.finish_ns = steady_now_ns();
         done_seq.store(last_seq, std::memory_order_release);
+      }
+      cur_dmtp = dmtp_job_seq.load(std::memory_order_acquire);
+      while (last_dmtp_seq < cur_dmtp) {
+        ++last_dmtp_seq;
+        const DmtpJob dj = dmtp_job;
+        DmtpResult dr{};
+        auto td0 = std::chrono::steady_clock::now();
+        if (engine && is_dmtp && dj.seq == last_dmtp_seq &&
+            active_live_req == dj.req && engine->ctx_len == dj.pos &&
+            dj.pos + 1 < max_ctx && dj.B >= 3 && dj.t1_tok >= 0) {
+          engine->run_draft_block_dmtp_staged(dj.root, dj.t1_tok, dj.pos, dj.B,
+                                              dj.need_h2d, dmtp_hid_ev, dr.toks, dr.probs);
+          dr.valid = true;
+          dr.req = dj.req;
+          dr.root = dj.root;
+          dr.pos = dj.pos;
+          dr.t1_tok = dj.t1_tok;
+          dr.B = dj.B;
+          dr.draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
+        }
+        dmtp_res = dr;
+        dmtp_done_seq.store(last_dmtp_seq, std::memory_order_release);
       }
     }
   }
@@ -1151,7 +1244,23 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (const char* td = std::getenv("VX_DFLASH2_TAP_DIR"); td && *td) s->tap_dir = td;
   if (const char* md = std::getenv("VX_DFLASH2_MODEL"); md && *md) s->model_dir = md;
   if (const char* vf = std::getenv("VX_DFLASH2_VOCAB"); vf && *vf) s->vocab_file = vf;
-  if (const char* bs = std::getenv("VX_DFLASH2_BLOCK"); bs && *bs) s->block_size = std::clamp(std::atoi(bs), 2, 16);
+  bool bs_explicit = false;
+  if (const char* bs = std::getenv("VX_DFLASH2_BLOCK"); bs && *bs) {
+    s->block_size = std::clamp(std::atoi(bs), 2, 16);
+    bs_explicit = true;
+  }
+  if (const char* df = std::getenv("VX_DMTP_FULL"); df && *df) s->dmtp_full = (std::atoi(df) != 0);
+  if (const char* dg = std::getenv("VX_DMTP_GAMMA"); dg && *dg) s->gamma_dmtp = std::strtof(dg, nullptr);
+  if (const char* dgr = std::getenv("VX_DMTP_GAMMA_RELAX"); dgr && *dgr) s->gamma_dmtp_relax = std::strtof(dgr, nullptr);
+  if (const char* dt1 = std::getenv("VX_DMTP_MIN_T1_P"); dt1 && *dt1) s->dmtp_min_t1_p = std::strtof(dt1, nullptr);
+  if (const char* dt1r = std::getenv("VX_DMTP_MIN_T1_P_RELAX"); dt1r && *dt1r) s->dmtp_min_t1_p_relax = std::strtof(dt1r, nullptr);
+  if (const char* dbc = std::getenv("VX_DMTP_BUCKET_COST"); dbc && *dbc) s->dmtp_bucket_cost = (std::atoi(dbc) != 0);
+  if (const char* r2 = std::getenv("VX_DMTP_R2_MS"); r2 && *r2) s->dmtp_r2_ms = std::strtof(r2, nullptr);
+  if (const char* r4 = std::getenv("VX_DMTP_R4_MS"); r4 && *r4) s->dmtp_r4_ms = std::strtof(r4, nullptr);
+  if (const char* r8 = std::getenv("VX_DMTP_R8_MS"); r8 && *r8) s->dmtp_r8_ms = std::strtof(r8, nullptr);
+  if (const char* r16 = std::getenv("VX_DMTP_R16_MS"); r16 && *r16) s->dmtp_r16_ms = std::strtof(r16, nullptr);
+  if (const char* dp2p = std::getenv("VX_DMTP_P2P"); dp2p && *dp2p) s->dmtp_p2p_env = (std::atoi(dp2p) != 0);
+  if (const char* dek = std::getenv("VX_DMTP_EARLY_KICK"); dek && *dek) s->dmtp_early_kick = (std::atoi(dek) != 0);
   if (const char* cm = std::getenv("VX_DFLASH2_CUTOFF_MODE"); cm && *cm) s->cutoff_mode = std::atoi(cm);
   if (const char* co = std::getenv("VX_DFLASH2_CUTOFF"); co && *co) s->cutoff = std::strtof(co, nullptr);
   if (const char* p0 = std::getenv("VX_DFLASH2_MIN_P0"); p0 && *p0) s->min_p0 = std::strtof(p0, nullptr);
@@ -1238,6 +1347,25 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     auto t0 = std::chrono::steady_clock::now();
     s->engine = std::make_unique<DFlash2Engine>();
     s->engine->init(s->draft_device, s->model_dir, gguf_shard1, s->vocab_file, s->use_q8, s->max_ctx);
+    s->is_dmtp = s->engine->is_dmtp;
+    if (s->is_dmtp) {
+      if (!bs_explicit) s->block_size = 8;
+      s->spec_a1_on = false;
+      cudaSetDevice(target_device);
+      cudaEventCreateWithFlags(&s->dmtp_hid_ev, cudaEventDisableTiming);
+      if (s->dmtp_p2p_env) {
+        if (s->draft_device == target_device) {
+          s->dmtp_p2p_ok = true;
+        } else {
+          int c1 = 0, c2 = 0;
+          if (cudaDeviceCanAccessPeer(&c1, target_device, s->draft_device) == cudaSuccess &&
+              cudaDeviceCanAccessPeer(&c2, s->draft_device, target_device) == cudaSuccess &&
+              c1 != 0 && c2 != 0) {
+            s->dmtp_p2p_ok = true;
+          }
+        }
+      }
+    }
     cudaSetDevice(s->draft_device);
     cudaEventCreateWithFlags(&s->ingest_done_ev, cudaEventDisableTiming);
     cudaEventCreateWithFlags(&s->draft_done_ev, cudaEventDisableTiming);
@@ -1281,10 +1409,14 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr,
-                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
-                 s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(), s->engine->vocab_head,
+                 "dflash2: LIVE engine loaded on dev=%d dev2=%d (target_dev=%d) model='%s' dmtp=%d(p2p=%d,ek=%d,bkt=%d,t1=%.2f/%.2f) head=%d q8=%d B=%d cm=%d gamma=%.2f/%.2f hyb=%.2f/%.2f dmtp_g=%.2f/%.2f(full=%d) cost=%.2f+%.2fr(leg=%d) async=%d worker=%d l45=%d spec_a1=%d(m%d) nb=%d handoff_d=%d agree=%d min_ext=%d in %.2fs\n",
+                 s->draft_device, s->draft_device2, target_device, s->model_dir.c_str(), s->is_dmtp ? 1 : 0,
+                 s->dmtp_p2p_ok ? 1 : 0, s->dmtp_early_kick ? 1 : 0, s->dmtp_bucket_cost ? 1 : 0,
+                 s->dmtp_min_t1_p, s->dmtp_min_t1_p_relax,
+                 s->engine->vocab_head,
                  s->use_q8 ? 1 : 0, s->block_size, s->cutoff_mode, s->gamma, s->gamma_relax,
-                 s->gamma_hyb, s->gamma_hyb_relax, s->t0_ms, s->trow_ms, s->legacy_cost ? 1 : 0,
+                 s->gamma_hyb, s->gamma_hyb_relax, s->gamma_dmtp, s->gamma_dmtp_relax, s->dmtp_full ? 1 : 0,
+                 s->t0_ms, s->trow_ms, s->legacy_cost ? 1 : 0,
                  s->async_prefetch ? 1 : 0, s->worker_on ? 1 : 0,
                  s->early_l45_on ? 1 : 0, (s->engine2 && s->spec_a1_on) ? 1 : 0, s->spec_a1_mode,
                  s->nonblock_handoff ? 1 : 0, hybrid_handoff_depth(), s->agree_mode, s->min_ext, sec);
@@ -1352,6 +1484,7 @@ void destroy_session(Session* s) {
   if (s->h_l45_armed) cudaFreeHost(const_cast<uint64_t*>(s->h_l45_armed));
   if (s->h_l45_done) cudaFreeHost(const_cast<uint64_t*>(s->h_l45_done));
   if (s->ready_ev) cudaEventDestroy(s->ready_ev);
+  if (s->dmtp_hid_ev) { cudaEventDestroy(s->dmtp_hid_ev); s->dmtp_hid_ev = nullptr; }
   if (s->copy_st) cudaStreamDestroy(s->copy_st);
   if (s->h_stage) cudaFreeHost(s->h_stage);
   if (prev >= 0) cudaSetDevice(prev);
@@ -1371,6 +1504,8 @@ void reset_req(Session* s, int req) {
   s->expected_spec_l45_seq = 0;
   s->expected_req = -1;
   s->wait_worker_idle();
+  s->dmtp_res.valid = false;
+  s->dmtp_hid_req = -1;
   s->w0_pred_valid = false;
   s->w0_pending_a1_pred_lseq = 0;
   s->flush_req_tap(req);
@@ -1713,7 +1848,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
       }
     }
 
-    j.do_draft = (!a1_hit && token >= 0 && pos + 1 < s->max_ctx && j.block_size >= 2);
+    j.do_draft = (!s->is_dmtp && !a1_hit && token >= 0 && pos + 1 < s->max_ctx && j.block_size >= 2);
     j.was_a1_hit = a1_hit;
     s->slot_seq[slot] = seq;
     const int64_t cns = s->staged_commit.commit_ns;
@@ -1737,7 +1872,7 @@ void on_bonus_token(Session* s, int req, int pos, int32_t token) {
   if (!s->tap_dir.empty() && req >= 0 && req < static_cast<int>(s->req_taps.size())) {
     s->req_taps[static_cast<size_t>(req)].bonus.emplace_back(pos, token);
   }
-  if (s->engine && s->async_prefetch && s->active_live_req == req && token >= 0 &&
+  if (s->engine && !s->is_dmtp && s->async_prefetch && s->active_live_req == req && token >= 0 &&
       pos == s->engine->ctx_len && pos + 1 < s->max_ctx && s->block_size >= 2) {
     int prev = -1;
     cudaGetDevice(&prev);
@@ -1765,6 +1900,211 @@ int hybrid_handoff_depth() {
     return (s && *s) ? std::max(1, std::atoi(s)) : 2;
   }();
   return v;
+}
+
+bool is_dmtp(const Session* s) { return s && s->is_dmtp; }
+
+float dmtp_min_t1_p(const Session* s, bool is_relaxed) {
+  if (!s || !s->is_dmtp || s->dmtp_full) return 0.0f;
+  return std::max(0.0f, is_relaxed ? s->dmtp_min_t1_p_relax : s->dmtp_min_t1_p);
+}
+
+void note_dmtp_skip_low_t1(Session* s) {
+  if (s) ++s->total_dmtp_skipped_low_t1;
+}
+
+bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidden_dim, cudaStream_t target_st) {
+  if (!s || !s->engine || !s->is_dmtp || !d_mixed_row || hidden_dim != DFlash2Engine::kH) return false;
+  // Ensure any previous background DMTP draft on Worker 0 finished reading d_mtp_hid/h_mtp_hid (~10 ms ago -> 0 ns).
+  s->wait_dmtp_idle();
+  const size_t bytes = static_cast<size_t>(DFlash2Engine::kH) * sizeof(float);
+  bool need_h2d = true;
+  if (s->dmtp_p2p_ok) {
+    cudaError_t err = (s->draft_device == s->target_device)
+        ? cudaMemcpyAsync(s->engine->d_mtp_hid, d_mixed_row, bytes, cudaMemcpyDeviceToDevice, target_st)
+        : cudaMemcpyPeerAsync(s->engine->d_mtp_hid, s->draft_device, d_mixed_row, s->target_device, bytes, target_st);
+    if (err == cudaSuccess) {
+      need_h2d = false;
+    } else {
+      (void)cudaGetLastError();
+      s->dmtp_p2p_ok = false;
+    }
+  }
+  if (need_h2d) {
+    if (cudaMemcpyAsync(s->engine->h_mtp_hid, d_mixed_row, bytes, cudaMemcpyDeviceToHost, target_st) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+  }
+  if (s->dmtp_hid_ev) {
+    (void)cudaEventRecord(s->dmtp_hid_ev, target_st);
+  }
+  s->dmtp_hid_need_h2d = need_h2d;
+  s->dmtp_hid_req = req;
+  return true;
+}
+
+bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token) {
+  if (!s || !s->engine || !s->is_dmtp || !s->worker_on || !s->dmtp_early_kick) return false;
+  if (s->dmtp_hid_req != req || t1_token < 0 || root_pos + 1 >= s->max_ctx) return false;
+  s->wait_dmtp_idle();
+  const uint64_t dseq = ++s->dmtp_submitted_seq;
+  s->dmtp_job.seq = dseq;
+  s->dmtp_job.req = req;
+  s->dmtp_job.root = root_token;
+  s->dmtp_job.pos = root_pos;
+  s->dmtp_job.t1_tok = t1_token;
+  s->dmtp_job.B = std::clamp(s->block_size, 3, 16);
+  s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
+  s->dmtp_job_seq.store(dseq, std::memory_order_release);
+  s->wake_worker0();
+  return true;
+}
+
+bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
+                        int32_t t1_token, float t1_prob,
+                        int cap, int32_t eos_token, bool is_relaxed,
+                        std::vector<int32_t>& out_ext_tokens,
+                        std::vector<float>& out_ext_q,
+                        double* out_ms) {
+  if (out_ms) *out_ms = 0.0;
+  out_ext_tokens.clear();
+  out_ext_q.clear();
+  if (!s || !s->engine || !s->is_dmtp || t1_token < 0 || s->dmtp_hid_req != req) {
+    return false;
+  }
+  if (eos_token >= 0 && t1_token == eos_token) return true;
+  const int B = std::clamp(s->block_size, 3, 16);
+  const int M = B - 2; // For B=8: rows 1..6 predict T2..T7 (6 continuation tokens after T1 -> 7 total drafts = R=8)
+  const int lim = std::min(M, std::max(0, cap - 1));
+  if (lim <= 0) return true;
+
+  auto t0 = std::chrono::steady_clock::now();
+  double wait_ms = 0.0;
+  double draft_exec_ms = 0.0;
+  int32_t raw_toks[16] = {};
+  float raw_probs[16] = {};
+
+  if (s->worker_on && s->worker_thr.joinable()) {
+    const bool early_match = (s->dmtp_submitted_seq > 0 &&
+                              s->dmtp_job.req == req && s->dmtp_job.root == root_token &&
+                              s->dmtp_job.pos == root_pos && s->dmtp_job.t1_tok == t1_token &&
+                              s->dmtp_job.B == B);
+    if (early_match) {
+      ++s->total_dmtp_early_hits;
+    } else {
+      s->wait_dmtp_idle();
+      const uint64_t dseq = ++s->dmtp_submitted_seq;
+      s->dmtp_job.seq = dseq;
+      s->dmtp_job.req = req;
+      s->dmtp_job.root = root_token;
+      s->dmtp_job.pos = root_pos;
+      s->dmtp_job.t1_tok = t1_token;
+      s->dmtp_job.B = B;
+      s->dmtp_job.need_h2d = s->dmtp_hid_need_h2d;
+      s->dmtp_job_seq.store(dseq, std::memory_order_release);
+      s->wake_worker0();
+    }
+    const uint64_t dtgt = s->dmtp_submitted_seq;
+    while (s->dmtp_done_seq.load(std::memory_order_acquire) < dtgt) {
+#if defined(_MSC_VER)
+      _mm_pause();
+#elif defined(__x86_64__)
+      __builtin_ia32_pause();
+#endif
+    }
+    const double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (!s->dmtp_res.valid || s->dmtp_res.req != req || s->dmtp_res.root != root_token ||
+        s->dmtp_res.pos != root_pos || s->dmtp_res.t1_tok != t1_token) {
+      return false;
+    }
+    for (int m = 0; m < M; ++m) {
+      raw_toks[m] = s->dmtp_res.toks[m];
+      raw_probs[m] = s->dmtp_res.probs[m];
+    }
+    draft_exec_ms = s->dmtp_res.draft_ms;
+    wait_ms = wall_ms;
+    if (out_ms) *out_ms = wall_ms;
+  } else {
+    if (s->active_live_req != req || s->engine->ctx_len != root_pos || root_pos + 1 >= s->max_ctx) {
+      return false;
+    }
+    int prev = -1;
+    cudaGetDevice(&prev);
+    s->engine->run_draft_block_dmtp_staged(root_token, t1_token, root_pos, B,
+                                           s->dmtp_hid_need_h2d, s->dmtp_hid_ev, raw_toks, raw_probs);
+    if (prev >= 0) cudaSetDevice(prev);
+    draft_exec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    wait_ms = draft_exec_ms;
+    if (out_ms) *out_ms = draft_exec_ms;
+  }
+
+  int n_ext = lim;
+  if (s->dmtp_full) {
+    n_ext = 0;
+    for (int k = 0; k < lim; ++k) {
+      ++n_ext;
+      if (eos_token >= 0 && raw_toks[k] == eos_token) break;
+    }
+  } else if (s->cutoff_mode == 2) {
+    // Discrete Bucket-Aware Target Cost Model (R in {2, 4, 8, 16}):
+    // Captures the real CUDA-Graph bucket cliff (R=4 -> R=8) so moderate windows stay cleanly
+    // inside R=4 (rows=4) while confident windows fill R=8 (rows=7..8) at near-zero marginal cost!
+    auto target_ms_est = [s](int rows) -> double {
+      if (s->dmtp_bucket_cost) {
+        if (rows <= 2) return static_cast<double>(s->dmtp_r2_ms) + 0.04 * static_cast<double>(rows);
+        if (rows <= 4) return static_cast<double>(s->dmtp_r4_ms) + 0.04 * static_cast<double>(rows - 2);
+        if (rows <= 8) return static_cast<double>(s->dmtp_r8_ms) + 0.05 * static_cast<double>(rows - 4);
+        return static_cast<double>(s->dmtp_r16_ms) + 0.05 * static_cast<double>(rows - 8);
+      }
+      if (s->legacy_cost) {
+        if (rows <= 4) return 8.20 + 0.90 * rows;
+        if (rows <= 8) return 12.20 + 0.52 * rows;
+        return 16.50 + 0.42 * rows;
+      }
+      return static_cast<double>(s->t0_ms) + static_cast<double>(s->trow_ms) * static_cast<double>(rows);
+    };
+    const double dms_est = (s->total_dmtp_drafts >= 4)
+        ? (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts))
+        : wait_ms;
+    const double g = static_cast<double>(is_relaxed ? s->gamma_dmtp_relax : s->gamma_dmtp);
+    double pq = static_cast<double>(std::clamp(t1_prob, 1e-6f, 1.0f));
+    double e_tau = 1.0 + std::pow(pq, g);
+    double best_score = e_tau / (target_ms_est(2) + dms_est + 0.30);
+    int best_k = 0;
+    for (int k = 1; k <= lim; ++k) {
+      pq *= static_cast<double>(std::clamp(raw_probs[k - 1], 1e-6f, 1.0f));
+      e_tau += std::pow(pq, g);
+      const double score = e_tau / (target_ms_est(k + 2) + dms_est + 0.30);
+      if (score > best_score) {
+        best_score = score;
+        best_k = k;
+      }
+      if (eos_token >= 0 && raw_toks[k - 1] == eos_token) break;
+    }
+    n_ext = best_k;
+  } else {
+    n_ext = 0;
+    float pq = std::clamp(t1_prob, 1e-6f, 1.0f);
+    for (int k = 0; k < lim; ++k) {
+      pq *= std::clamp(raw_probs[k], 1e-6f, 1.0f);
+      if (pq < s->cutoff) break;
+      ++n_ext;
+      if (eos_token >= 0 && raw_toks[k] == eos_token) break;
+    }
+  }
+
+  out_ext_tokens.reserve(static_cast<size_t>(n_ext));
+  out_ext_q.reserve(static_cast<size_t>(n_ext));
+  for (int k = 0; k < n_ext; ++k) {
+    out_ext_tokens.push_back(raw_toks[k]);
+    out_ext_q.push_back(raw_probs[k]);
+  }
+  ++s->total_dmtp_drafts;
+  s->total_dmtp_ext_toks += static_cast<uint64_t>(n_ext);
+  s->total_dmtp_ms += draft_exec_ms;
+  s->total_dmtp_wait_ms += wait_ms;
+  return true;
 }
 
 int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
@@ -2227,12 +2567,19 @@ void reset_stats(Session* s) {
   s->total_worker_ms = 0.0;
   s->total_l45_lead_ms = 0.0;
   s->total_a1_after_commit_ms = 0.0;
+  s->total_dmtp_drafts = 0;
+  s->total_dmtp_ext_toks = 0;
+  s->total_dmtp_skipped_low_t1 = 0;
+  s->total_dmtp_early_hits = 0;
+  s->total_dmtp_ms = 0.0;
+  s->total_dmtp_wait_ms = 0.0;
 }
 
 std::string stats_report(Session* s) {
   if (!s) return {};
   std::lock_guard<std::mutex> lk(s->mu);
-  if (s->total_commits == 0 && s->total_drafts == 0 && s->total_handoff_checks == 0) return {};
+  if (s->total_commits == 0 && s->total_drafts == 0 && s->total_handoff_checks == 0 &&
+      s->total_dmtp_drafts == 0 && s->total_dmtp_skipped_low_t1 == 0) return {};
   std::ostringstream os;
   os << "dflash2: commits=" << s->total_commits << " tap_rows=" << s->total_tap_rows
      << " dumped=" << s->total_dumped_reqs;
@@ -2267,6 +2614,17 @@ std::string stats_report(Session* s) {
     os << " drafts=" << s->total_drafts
        << " avg_prop=" << (static_cast<double>(s->total_proposed_toks) / static_cast<double>(s->total_drafts))
        << " avg_draft_ms=" << (s->total_draft_ms / static_cast<double>(s->total_drafts));
+  }
+  if (s->total_dmtp_drafts > 0 || s->total_dmtp_skipped_low_t1 > 0) {
+    os << " dmtp_drafts=" << s->total_dmtp_drafts
+       << " dmtp_skip_t1=" << s->total_dmtp_skipped_low_t1
+       << " dmtp_early=" << s->total_dmtp_early_hits
+       << " dmtp_p2p=" << (s->dmtp_p2p_ok ? 1 : 0);
+    if (s->total_dmtp_drafts > 0) {
+      os << " dmtp_avg_ext=" << (static_cast<double>(s->total_dmtp_ext_toks) / static_cast<double>(s->total_dmtp_drafts))
+         << " dmtp_avg_ms=" << (s->total_dmtp_ms / static_cast<double>(s->total_dmtp_drafts))
+         << " dmtp_wait_ms=" << (s->total_dmtp_wait_ms / static_cast<double>(s->total_dmtp_drafts));
+    }
   }
   if (s->total_handoff_checks > 0 || s->total_handoff_notready > 0) {
     os << " handoff=" << s->total_handoff_hits << "/" << s->total_handoff_agreed << "/" << s->total_handoff_checks
