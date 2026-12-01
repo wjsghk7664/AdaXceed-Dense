@@ -3189,9 +3189,9 @@ int main(int argc, char** argv) {
         add_clique_pairs(pin, {4, 5, 6, 7}, 85.0);
         for (int a = 0; a < 4; ++a)
           for (int b = 4; b < 8; ++b) {
-            PairTopologyInfo p;
-            p.dev_a = a; p.dev_b = b; p.topo = PairTopo::Phb; p.p2p_supported = true; p.p2p_bi_gbs = 18.0;
-            pin.topo_pairs.push_back(p);
+            PairTopologyInfo xp;
+            xp.dev_a = a; xp.dev_b = b; xp.topo = PairTopo::Phb; xp.p2p_supported = true; xp.p2p_bi_gbs = 18.0;
+            pin.topo_pairs.push_back(xp);
           }
         const auto islands = vx::multi::find_nvlink_islands(pin, {0, 1, 2, 3, 4, 5, 6, 7});
         check(islands.size() == 2 && islands[0].size() == 4 && islands[1].size() == 4,

@@ -18,6 +18,11 @@
 #include <map>
 #include <sstream>
 #include <thread>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#endif
 
 #include "core/error.h"
 #include "kern/kcommon.cuh"
@@ -67,8 +72,8 @@ struct MultiEngine::TpLaunchPool {
           int spins = 0;
           while (g == seen) {
             if (++spins < 2000) {
-#if defined(__x86_64__) || defined(_M_X64)
-              __builtin_ia32_pause();
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+              _mm_pause();
 #else
               std::this_thread::yield();
 #endif
@@ -110,8 +115,8 @@ struct MultiEngine::TpLaunchPool {
       errs[0] = std::current_exception();
     }
     while (remaining.load(std::memory_order_acquire) != 0) {
-#if defined(__x86_64__) || defined(_M_X64)
-      __builtin_ia32_pause();
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
+      _mm_pause();
 #else
       std::this_thread::yield();
 #endif
