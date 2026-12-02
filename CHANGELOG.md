@@ -16,13 +16,17 @@ All notable changes to **CUDAXceed** (portable CUDA upstream base) and its archi
 - **Long-Context `max_context` Propagation Fix & Multi-Slot GPU-Batched DMTP (`N = 1..8`) (`src/spec/dflash2_{bridge.h,stub.cpp,engine.cuh,cuda.cu}`, `src/spec/spec_{env_config,step_runtime}.cuh`)**:
   - Fixed a pre-existing pipeline initialization bug where `dflash2_init_session(mf)` ran before `MultiEngine` attached `E`, silently clamping `max_ctx = 4096` and disabling DFlash2/DMTP for `pos >= 4096`; now propagates `cfg.max_context` directly (`max_ctx_hint`).
   - Added multi-slot GPU-batched DMTP (`kv_slots <= 8`, per-slot KV cache pool with automatic free-VRAM budget guard, batched T1 conditioner, block-isolated GDCC, L2-friendly batched sliding-window GQA, single-pass `N × (B-2)` 64K Q8 LM-head, parallel `N`-CTA CandidateSelector, and amortized shared-window cutoff) while preserving the `N == 1` slot-0 CUDA-Graph fast path 100% untouched. Verified bit-exact lossless `fnv1a` parity across `N = 4` concurrent requests (`256/256` tokens).
+- **Phase 1C–3 DMTP Serving Optimization, S4 Tensor-Core 5-Layer Tap Prefill & Contiguity Hardening (`src/spec/dflash2_{bridge.h,stub.cpp,cuda.cu}`, `src/spec/spec_{env_config,step_runtime}.cuh`, `src/prefill/pf_engine.cuh`, `src/cli/vx_main.cpp`, `src/serve/cli.cpp`, `scripts/cx_verify.sh`)**:
+  - **S4 Tensor-Core Prefill 5-Layer Tap Capture (`VX_DFLASH2_S4_PREFILL=1`)**: Captures `L5/15/25/35/45` HC-mean taps directly inside S4 chunked prefill (`d2_pf_tap` + `pf_tpep_allgather_hyper`), cutting `12K` TTFT `4.46×` (`26.25 s → 5.89 s` on 4× V100) with verified `S1 == S2` `0 mismatches` across odd prompt lengths (`257`, `513`, `2,051`, `4,099` tokens).
+  - **Zero-Overhead Auto-Fallback at High Concurrency (`VX_DMTP_BATCH_MIN_CAP=4`) & `MTPHID1` Capture (`VX_DFLASH2_DUMP_MTP_HID=1`)**: Automatically bypasses D2H/ingest with zero overhead (`dmtp_multi_bypass`) during `N >= 4` / low-cap Native MTP fallback (`N=4` `498.37 tok/s`, `N=8` `551.89 tok/s` on 4× V100).
+  - **Serving Contiguity & Edge-Case Hardening**: Added `dflash2::invalidate_req()` and per-slot KV contiguity tracking (`slot_kv_valid`/`slot_kv_end`) across `load_slot_local()`, `restore_prefix_checkpoint()`, `prefill_hch()`, `step_certain()`, and `N >= 2` single-slot bypass; preserved multi-slot DMTP slot 0 in `worker0` across `N=2 → N=1` transitions; separated non-chain single-request disarm from `multi_bypass`; added `vx --version`/`-V` aliases and portable `cpu_pause()`. Verified `vx bench --mode reproducible --check-invariance --cancel-after 8 --turns 2` (`0 mismatch(es)`) and ASan+UBSan (`9/9 CTest`).
   - *Experimental status*: activated automatically only when `VX_DFLASH2_MODEL` points to a DMTP checkpoint; standard Native MTP and `4+1` DFlash2 paths are completely unchanged.
 
-### 한국어 요약 (`Unreleased` — 실험 기능)
-- **DMTP (`T1` 조건부 병렬 드래프터) 실험 지원 및 멀티슬롯 배치 확장(`N=1..8`) · 장기 컨텍스트 `max_ctx` 수정**:
+### 한국어 요약 (`Unreleased` — 실험 기능 및 서빙 하드닝)
+- **DMTP (`T1` 조건부 병렬 드래프터) 최적화(Phase 1C–3), S4 텐서 코어 5-레이어 탭 프리필 및 서빙 연속성 하드닝**:
   - `VX_DFLASH2_MODEL`에 DMTP 체크포인트(`mtp_prefix_conditioner.*`) 지정 시 자동 활성화되며 기존 Native MTP 및 DFlash2 경로에는 영향이 없음.
-  - `M=1` 전용 퓨즈드 Q8 GEMV+Residual 커널(`d2_q8_gemv_add_kernel`), Pass 0 `mixed` 비동기 P2P/고정 메모리 스테이징 + `Worker 0` 조기 비동기 발사(`kick_dmtp_async`), 저신뢰 산문용 `T1` 신뢰도 게이트(`VX_DMTP_MIN_T1_P`), 이산 버킷(`R=2/4/8/16`) 인식 컷오프(`VX_DMTP_BUCKET_COST`), 및 `cap_dmtp` 산문 상한 우회 수정을 포함.
-  - 파이프라인 초기화 시 `dflash2_init_session`에 `cfg.max_context`가 전달되지 않아 `pos >= 4096`에서 DFlash2/DMTP가 중단되던 기존 버그를 수정하고, `N = 1..8` 동시 요청을 단일 GPU 패스로 병렬 드래프팅하는 멀티슬롯 배치 DMTP(슬롯별 KV 풀 + 병렬 후보 선택기, `N=4` 256/256 토큰 `fnv1a` 무손실 검증 완료)를 추가.
+  - `M=1` 전용 퓨즈드 Q8 GEMV+Residual 커널, Pass 0 `mixed` 비동기 P2P/고정 메모리 스테이징 + `Worker 0` 조기 발사(`kick_dmtp_async`), `T1` 신뢰도 게이트(`VX_DMTP_MIN_T1_P`), 이산 버킷(`R=2/4/8/16`) 컷오프(`VX_DMTP_BUCKET_COST`), 장기 컨텍스트 `max_ctx` 전파 수정 및 멀티슬롯 배치 DMTP(`N=1..8`) 구현.
+  - S4 텐서 코어 프리필 5-레이어 탭 추출(`VX_DFLASH2_S4_PREFILL=1`, `12K` TTFT `4.46×` 단축, 홀수 길이 `257/513/2,051/4,099` `0 mismatches`), `N >= 4` 무오버헤드 자동 폴백(`VX_DMTP_BATCH_MIN_CAP=4` + `dmtp_multi_bypass`), `dflash2::invalidate_req()` 기반 Radix/스냅샷 복원·`N=2→N=1` 전환 KV 연속성 보호(`--mode reproducible --check-invariance` `0 mismatch(es)`, ASan+UBSan `9/9 CTest`) 반영.
 
 ---
 

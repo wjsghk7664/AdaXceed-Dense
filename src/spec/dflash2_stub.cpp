@@ -20,12 +20,13 @@ void enqueue_tap_final_mixed(const exec::WindowHeader*, int, const float*, int, 
 void enqueue_tap_final_mixed_plain(int, const float*, int, void*, int, cudaStream_t) {}
 
 void on_window_begin(Session*, int, const void*, int, int, const int32_t*, const int*, int32_t, float, bool) {}
-void on_window_disarm(Session*) {}
+void on_window_disarm(Session*, bool, bool) {}
 void enqueue_l45_signal(Session*, cudaStream_t) {}
 
 Session* create_session(const gguf::ModelFiles&, int, int, int, int, int) { return nullptr; }
 void destroy_session(Session*) {}
 void reset_req(Session*, int) {}
+void invalidate_req(Session*, int) {}
 
 void on_commit(Session*, int, const void*, const int*, const int*, const int32_t*, int, bool, cudaStream_t) {}
 void on_bonus_token(Session*, int, int, int32_t) {}

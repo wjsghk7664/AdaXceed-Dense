@@ -1,13 +1,13 @@
 #pragma once
 // Patch 12c: Async Side-GPU Multi-Branch Speculative MTP & 0-ms Tree Drafter
 // Included inside `namespace vx::spec` immediately after `struct SpecEngine::Impl` closes.
-// Uses idle local PCIe GPUs (e.g. 01 + A1 via VX_SIDE_DRAFT_DEVS=0,1) to run full-resident K=4 MTP
-// pre-drafting in 100% parallel with C5..C8's 4x NVLink TP-EP-4 verify window.
+// Uses idle local PCIe GPUs (e.g. via VX_SIDE_DRAFT_DEVS=0,1) to run full-resident K=4 MTP
+// pre-drafting in 100% parallel with the 4x NVLink TP+EP-4 verify window.
 //
 // Patch 12c fixes over 12b:
 //   1. Eliminated async d2h_st vs verify(next) E->hyper overwrite race via wait_d2h() after commit_pipeline().
 //   2. Fixed Dist::tok ascending-order invariant (separate topk_desc() for branch selection).
-//   3. Full SuffixMatch parity with C5..C8 (full hist up to 4096 tokens, Synergy 1A/1B/1B+/1C mid-chain + 2/3 pad/burst).
+//   3. Full SuffixMatch parity with TP+EP-4 (full hist up to 4096 tokens, Synergy 1A/1B/1B+/1C mid-chain + 2/3 pad/burst).
 //   4. Secondary tree-leaf coverage (top-2 non-trunk leaves, g1+g2) + rich env tuning & hit-vs-miss telemetry + VX_SIDE_DEBUG.
 
 #include <algorithm>
@@ -582,7 +582,7 @@ struct SideDrafterPool {
     ring.start_pos = std::max(ring.start_pos, ring.end_pos - 1);
   }
 
-  // Non-blocking kick right before C5..C8 verify(Y) runs!
+  // Non-blocking kick right before TP+EP-4 verify(Y) runs!
   void start_speculative(int req, const DraftTree& y_tree, const TreePolicy& eff_pol, const std::vector<int32_t>& hist,
                          int32_t eos_tok, bool sfx_on, int sfx_cap_base, int sfx_cap_burst, int target_max_rows,
                          const std::vector<int>& target_buckets) {
@@ -703,7 +703,7 @@ struct SideDrafterPool {
 
  private:
   // Build upgraded side TreePolicy (0-ms branching when tree_mode > 0).
-  //   tree_mode == 0: exact parity with C5..C8 chain policy (0 extra branching).
+  //   tree_mode == 0: exact parity with TP+EP-4 chain policy (0 extra branching).
   //   tree_mode == 1: 0-ms tree4 on prose ONLY (inside R=4); chain+suffix untouched on code/struct!
   //   tree_mode == 2: 0-ms tree4 on prose + 0-ms tree inside R=8 on code/struct.
   //   tree_mode == 3: 0-ms tree4 on prose + 0-ms tree15 inside R=16 on code/struct.
@@ -716,7 +716,7 @@ struct SideDrafterPool {
       return p;
     }
     if (p.prose_now) {
-      // 0-ms tree4 inside R=4 bucket (4 rows = 0 extra target verify time on C5..C8!)
+      // 0-ms tree4 inside R=4 bucket (4 rows = 0 extra target verify time on TP+EP-4!)
       p.branch = 2;
       p.max_depth = 3;
       p.max_nodes = std::min<int32_t>(3, row_lim);
@@ -889,7 +889,7 @@ struct SideDrafterPool {
       tb.feed({dist_from_topk(rtok.data(), rp.data(), K)});
     }
 
-    // Full SuffixMatch parity with C5..C8 (Synergy 1A / 1B / 1B+ / 1C mid-chain / 2 / 3)!
+    // Full SuffixMatch parity with TP+EP-4 (Synergy 1A / 1B / 1B+ / 1C mid-chain / 2 / 3)!
     std::vector<int32_t> ext_hist;
     const bool use_sfx = j.sfx_on && bpol.chain() && bpol.max_nodes > 0;
     const int sfx_take_m = env_suffix_take_m();
@@ -1009,7 +1009,7 @@ struct SideDrafterPool {
       }
       tb.feed(qs);
 
-      // Synergy 1C: Mid-chain 0-ms Suffix Takeover inside MTP loop (exact parity with C5..C8!)
+      // Synergy 1C: Mid-chain 0-ms Suffix Takeover inside MTP loop (exact parity with TP+EP-4!)
       if (use_sfx && !sfx_done && !tb.done()) {
         const DraftTree& bt = tb.tree();
         const int cur_d = bt.draft_nodes();

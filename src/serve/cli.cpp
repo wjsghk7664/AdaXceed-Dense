@@ -2009,14 +2009,14 @@ int cmd_bench(const Args& a, const GpuHooks* gpu) {
       const double overlap_dec_s = (max_total - max_ttft) / 1000.0;
       const double overlap_dec_tok_s = (dec_tokens > 0 && overlap_dec_s > 0) ? static_cast<double>(dec_tokens) / overlap_dec_s : 0.0;
       const double agg = total / (r.wall_ms / 1000.0);
-      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), E2E(incl.TTFT) %.2f tok/s, TTFT mean %.0f ms%s\n",
+      std::printf("N=%d rep %d: steady-sum %.2f tok/s (per-req %.2f), overlap-dec %.2f tok/s (over %.2f s), total(incl.TTFT) %.2f tok/s, TTFT mean %.0f ms%s\n",
                   n, rep, dec, dec / n, overlap_dec_tok_s, overlap_dec_s, agg, ttft / n,
                   inv ? std::format(", same as alone {}/{}", n - static_cast<int>(std::count_if(reqs.begin(), reqs.end(), [](const json& q) { return !q["same_as_alone"].get<bool>(); })), n).c_str() : "");
       report["runs"].push_back({{"n", n}, {"rep", rep}, {"tokens", total}, {"wall_s", r.wall_ms / 1000.0},
                                 {"steady_sum_tok_s", dec}, {"steady_per_request_tok_s", dec / n},
                                 {"concurrent_decode_tok_s", overlap_dec_tok_s}, {"concurrent_decode_s", overlap_dec_s},
                                 {"concurrent_per_request_tok_s", overlap_dec_tok_s / n},
-                                {"total_tok_s", agg}, {"per_request_tok_s", dec / n}, {"e2e_per_request_tok_s", agg / n},
+                                {"total_tok_s", agg}, {"per_request_tok_s", dec / n}, {"total_per_request_tok_s", agg / n},
                                 {"ttft_ms_mean", ttft / n}, {"requests", reqs}});
     }
   }

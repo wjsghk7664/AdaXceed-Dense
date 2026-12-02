@@ -457,6 +457,7 @@ struct SpecEngine::Impl {
   int dflash2_tap_dev = -1;
   dflash2::Session* dflash2_sess = nullptr;
   bool dflash2_in_prefill = false;
+  bool d2_dmtp_bypass_next = false;
   int d2_mtp_next_req = -1;
   int d2_mtp_next_pos = -1;
   int32_t d2_mtp_next_tok = -1;

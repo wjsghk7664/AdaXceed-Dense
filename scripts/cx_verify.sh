@@ -27,7 +27,7 @@ echo "[cx_verify] Building..."
 cmake --build "${BUILD_DIR}" -j
 
 echo "[cx_verify] Running CTest suite..."
-unset VX_DFLASH2_MODEL VX_DFLASH2_MODEL_DIR VX_DFLASH2_TAP_DIR VX_DFLASH2_DEV
+unset VX_DFLASH2_MODEL VX_DFLASH2_MODEL_DIR VX_DFLASH2_TAP_DIR VX_DFLASH2_DEV VX_DFLASH2_DEVICE VX_DFLASH2_DUMP_MTP_HID
 ctest --test-dir "${BUILD_DIR}" --output-on-failure
 
 echo "[cx_verify] PASS (${BUILD_DIR})"

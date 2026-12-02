@@ -53,7 +53,7 @@ bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-condit
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
                      int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false);
-void on_window_disarm(Session* s);
+void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = false);
 // CUDA-Graph safe 1-thread system-fence signal launched right after Layer 45 tap inside target CUDA Graph.
 void enqueue_l45_signal(Session* s, cudaStream_t st);
 
@@ -61,6 +61,9 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
                         int vocab_size, int max_req_slots, int max_context);
 void destroy_session(Session* s);
 void reset_req(Session* s, int req);
+// Invalidate a request slot's live DFlash2/DMTP context KV (e.g. after Radix Prefix Cache or snapshot restore to pos > 0)
+// so that request cleanly falls back to target-native MTP until the next fresh pos==0 prefill or reset_req().
+void invalidate_req(Session* s, int req);
 
 // Ingest newly committed target rows' 5-layer taps from target_device `d_tap_buf` (`[max_rows, 5, H]` fp16).
 // `rows` = row indices into `d_tap_buf` (nullptr => 0..count-1 contiguous).
@@ -95,11 +98,11 @@ bool propose_chain(Session* s, const DraftReq& req,
 
 // 4+1 Async MTP + DFlash2 Collaborative Handoff:
 // Called mid-chain after MTP has drafted `mtp_len` tokens (`mtp_toks[0..mtp_len-1]` after `root_token`).
-// Checks the already-in-flight GPU 01 DFlash2 block (launched inside on_bonus_token):
+// Checks the already-in-flight aux GPU 0 DFlash2 block (launched inside on_bonus_token):
 //   returns -1: unavailable (not in-flight / eos / cap reached) -> stop trying this window
-//   returns  0: GPU 01 still running (VX_DFLASH2_NONBLOCK=1, 0.00 ms wait) -> retry on next MTP pass
-//   returns  1: GPU 01 finished, disagreed or no net gain -> stop trying this window
-//   returns  2: GPU 01 finished, agreed, and emitted `out_ext_tokens` -> caller stops MTP loop!
+//   returns  0: aux GPU 0 still running (VX_DFLASH2_NONBLOCK=1, 0.00 ms wait) -> retry on next MTP pass
+//   returns  1: aux GPU 0 finished, disagreed or no net gain -> stop trying this window
+//   returns  2: aux GPU 0 finished, agreed, and emitted `out_ext_tokens` -> caller stops MTP loop!
 int try_handoff(Session* s, int req, int32_t root_token, int root_pos,
                 const int32_t* mtp_toks, int mtp_len, double mtp_pq,
                 int cap, int32_t eos_token, bool is_relaxed,

@@ -1841,6 +1841,10 @@ int main(int argc, char** argv) {
     usage();
     return 0;
   }
+  if (cmd == "--version" || cmd == "-V") {
+    std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
+    return 0;
+  }
   {
     bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
     bool probe_has_json_file = false;

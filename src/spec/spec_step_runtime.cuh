@@ -119,10 +119,11 @@
           dflash2::on_window_begin(dflash2_sess, tr.base_req, dflash2_tap_buf, base_pos, nr, rtoks, rpos,
                                    mnt, mnp, d2_mtp_next_rel);
         } else {
-          dflash2::on_window_disarm(dflash2_sess);
+          dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
         }
       } else {
-        dflash2::on_window_disarm(dflash2_sess);
+        const bool is_multi = !dflash2_in_prefill && tree->requests.size() > 1;
+        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
       }
     }
   }
@@ -452,7 +453,7 @@
   }
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
-                                std::vector<std::vector<float>>* all) {
+                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
@@ -511,7 +512,8 @@
       input.hch.window_epoch = ticket;
       input.hch.max_rows = (mtp_prefix_supported() && mtp_hch_fast) ? Rmtp : Rm + 1;
       input.hch.stream = st;
-      if (dflash2_sess && !dflash2::tap_dump_enabled()) {
+      size_t d2_tapped_rows = 0;
+      if (dflash2_sess && allow_d2_taps && !dflash2::tap_dump_enabled()) {
         input.hch.d2_taps_needed = true;
         input.hch.d2_tap_commit = [&](const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream) {
           if (!d_tap_buf || count <= 0) return;
@@ -525,6 +527,7 @@
                                  static_cast<size_t>(row_off) * static_cast<size_t>(dflash2::kNumTapLayers) * static_cast<size_t>(D.H);
           dflash2::on_commit(dflash2_sess, req, base_ptr, nullptr, dpos.data(), dtok.data(), count,
                              /*is_prefill=*/true, static_cast<cudaStream_t>(stream));
+          d2_tapped_rows += static_cast<size_t>(count);
         };
       }
       const auto check_view = [&](const gpu::PfHchView& v) {
@@ -727,6 +730,9 @@
       // S4 finish has joined its producer and reader events. Also join S2's actual
       // stream before publishing target GDN/QSA/PLE/EOS and MTP state together.
       VX_CK(cudaStreamSynchronize(st));
+      if (dflash2_sess && (!input.hch.d2_taps_needed || d2_tapped_rows != tokens.size())) {
+        dflash2::invalidate_req(dflash2_sess, req);
+      }
       if (!s4_drained || consumed != tokens.size() || base.pos != q.pos || base.hist != q.hist ||
           (mtp && q.n_mtp + static_cast<int>(q.pend.size()) != q.pos))
         fail("spec: prefill ended before target/MTP state converged");
@@ -911,7 +917,7 @@
       case PrefillRoute::CertainChain: break;
       case PrefillRoute::S4:
         if (!s4_available || !E->cfg.prefill_allowed) fail_resource(req, "spec: explicit S4 prefill route is unavailable");
-        return prefill_hch(req, tokens, all);
+        return prefill_hch(req, tokens, all, d2_s4_ok);
       default: fail_request(req, "spec: invalid prefill route");
     }
     SReq& q = rq(req);
@@ -1759,6 +1765,7 @@
     const bool d2_dmtp_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
     const bool d2_dmtp_batch_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
                                   (dflash2::dmtp_max_batch_slots(dflash2_sess) > 1) && !(pw_mode() && N == 1);
+    d2_dmtp_bypass_next = false;
     const int cap_dmtp = [&]() -> int {
       if (!d2_dmtp_on) return 0;
       const int ctx_room = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[0]).pos) : 7;
@@ -2055,6 +2062,21 @@
     } else if (d2_dmtp_batch_on) {
       // Multi-slot Batched DMTP (N = 2..8 concurrent requests or tail N = 1 on slot > 0 in ONE GPU pass):
       const int max_slots = dflash2::dmtp_max_batch_slots(dflash2_sess);
+      const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
+      bool any_cap_elig = false;
+      for (size_t i = 0; i < N; ++i) {
+        if (rs[i] < 0 || rs[i] >= max_slots || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
+        const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+        const int cap_chk = (N == 1)
+            ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
+                                         std::min(Rm, Rw) - 1, ctx_room_i}))
+            : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room_i}));
+        if (cap_chk >= min_batch_cap) {
+          any_cap_elig = true;
+          break;
+        }
+      }
+      d2_dmtp_bypass_next = (N > 1 && !any_cap_elig);
       const int32_t eos_tok = E ? E->eos : -1;
       std::vector<dflash2::DmtpBatchReq> breqs;
       std::vector<size_t> b_idx;
@@ -2064,6 +2086,7 @@
       b_forced.reserve(N);
       bool any_pass_t1 = false;
       for (size_t i = 0; i < N; ++i) {
+        if (d2_dmtp_bypass_next) break;
         if (sfx_done[i] || !eff_pols[i].chain() || host_q[i] || dev_q[i] || dev_det[i]) continue;
         if (i >= rootq.size() || !rootq[i].ok || !rootq[i].dmtp_hid_staged) continue;
         if (rs[i] < 0 || rs[i] >= max_slots) continue;
@@ -2072,7 +2095,6 @@
             ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
                                          std::min(Rm, Rw) - 1, ctx_room}))
             : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
-        const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
         if (cap_i < min_batch_cap) continue;
         const DraftTree& bt = bs[i].tree();
         bool have_t1 = (bt.nodes.size() >= 2);
@@ -2259,7 +2281,7 @@
           }
         }
         // 4+1 Async MTP + DFlash2 Collaborative Handoff: runs AFTER 0-ms exact suffix match so we never
-        // preempt exact history suffix bursts, while splicing GPU 01's parallel 15-token predictions otherwise!
+        // preempt exact history suffix bursts, while splicing aux GPU 0's parallel 15-token predictions otherwise!
         if (d2_hybrid_on && i == 0 && !sfx_done[0] && !d2_tried[0] &&
             eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0]) {
           const DraftTree& bt = bs[0].tree();
@@ -2846,6 +2868,10 @@
     after_late_now = sc.after_late && s3 && !pipeline;  // this window's after_sync waits for commit()
     if (side_pool && pipeline && items.size() == 1 && items[0].tree && side_last_pol_valid) {
       side_start_speculative(items[0].req, *items[0].tree);
+    }
+    if (!pipeline && dflash2_sess && dflash2_tap_buf) {
+      const bool is_multi = items.size() > 1;
+      dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
     }
     launch_main(R, n, &vo.ms);
     const auto t_post = std::chrono::steady_clock::now();
@@ -3675,6 +3701,14 @@
     std::vector<float> z(static_cast<size_t>(D.vocab));
     VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost, st));
     VX_CK(cudaStreamSynchronize(st));
+    if (dflash2_sess) {
+      if (dflash2_tap_buf) {
+        const int cur_pos = q.pos;
+        dflash2::on_commit(dflash2_sess, req, dflash2_tap_buf, nullptr, &cur_pos, &token, 1, /*is_prefill=*/false, st);
+      } else {
+        dflash2::invalidate_req(dflash2_sess, req);
+      }
+    }
     if (pipeline) {
       if (mtp && !q.pend.empty()) {
         for (auto& p : q.pend)
@@ -3831,6 +3865,10 @@
     r.last_eos = last_eos;
     q.pos = s.position;  // publish both positions after device state and host histories
     r.pos = s.position;
+    if (dflash2_sess) {
+      if (s.position == 0) dflash2::reset_req(dflash2_sess, slot);
+      else dflash2::invalidate_req(dflash2_sess, slot);
+    }
   }
   SpecEngine::SlotSnapshot save_slot(int slot) {
     if (pipeline && pw_overlap()) pw_require_idle();
@@ -4918,6 +4956,10 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
         at += r.bytes;
       }
     }
+  }
+  if (I.dflash2_sess) {
+    if (cp.position == 0) dflash2::reset_req(I.dflash2_sess, req);
+    else dflash2::invalidate_req(I.dflash2_sess, req);
   }
   VX_CK(cudaSetDevice(orig_dev));
 }

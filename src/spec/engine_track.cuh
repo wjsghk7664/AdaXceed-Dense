@@ -338,7 +338,7 @@ using namespace vx::kern;
 
   void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false) {
     try {
-      // Patch 12: when side drafter is active, defer C5..C8 MTP true steps across consecutive hits by appending into
+      // Patch 12: when side drafter is active, defer TP+EP-4 MTP true steps across consecutive hits by appending into
       // the expanded d_pend ring (pend_stride()=256), and only flush with PrefixCacheOnly when full or on a miss
       // whose backlog + new rows exceeds Rmtp!
       std::vector<int> pend_base_offs(paths.size(), 0);
