@@ -511,6 +511,22 @@
       input.hch.window_epoch = ticket;
       input.hch.max_rows = (mtp_prefix_supported() && mtp_hch_fast) ? Rmtp : Rm + 1;
       input.hch.stream = st;
+      if (dflash2_sess && !dflash2::tap_dump_enabled()) {
+        input.hch.d2_taps_needed = true;
+        input.hch.d2_tap_commit = [&](const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream) {
+          if (!d_tap_buf || count <= 0) return;
+          std::vector<int> dpos(static_cast<size_t>(count));
+          std::vector<int32_t> dtok(static_cast<size_t>(count));
+          for (int j = 0; j < count; ++j) {
+            dpos[static_cast<size_t>(j)] = first_pos + j;
+            dtok[static_cast<size_t>(j)] = tokens[static_cast<size_t>(token_offset + j)];
+          }
+          const auto* base_ptr = static_cast<const uint16_t*>(d_tap_buf) +
+                                 static_cast<size_t>(row_off) * static_cast<size_t>(dflash2::kNumTapLayers) * static_cast<size_t>(D.H);
+          dflash2::on_commit(dflash2_sess, req, base_ptr, nullptr, dpos.data(), dtok.data(), count,
+                             /*is_prefill=*/true, static_cast<cudaStream_t>(stream));
+        };
+      }
       const auto check_view = [&](const gpu::PfHchView& v) {
         if (!prefill_active || !q.used || q.generation != generation || q.base_req != base_req ||
             v.engine_id != E->engine_id || v.spec_req != req || v.base_req != base_req ||
@@ -632,6 +648,7 @@
           }
           gpu::PfRequest r;
           r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
+          r.hch.d2_taps_needed = input.hch.d2_taps_needed;
           if (mb && m_tp_active && k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
             auto& lm = lead_mb[k];
@@ -847,6 +864,13 @@
     const bool hybrid_s4 = hybrid_prefill_enabled();
     const bool s4_available = ((!pipeline || pipeline->n_stages() == 1) && s4_prefill_enabled()) ||
                               pp_prefill_enabled() || tpep_s4 || hybrid_s4;
+    static const bool d2_s4_env = [] {
+      const char* s = std::getenv("VX_DFLASH2_S4_PREFILL");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    const bool d2_s4_ok = (!dflash2_sess) ||
+                          (d2_s4_env && !dflash2::tap_dump_enabled() &&
+                           (!pipeline || pipeline->n_stages() == 1 || pipeline->is_tp_ep()));
     switch (route) {
       case PrefillRoute::Existing:
         if (s4_available) {
@@ -855,7 +879,7 @@
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                       static_cast<int>(tokens.size()) <= tp_short_max;
-            if (!use_short_tp && !dflash2_sess) return prefill_hch(req, tokens, all);
+            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all);
             break;
           }
           const bool s3_short_ok = s3 && (pf_short_keep_ws_on() ? (!s3->all_vram_static() || s3->ws_lend_enabled() || rq(req).pos > 0)
@@ -881,7 +905,7 @@
           const bool use_short_chain = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                        (s3_short_ok || pp_short_ok) &&
                                        static_cast<int>(tokens.size()) <= short_limit;
-          if (!use_short_chain && !dflash2_sess) return prefill_hch(req, tokens, all);
+          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all);
         }
         break;
       case PrefillRoute::CertainChain: break;
@@ -1045,8 +1069,9 @@
     bool any_want = false;
     for (uint8_t w : want_z) if (w) { any_want = true; break; }
     for (int32_t d : dev_slot) if (d >= 0) { any_want = true; break; }
+    const bool dump_mtp_hid = dflash2_sess && dflash2::mtp_hid_dump_enabled();
     const bool prefix = hch_request && mtp_prefix_supported() && !any_want &&
-                        (!prefill_active || keep_last_unknown);
+                        (!prefill_active || keep_last_unknown) && !dump_mtp_hid;
     const MtpStepKind actual = prefix ? MtpStepKind::PrefixCacheOnly : MtpStepKind::Full;
     const int K = std::max(1, sc.draft_topk);
     std::vector<RootQ> out(rs.size());
@@ -1093,6 +1118,16 @@
       double ms = 0;
       launch_mtp_all(prefix, R, &ms);
       draft_ms_sum += ms;  // prefix work remains in the existing timing ledger
+      if (dump_mtp_hid && mixed && D.H > 0 && !rows.empty()) {
+        std::vector<int> mreqs(rows.size());
+        std::vector<int> mpos(rows.size());
+        for (size_t ri = 0; ri < rows.size(); ++ri) {
+          mreqs[ri] = rows[ri].req;
+          mpos[ri] = rows[ri].pos;
+        }
+        dflash2::on_mtp_hid_rows(dflash2_sess, mreqs.data(), mpos.data(), mixed,
+                                 static_cast<int>(rows.size()), D.H, st);
+      }
       if (hch_request && prefill_active) {  // successful graph completion; not capture, pass-0, or the final request verdict
         const int cls = cur_short ? 0 : cur_long ? 2 : 1;
         auto& work = prefix ? wstats.mtp_hch_prefix : wstats.mtp_hch_full;
@@ -1162,6 +1197,7 @@
   }
   // pass 0 of the next window issued at commit time (Pass0 above). One pass only (rows <= Rmtp), else no.
   void issue_pass0(const std::vector<int>& rs, const std::vector<int32_t>& roots) {
+    if (dflash2_sess && dflash2::mtp_hid_dump_enabled()) return;
     std::vector<WRow> rows;
     std::vector<WReq> wr;
     Pass0 p;
@@ -2036,7 +2072,8 @@
             ? std::max(0, std::min<int>({std::max<int>({pols[i].max_nodes, eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes}),
                                          std::min(Rm, Rw) - 1, ctx_room}))
             : std::max(0, std::min<int>({eff_pols[i].max_nodes, (std::min(Rm, Rw) / static_cast<int>(N)) - 1, ctx_room}));
-        if (cap_i < 2) continue;
+        const int min_batch_cap = (N > 1) ? dflash2::dmtp_batch_min_cap(dflash2_sess) : 2;
+        if (cap_i < min_batch_cap) continue;
         const DraftTree& bt = bs[i].tree();
         bool have_t1 = (bt.nodes.size() >= 2);
         int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;

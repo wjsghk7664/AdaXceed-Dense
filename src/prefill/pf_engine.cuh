@@ -28,6 +28,7 @@
 #include "prefill/host_plan.h"
 #include "prefill/prefill.h"
 #include "prefill/tpep_pf_ops.h"
+#include "spec/dflash2_bridge.h"
 #include "tier/expert_tier.h"
 
 namespace vx::gpu {
@@ -201,6 +202,8 @@ struct Prefiller::Impl {
   int n_ep_local = 0;
   // VX_PF_HCH_ASYNC=1: the last stage's HCH snapshot [C][HCH] and its consumer job (one at a time)
   float* hsnap = nullptr;
+  uint16_t* d2_pf_tap = nullptr;  // DFlash2/DMTP S4 prefill 5-layer HC-mean tap buffer [C, 5, H] fp16 (last_stage only)
+  int d2_pf_tap_rows = 0;
   std::thread hjob;
   std::exception_ptr hjob_err;
   std::vector<cudaEvent_t> hsnap_readers;  // the job's consumer streams after their last read of hsnap
@@ -811,6 +814,11 @@ struct Prefiller::Impl {
     const int low = I.L[0].hc_attn.down.nrows, qq = D.q_heads * D.hd, fs = I.L[0].gate_sh.nrows;
     hyper = alloc<float>(static_cast<size_t>(C) * D.HCH);
     if (hch_async_env() && I.last_stage) hsnap = alloc<float>(static_cast<size_t>(C) * D.HCH);
+    if (I.last_stage && ::vx::spec::dflash2::enabled() && !::vx::spec::dflash2::tap_dump_enabled()) {
+      d2_pf_tap = alloc<uint16_t>(static_cast<size_t>(C) * static_cast<size_t>(::vx::spec::dflash2::kNumTapLayers) *
+                                  static_cast<size_t>(D.H));
+      d2_pf_tap_rows = C;
+    }
     embd_stride = static_cast<size_t>((I.embd_row_bytes + 16 + 15) / 16 * 16);
     ple_stride = static_cast<size_t>((I.ple_rows * I.ple_row_bytes + 16 + 15) / 16 * 16);
     VX_CK(cudaEventCreateWithFlags(&ev_in, cudaEventDisableTiming));
@@ -1180,6 +1188,7 @@ struct Prefiller::Impl {
     // the pass being read
     int rows = 0, nsub = 0, lhdr0 = 0, lffn_hdr0 = 0;
     bool last_dead_opt = false;
+    bool any_d2_taps = false;
     std::vector<int> piece_first;
     std::vector<exec::Row> hrv;
     std::vector<Sub> subs;
@@ -1655,8 +1664,13 @@ struct Prefiller::Impl {
     R.lhdr0 = static_cast<int>(hhv.size());
     for (size_t r0 = 0; r0 < R.lrows.size(); r0 += static_cast<size_t>(lrows_step))
       hhv.push_back({static_cast<int>(std::min<size_t>(static_cast<size_t>(lrows_step), R.lrows.size() - r0)), 0, 0, 0});
+    R.any_d2_taps = false;
+    for (const auto& pc : ps) {
+      if ((*R.reqs)[pc.ri].hch.d2_taps_needed) { R.any_d2_taps = true; break; }
+    }
     R.last_dead_opt = pf_lastdead_env() && I.cfg.sel.mode == Mode::Default && !I.cfg.sel.require_batch_invariance &&
-                      I.last_stage && !tpep && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl;
+                      I.last_stage && !tpep && !(pp && pp_k + 1 < static_cast<int>(pp->st.size())) && !R.ride && !dbg && !dbg_rl &&
+                      !R.any_d2_taps;
     for (auto& sb : R.subs) {
       if (R.last_dead_opt) {
         int r_first = sb.r0 + sb.n, r_last = sb.r0;
@@ -2315,6 +2329,22 @@ struct Prefiller::Impl {
       }
       stamp(R.stamp_i);
     }
+    if (R.any_d2_taps && !R.ride && ::vx::spec::dflash2::is_tap_layer(I.lb + l)) {
+      if (tpep) {
+        for (int k = 0; k < R.nsub; ++k) {
+          if (k < static_cast<int>(R.sp_dirty.size()) && R.sp_dirty[k]) {
+            const auto& sb = R.subs[static_cast<size_t>(k)];
+            const uint64_t seq0 = ++tpep_seq;
+            ++tpep_seq;  // pf_tpep_allgather_hyper uses 2 barriers: seq0 and seq0+1
+            pf_tpep_allgather_hyper(tpep_view, seq0, sb.r0, sb.n, cur_hyper(), cs);
+            R.sp_dirty[k] = 0;
+          }
+        }
+      }
+      if (I.last_stage && d2_pf_tap && R.rows > 0) {
+        ::vx::spec::dflash2::enqueue_tap_hc4_mean_plain(I.lb + l, R.rows, cur_hyper(), D.H, D.HC, d2_pf_tap, d2_pf_tap_rows, cs);
+      }
+    }
     if (!waited) {
       VX_CK(cudaEventRecord(R.evw0[g], cs));
       if (!sbuf.empty()) VX_CK(cudaStreamWaitEvent(cs, ev_ready[b], 0));
@@ -2607,6 +2637,16 @@ struct Prefiller::Impl {
   }
   void pass_hch() {
     Run& R = *run_;
+    if (I.last_stage && d2_pf_tap && R.any_d2_taps && !R.ride) {
+      const auto& d2_pieces = R.passes[R.pi];
+      for (size_t k = 0; k < d2_pieces.size(); ++k) {
+        const auto& pc = d2_pieces[k];
+        const auto& rq = (*R.reqs)[pc.ri];
+        if (rq.hch.d2_tap_commit) {
+          rq.hch.d2_tap_commit(d2_pf_tap, R.piece_first[k], pc.n, R.hrv[R.piece_first[k]].pos, pc.t0, cs);
+        }
+      }
+    }
     if (!R.ride && mtp_batch_pass()) return;  // VX_S4_MTP_BATCH: prefill ran the MTP rows itself
     if (hsnap && !R.ride) return pass_hch_async();  // VX_PF_HCH_ASYNC: no decode rows ride on this run
     const auto ready = R.evl[R.pi * R.NL + R.NL - 1];

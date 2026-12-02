@@ -66,6 +66,8 @@ struct PfHchConsumer {
   void* stream = nullptr;     // one explicit consumer stream, borrowed until S4 finish/cancel/close
   std::function<int(const PfHchView&)> consume;  // returns 1..view.count; throw to abort (no history-only rollback)
   const PfMtpBatch* mtp_batch = nullptr;  // VX_S4_MTP_BATCH: set = prefill runs the MTP rows (consume is not called)
+  bool d2_taps_needed = false;            // DFlash2/DMTP S4 prefill: capture 5-layer HC-mean taps in lockstep across TP+EP
+  std::function<void(const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream)> d2_tap_commit;
 };
 
 struct PfRequest {

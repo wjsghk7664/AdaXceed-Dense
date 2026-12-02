@@ -95,6 +95,16 @@ __global__ void tap_final_mixed_kernel(const exec::WindowHeader* hdr, int max_ro
       __float2half_rn(mixed[static_cast<int64_t>(r) * H + i]);
 }
 
+__global__ void tap_final_mixed_plain_kernel(int n_rows, int max_rows,
+                                             const float* __restrict__ mixed, int H,
+                                             int row_layers, __half* __restrict__ tap_buf) {
+  const int r = static_cast<int>(blockIdx.y);
+  const int i = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+  if (r >= n_rows || r >= max_rows || i >= H) return;
+  tap_buf[(static_cast<int64_t>(r) * row_layers + kNumTapLayers) * H + i] =
+      __float2half_rn(mixed[static_cast<int64_t>(r) * H + i]);
+}
+
 // 1-thread CUDA-Graph-safe system-fence signal right after Layer 45 tap completes on target GPU.
 // When *armed != 0, flushes all prior L45 tap writes to HBM2/PCIe visibility and publishes *done = v.
 __global__ void d2_l45_signal_kernel(const volatile uint64_t* armed, volatile uint64_t* done) {
@@ -122,6 +132,8 @@ struct ReqTapBuf {
   std::vector<int32_t> tap_tok;
   std::vector<uint16_t> tap_fp16;
   std::vector<std::pair<int32_t, int32_t>> bonus;
+  std::vector<int32_t> mtp_pos;
+  std::vector<uint16_t> mtp_fp16;
 };
 
 // Lightweight longest-suffix extension on history + draft (CPU < 5 us)
@@ -286,6 +298,7 @@ struct Session {
   bool dmtp_hid_staged_slot[kMaxBatchReqs] = {};
   float dmtp_batch_base_ms = 0.0f;
   float dmtp_batch_slope_ms = 0.45f;
+  int dmtp_batch_min_cap = 4;  // Auto-fallback to Native MTP when N > 1 and cap < 4 (N>=4 @ R=16)
   struct DmtpJob {
     uint64_t seq = 0;
     int req = -1;
@@ -1084,6 +1097,32 @@ struct Session {
     } else {
       std::fprintf(stderr, "dflash2: failed to open %s for writing\n", path.c_str());
     }
+    if (mtp_hid_dump_enabled() && !rt.mtp_pos.empty() && total_toks > 0 && H > 0) {
+      std::vector<uint16_t> aligned(static_cast<size_t>(total_toks) * static_cast<size_t>(H), 0);
+      std::vector<uint8_t> valid(static_cast<size_t>(total_toks), 0);
+      int n_valid = 0;
+      for (size_t i = 0; i < rt.mtp_pos.size(); ++i) {
+        const int32_t p = rt.mtp_pos[i];
+        if (p >= 0 && p < total_toks) {
+          if (!valid[static_cast<size_t>(p)]) ++n_valid;
+          valid[static_cast<size_t>(p)] = 1;
+          std::memcpy(aligned.data() + static_cast<size_t>(p) * static_cast<size_t>(H),
+                      rt.mtp_fp16.data() + i * static_cast<size_t>(H),
+                      static_cast<size_t>(H) * sizeof(uint16_t));
+        }
+      }
+      const std::string mpath = tap_dir + "/req_" + std::to_string(sid) + ".mtphid";
+      std::ofstream mf_out(mpath, std::ios::binary | std::ios::trunc);
+      if (mf_out) {
+        const char magic[8] = {'M','T','P','H','I','D','1','\0'};
+        const int32_t mhdr[4] = {H, total_toks, n_valid, rt.prompt_len};
+        mf_out.write(magic, 8);
+        mf_out.write(reinterpret_cast<const char*>(mhdr), sizeof(mhdr));
+        mf_out.write(reinterpret_cast<const char*>(valid.data()), static_cast<std::streamsize>(valid.size()));
+        mf_out.write(reinterpret_cast<const char*>(aligned.data()), static_cast<std::streamsize>(aligned.size() * sizeof(uint16_t)));
+        mf_out.flush();
+      }
+    }
     rt = {};
   }
 };
@@ -1102,6 +1141,18 @@ bool tap_dump_enabled() {
     return s && *s;
   }();
   return on;
+}
+
+bool mtp_hid_dump_enabled() {
+  static const bool on = [] {
+    const char* s = std::getenv("VX_DFLASH2_DUMP_MTP_HID");
+    return tap_dump_enabled() && s && *s && std::atoi(s) != 0;
+  }();
+  return on;
+}
+
+bool is_tap_layer(int layer) {
+  return tap_slot_for_layer(layer) >= 0;
 }
 
 bool enabled() {
@@ -1165,6 +1216,14 @@ void enqueue_tap_final_mixed(const exec::WindowHeader* d_hdr, int R_bucket,
   const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(R_bucket));
   tap_final_mixed_kernel<<<grid, 256, 0, st>>>(d_hdr, max_rows, mixed, H, tap_row_layers(),
                                                static_cast<__half*>(tap_buf));
+}
+
+void enqueue_tap_final_mixed_plain(int n_rows, const float* mixed, int H,
+                                   void* tap_buf, int max_rows, cudaStream_t st) {
+  if (!tap_dump_enabled() || !tap_buf || !mixed || n_rows <= 0) return;
+  const dim3 grid(static_cast<unsigned>((H + 255) / 256), static_cast<unsigned>(n_rows));
+  tap_final_mixed_plain_kernel<<<grid, 256, 0, st>>>(n_rows, max_rows, mixed, H, tap_row_layers(),
+                                                     static_cast<__half*>(tap_buf));
 }
 
 void enqueue_l45_signal(Session* s, cudaStream_t st) {
@@ -1276,6 +1335,7 @@ Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidde
   if (const char* dek = std::getenv("VX_DMTP_EARLY_KICK"); dek && *dek) s->dmtp_early_kick = (std::atoi(dek) != 0);
   if (const char* dbb = std::getenv("VX_DMTP_BATCH_BASE"); dbb && *dbb) s->dmtp_batch_base_ms = std::strtof(dbb, nullptr);
   if (const char* dbs = std::getenv("VX_DMTP_BATCH_SLOPE"); dbs && *dbs) s->dmtp_batch_slope_ms = std::strtof(dbs, nullptr);
+  if (const char* dbm = std::getenv("VX_DMTP_BATCH_MIN_CAP"); dbm && *dbm) s->dmtp_batch_min_cap = std::max(2, std::atoi(dbm));
   if (const char* cm = std::getenv("VX_DFLASH2_CUTOFF_MODE"); cm && *cm) s->cutoff_mode = std::atoi(cm);
   if (const char* co = std::getenv("VX_DFLASH2_CUTOFF"); co && *co) s->cutoff = std::strtof(co, nullptr);
   if (const char* p0 = std::getenv("VX_DFLASH2_MIN_P0"); p0 && *p0) s->min_p0 = std::strtof(p0, nullptr);
@@ -1998,6 +2058,40 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 int dmtp_max_batch_slots(const Session* s) {
   if (!s || !s->engine || !s->is_dmtp) return 0;
   return s->engine->kv_slots;
+}
+
+int dmtp_batch_min_cap(const Session* s) {
+  if (!s) return 4;
+  return s->dmtp_batch_min_cap;
+}
+
+void on_mtp_hid_rows(Session* s, const int* reqs, const int* positions,
+                     const float* d_mixed, int n_rows, int hidden_size, cudaStream_t st) {
+  if (!s || !mtp_hid_dump_enabled() || !reqs || !positions || !d_mixed || n_rows <= 0 || hidden_size != s->H) return;
+  std::lock_guard<std::mutex> lk(s->mu);
+  std::vector<float> h_f32(static_cast<size_t>(n_rows) * static_cast<size_t>(hidden_size));
+  int prev = -1;
+  cudaGetDevice(&prev);
+  cudaSetDevice(s->target_device);
+  cudaMemcpyAsync(h_f32.data(), d_mixed, h_f32.size() * sizeof(float), cudaMemcpyDeviceToHost, st);
+  cudaStreamSynchronize(st);
+  if (prev >= 0) cudaSetDevice(prev);
+
+  for (int r = 0; r < n_rows; ++r) {
+    const int req = reqs[r];
+    if (req < 0 || req >= static_cast<int>(s->req_taps.size())) continue;
+    auto& rt = s->req_taps[static_cast<size_t>(req)];
+    if (rt.seq_id < 0) rt.seq_id = s->next_seq_id++;
+    rt.mtp_pos.push_back(positions[r]);
+    const size_t old_sz = rt.mtp_fp16.size();
+    rt.mtp_fp16.resize(old_sz + static_cast<size_t>(hidden_size));
+    const float* src = h_f32.data() + static_cast<size_t>(r) * static_cast<size_t>(hidden_size);
+    uint16_t* dst = rt.mtp_fp16.data() + old_sz;
+    for (int i = 0; i < hidden_size; ++i) {
+      const __half hv = f32_to_fp16_host(src[i]);
+      std::memcpy(dst + i, &hv, sizeof(uint16_t));
+    }
+  }
 }
 
 bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,

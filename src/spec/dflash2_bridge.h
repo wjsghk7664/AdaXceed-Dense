@@ -19,6 +19,8 @@ inline constexpr int kNumTapLayers = 5;
 bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
 bool live_enabled();     // true if VX_DFLASH2_MODEL is set
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
+bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
+bool is_tap_layer(int layer); // true if 0-based target layer is in {5, 15, 25, 35, 45}
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.
 void* alloc_tap_buffer(int device, int max_rows, int hidden_size);
@@ -39,6 +41,9 @@ void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
 void enqueue_tap_final_mixed(const exec::WindowHeader* d_hdr, int R_bucket,
                              const float* mixed, int H,
                              void* tap_buf, int max_rows, cudaStream_t st);
+
+void enqueue_tap_final_mixed_plain(int n_rows, const float* mixed, int H,
+                                   void* tap_buf, int max_rows, cudaStream_t st);
 
 struct Session;
 bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-conditioned model
@@ -125,6 +130,9 @@ bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
 
 // Multi-slot batched DMTP (N = 1..8 concurrent requests in ONE GPU pass):
 int dmtp_max_batch_slots(const Session* s);
+int dmtp_batch_min_cap(const Session* s);
+void on_mtp_hid_rows(Session* s, const int* reqs, const int* positions,
+                     const float* d_mixed, int n_rows, int hidden_size, cudaStream_t st);
 bool capture_dmtp_hidden_slot(Session* s, int req, const float* d_mixed_row,
                               int hidden_dim, cudaStream_t target_st);
 struct DmtpBatchReq {
