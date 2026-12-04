@@ -4,6 +4,8 @@
 // DRY is active) -> sampler-state commit -> SpecEngine::commit.
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -11,8 +13,10 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <sstream>
 #include <string_view>
@@ -67,6 +71,83 @@ std::vector<std::string> split(const std::string& s, char c) {
     if (!x.empty()) out.push_back(x);
   return out;
 }
+
+int parse_strict_int(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  int v = 0;
+  try {
+    v = std::stoi(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return v;
+}
+
+int64_t parse_strict_i64(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  long long v = 0;
+  try {
+    v = std::stoll(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return static_cast<int64_t>(v);
+}
+
+double parse_strict_double(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected finite number, got '{}'", label, raw);
+  size_t end_pos = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected finite number, got '{}'", label, raw);
+  }
+  if (end_pos != s.size() || !std::isfinite(v)) fail("{}: expected finite number, got '{}'", label, raw);
+  return v;
+}
+
+void parse_cpu_list(const std::string& cs, const char* flag, std::vector<int>& out) {
+  constexpr int kMaxCpuId = 65535;
+  constexpr size_t kMaxExpandedCpus = 4096;
+  for (const auto& part : split(cs, ',')) {
+    const size_t d = part.find('-');
+    if (d == std::string::npos) {
+      const int id = parse_strict_int(part, flag);
+      if (id < 0 || id > kMaxCpuId) fail("{} {}: CPU index out of range [0, {}]", flag, id, kMaxCpuId);
+      if (out.size() >= kMaxExpandedCpus) fail("{}: exceeds maximum of {} CPU entries", flag, kMaxExpandedCpus);
+      out.push_back(id);
+    } else {
+      if (part.find('-', d + 1) != std::string::npos) fail("{}: invalid CPU range '{}'", flag, part);
+      const int lo = parse_strict_int(part.substr(0, d), flag);
+      const int hi = parse_strict_int(part.substr(d + 1), flag);
+      if (lo < 0 || hi < lo || hi > kMaxCpuId) {
+        fail("{}: invalid CPU range '{}' (expected 0 <= lo <= hi <= {})", flag, part, kMaxCpuId);
+      }
+      const size_t span = static_cast<size_t>(hi - lo) + 1;
+      if (span > kMaxExpandedCpus || out.size() + span > kMaxExpandedCpus) {
+        fail("{}: CPU range '{}' exceeds maximum of {} CPU entries", flag, part, kMaxExpandedCpus);
+      }
+      for (int i = lo; i <= hi; ++i) out.push_back(i);
+    }
+  }
+}
 double ms_since(std::chrono::steady_clock::time_point t0) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -84,7 +165,7 @@ int resolve_gpu_token(const std::string& raw, const std::vector<probe::GpuInfo>&
     }
   }
   if (all_digits) {
-    const int id = std::stoi(tok);
+    const int id = parse_strict_int(tok, "--device/--stages");
     if (gpus.empty()) return id;
     for (const auto& g : gpus)
       if (g.index == id) return id;
@@ -259,40 +340,61 @@ class GpuBackend final : public Backend {
     const bool pin_ctx = eff_opts.count("ctx") > 0 || eff_opts.count("max-context") > 0;
     const bool pin_device = eff_opts.count("device") > 0;
     const bool pin_prefill = eff_opts.count("no-prefill") > 0 || eff_opts.count("prefill-ws-mb") > 0;
-    int slots = std::stoi(get(eff_opts, "slots", get(eff_opts, "requests", "8")));
+    constexpr int kMaxSlots = 4096;
+    constexpr int kMaxRows = 65536;
+    int slots = parse_strict_int(get(eff_opts, "slots", get(eff_opts, "requests", "8")), "--slots");
+    if (slots < 1 || slots > kMaxSlots) fail("--slots {}: expected in [1, {}]", slots, kMaxSlots);
     c.device = 0;
     c.max_requests = slots;
-    c.max_context = std::stoi(get(eff_opts, "ctx", get(eff_opts, "max-context", "8192")));
+    c.max_context = parse_strict_int(get(eff_opts, "ctx", get(eff_opts, "max-context", "8192")), "--ctx");
+    if (c.max_context < 2) fail("--ctx {}: expected >= 2", c.max_context);
     const bool explicit_rows = eff_opts.count("engine-rows") > 0 || eff_opts.count("rows") > 0;
+    int parsed_engine_rows = 8;
+    if (explicit_rows) {
+      parsed_engine_rows = parse_strict_int(get(eff_opts, "engine-rows", get(eff_opts, "rows", "8")), "--rows");
+      if (parsed_engine_rows < 1 || parsed_engine_rows > kMaxRows) {
+        fail("--rows {}: expected in [1, {}]", parsed_engine_rows, kMaxRows);
+      }
+    }
     std::string stages_str = get(eff_opts, "stages", "");
     const bool orig_auto_multi = !stages_str.empty() && (stages_str == "auto" || get(eff_opts, "stages_auto", "0") == "1");
     const auto align_bucket = [](int r) { return r <= 8 ? std::max(1, r) : ((r + 7) & ~7); };
     c.prefill_allowed = get(eff_opts, "no-prefill", "0") == "0";
-    if (eff_opts.count("prefill-ws-mb")) c.prefill_workspace_bytes = static_cast<int64_t>(std::stoll(eff_opts.at("prefill-ws-mb"))) << 20;
-    c.expert_vram_gb = std::stod(get(eff_opts, "expert-vram-gb", "-1"));
-    c.expert_ram_gb = std::stod(get(eff_opts, "expert-ram-gb", "-1"));
-    c.vram_margin_gb = std::stod(get(eff_opts, "vram-margin-gb", "0.5"));
-    c.ple_cache_gb = std::stod(get(eff_opts, "ple-cache-gb", "0.5"));
+    if (eff_opts.count("prefill-ws-mb")) {
+      const int64_t ws_mb = parse_strict_i64(eff_opts.at("prefill-ws-mb"), "--prefill-ws-mb");
+      constexpr int64_t kMaxWsMb = std::numeric_limits<int64_t>::max() >> 20;
+      if (ws_mb < 0 || ws_mb > kMaxWsMb) fail("--prefill-ws-mb {}: expected in [0, {}]", ws_mb, kMaxWsMb);
+      c.prefill_workspace_bytes = static_cast<int64_t>(static_cast<uint64_t>(ws_mb) << 20);
+    }
+    c.expert_vram_gb = parse_strict_double(get(eff_opts, "expert-vram-gb", "-1"), "--expert-vram-gb");
+    if (c.expert_vram_gb > 1e6) fail("--expert-vram-gb {}: expected <= 1000000", c.expert_vram_gb);
+    c.expert_ram_gb = parse_strict_double(get(eff_opts, "expert-ram-gb", "-1"), "--expert-ram-gb");
+    if (c.expert_ram_gb > 1e6) fail("--expert-ram-gb {}: expected <= 1000000", c.expert_ram_gb);
+    c.vram_margin_gb = parse_strict_double(get(eff_opts, "vram-margin-gb", "0.5"), "--vram-margin-gb");
+    if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
+      fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
+    c.ple_cache_gb = parse_strict_double(get(eff_opts, "ple-cache-gb", "0.5"), "--ple-cache-gb");
+    if (c.ple_cache_gb < 0.0 || c.ple_cache_gb > 1e6)
+      fail("--ple-cache-gb {}: expected in [0, 1000000]", c.ple_cache_gb);
     c.ple_cache_explicit = eff_opts.count("ple-cache-gb") > 0;
     if (eff_opts.count("ple-map") && get(eff_opts, "ple-map", "0") != "0") {
       c.ple_direct = false;
       c.ple_direct_mode = 0;
     }
-    if (eff_opts.count("ple-direct") && get(eff_opts, "ple-direct", "0") != "0") {
-      c.ple_direct = true;
-      c.ple_direct_mode = 1;
+    if (eff_opts.count("ple-direct")) {
+      const bool on = get(eff_opts, "ple-direct", "1") != "0";
+      c.ple_direct = on;
+      c.ple_direct_mode = on ? 1 : 0;
     }
-    c.ple_io_threads = std::stoi(get(eff_opts, "ple-qd", "16"));
+    c.ple_io_threads = parse_strict_int(get(eff_opts, "ple-qd", "16"), "--ple-qd");
+    if (c.ple_io_threads < 1) fail("--ple-qd {}: expected >= 1", c.ple_io_threads);
     c.allow_hdd = get(eff_opts, "allow-hdd", "0") != "0";
     c.popularity = get(eff_opts, "popularity", "");
-    c.pull_ctas = eff_opts.count("pull-ctas") ? std::stoi(eff_opts.at("pull-ctas")) : 0;
-    c.load_threads = std::stoi(get(eff_opts, "load-threads", "16"));
-    for (const auto& part : split(get(eff_opts, "load-cpus", ""), ',')) {
-      const size_t d = part.find('-');
-      if (d == std::string::npos) c.load_cpus.push_back(std::stoi(part));
-      else
-        for (int i = std::stoi(part.substr(0, d)); i <= std::stoi(part.substr(d + 1)); ++i) c.load_cpus.push_back(i);
-    }
+    c.pull_ctas = eff_opts.count("pull-ctas") ? parse_strict_int(eff_opts.at("pull-ctas"), "--pull-ctas") : 0;
+    if (c.pull_ctas < 0) fail("--pull-ctas {}: expected >= 0", c.pull_ctas);
+    c.load_threads = parse_strict_int(get(eff_opts, "load-threads", "16"), "--load-threads");
+    if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
+    parse_cpu_list(get(eff_opts, "load-cpus", ""), "--load-cpus", c.load_cpus);
     const std::string mode = get(eff_opts, "mode", "default");
     if (mode != "default" && mode != "exact" && mode != "reproducible") {
       fail("--mode {}: expected default, exact, or reproducible", mode);
@@ -318,8 +420,9 @@ class GpuBackend final : public Backend {
       if (repro_flag) c.sel.require_batch_invariance = true;
       const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
       const bool no_relax_flag = get(eff_opts, "no-relax", "0") != "0";
-      const double explicit_relax_val = eff_opts.count("relax") ? std::stod(eff_opts.at("relax")) : 0.0;
-      const double explicit_relax_prose_val = eff_opts.count("relax-prose") ? std::stod(eff_opts.at("relax-prose")) : -1.0;
+      const double explicit_relax_val = eff_opts.count("relax") ? parse_strict_double(eff_opts.at("relax"), "--relax") : 0.0;
+      const double explicit_relax_prose_val =
+          eff_opts.count("relax-prose") ? parse_strict_double(eff_opts.at("relax-prose"), "--relax-prose") : -1.0;
       const bool explicit_relax = eff_opts.count("relax") > 0 && explicit_relax_val > 0.0;
       const bool explicit_relax_prose = eff_opts.count("relax-prose") > 0 && explicit_relax_prose_val > 0.0;
       const bool dis_relax = c.sel.has_disable("relax");
@@ -479,7 +582,7 @@ class GpuBackend final : public Backend {
             }
             if (!pin_ctx) c_pre.max_context = plan::recommended_serve_context(pre_tier_vram);
           }
-          c_pre.max_rows = align_bucket(explicit_rows ? std::stoi(get(eff_opts, "engine-rows", get(eff_opts, "rows", "8")))
+          c_pre.max_rows = align_bucket(explicit_rows ? parsed_engine_rows
                                                       : default_engine_max_rows(true, pre_tier_vram, pre_slots));
           Opt pre_opts = eff_opts;
           pre_opts["vx_quiet_preselect"] = "1";
@@ -560,7 +663,7 @@ class GpuBackend final : public Backend {
           }
         }
       }
-      c.max_rows = align_bucket(explicit_rows ? std::stoi(get(eff_opts, "engine-rows", get(eff_opts, "rows", "8")))
+      c.max_rows = align_bucket(explicit_rows ? parsed_engine_rows
                                               : default_engine_max_rows(has_multi_stages, 0, slots));
       uint64_t card_vram_free = 0;
       std::string card_driver_model;
@@ -599,7 +702,7 @@ class GpuBackend final : public Backend {
       } else if (stages_str != "auto") {
         for (const auto& st_tok : split(stages_str, ',')) {
           const auto cln = st_tok.find(':');
-          probe_devs.push_back(std::stoi(cln == std::string::npos ? st_tok : st_tok.substr(0, cln)));
+          probe_devs.push_back(parse_strict_int(cln == std::string::npos ? st_tok : st_tok.substr(0, cln), "--stages"));
         }
       }
       const probe::Result hw_pr = load_cached_hw_probe(std::move(probe_devs));
@@ -651,10 +754,10 @@ class GpuBackend final : public Backend {
         }
       }
       if (card_h2d_gbs <= 0.0 && eff_opts.count("link-bw-gbs")) {
-        card_h2d_gbs = std::max(0.0, std::stod(eff_opts.at("link-bw-gbs")));
+        card_h2d_gbs = std::max(0.0, parse_strict_double(eff_opts.at("link-bw-gbs"), "--link-bw-gbs"));
       }
       if (card_hbm_gbs <= 0.0 && eff_opts.count("hbm-bw-gbs")) {
-        card_hbm_gbs = std::max(0.0, std::stod(eff_opts.at("hbm-bw-gbs")));
+        card_hbm_gbs = std::max(0.0, parse_strict_double(eff_opts.at("hbm-bw-gbs"), "--hbm-bw-gbs"));
       }
       if (card_h2d_gbs <= 0.0) {
         double h2d = 0.0, d2h = 0.0, hbm = 0.0;
@@ -678,7 +781,7 @@ class GpuBackend final : public Backend {
       if (const char* shbw = std::getenv("VX_SIM_HOST_BW_GBS"); shbw && *shbw) {
         host_dram_bw_gbs = std::max(0.0, std::atof(shbw));
       } else if (eff_opts.count("host-bw-gbs")) {
-        host_dram_bw_gbs = std::max(0.0, std::stod(eff_opts.at("host-bw-gbs")));
+        host_dram_bw_gbs = std::max(0.0, parse_strict_double(eff_opts.at("host-bw-gbs"), "--host-bw-gbs"));
       } else {
         double measured_bw = 0.0;
         for (const auto& mbw : hw_pr.membw) {
@@ -788,11 +891,15 @@ class GpuBackend final : public Backend {
         (!o.count("max-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? std::max(8, c.max_rows)
             : 40;
-    sc.max_rows = align_bucket(std::stoi(get(o, "max-rows", get(o, "rows", std::to_string(dflt_spec_rows)))));
+    const int raw_max_rows = parse_strict_int(get(o, "max-rows", get(o, "rows", std::to_string(dflt_spec_rows))), "--max-rows");
+    if (raw_max_rows < 1 || raw_max_rows > kMaxRows) fail("--max-rows {}: expected in [1, {}]", raw_max_rows, kMaxRows);
+    sc.max_rows = align_bucket(raw_max_rows);
     sc.max_req = slots;
-    sc.max_save = std::stoi(get(o, "max-save", "24"));
-    const int req_staging = o.count("s3-staging") ? std::stoi(o.at("s3-staging"))
-                          : o.count("staging-slots") ? std::stoi(o.at("staging-slots")) : 0;
+    sc.max_save = parse_strict_int(get(o, "max-save", "24"), "--max-save");
+    if (sc.max_save < 0) fail("--max-save {}: expected >= 0", sc.max_save);
+    const int req_staging = o.count("s3-staging") ? parse_strict_int(o.at("s3-staging"), "--s3-staging")
+                          : o.count("staging-slots") ? parse_strict_int(o.at("staging-slots"), "--staging-slots") : 0;
+    if (req_staging < 0) fail("--staging-slots {}: expected >= 0", req_staging);
     sc.staging_slots = req_staging > 0 ? req_staging
                      : explicit_rows ? std::max(96, std::min(512, c.max_rows * 10)) : 96;
     sc.drafter = get(o, "drafter", "");
@@ -911,7 +1018,9 @@ class GpuBackend final : public Backend {
         (!o.count("mtp-rows") && !o.count("rows") && !has_multi_stages && card_tier_vram > 0 && plan::is_small_vram_card(card_tier_vram))
             ? 16
             : 32;
-    sc.mtp_max_rows = align_bucket(std::stoi(get(o, "mtp-rows", get(o, "rows", std::to_string(dflt_mtp_rows)))));
+    const int raw_mtp_rows = parse_strict_int(get(o, "mtp-rows", get(o, "rows", std::to_string(dflt_mtp_rows))), "--mtp-rows");
+    if (raw_mtp_rows < 1 || raw_mtp_rows > kMaxRows) fail("--mtp-rows {}: expected in [1, {}]", raw_mtp_rows, kMaxRows);
+    sc.mtp_max_rows = align_bucket(raw_mtp_rows);
     {
       const uint64_t fit_vram = has_multi_stages ? min_stage_eff_vram : eff_vram;
       if (fit_vram > 0) {
@@ -958,29 +1067,33 @@ class GpuBackend final : public Backend {
         }
       }
     }
-    sc.draft_topk = std::stoi(get(o, "draft-topk", "10"));
-    sc.prune_lambda_mb = std::stod(get(o, "prune", "8"));
+    sc.draft_topk = parse_strict_int(get(o, "draft-topk", "10"), "--draft-topk");
+    if (sc.draft_topk < 1) fail("--draft-topk {}: expected >= 1", sc.draft_topk);
+    sc.prune_lambda_mb = parse_strict_double(get(o, "prune", "8"), "--prune");
+    if (sc.prune_lambda_mb < 0.0) fail("--prune {}: expected >= 0", sc.prune_lambda_mb);
     sc.device_sampler = get(o, "dsampler", "1") != "0";
-    sc.gdn_fork = std::stoi(get(o, "gdn-fork", "15"));
-    sc.qsa_fork = std::stoi(get(o, "qsa-fork", "15"));
-    sc.shared_fork = std::stoi(get(o, "shared-fork", "15"));
+    sc.gdn_fork = parse_strict_int(get(o, "gdn-fork", "15"), "--gdn-fork");
+    sc.qsa_fork = parse_strict_int(get(o, "qsa-fork", "15"), "--qsa-fork");
+    sc.shared_fork = parse_strict_int(get(o, "shared-fork", "15"), "--shared-fork");
     sc.qsa_short = get(o, "qsa-short", "1") != "0";
     sc.qsa_long = get(o, "qsa-long", "1") != "0";
     sc.topk_mapped = get(o, "topk-mapped", "1") != "0";
-    sc.qsa_fold = std::stoi(get(o, "qsa-fold", "2"));
+    sc.qsa_fold = parse_strict_int(get(o, "qsa-fold", "2"), "--qsa-fold");
+    if (sc.qsa_fold < 1) fail("--qsa-fold {}: expected >= 1", sc.qsa_fold);
     sc.mtp_attn_c16 = get(o, "mtp-attn-c16", "1") != "0";
     sc.mtp_in_fuse = get(o, "mtp-in-fuse", "1") != "0";
     sc.mtp_miss_skip = get(o, "mtp-miss-skip", "0") != "0";
-    sc.mtp_resident = std::stoi(get(o, "mtp-resident", "-1"));
+    sc.mtp_resident = parse_strict_int(get(o, "mtp-resident", "-1"), "--mtp-resident");
     sc.after_late = get(o, "after-late", "1") == "1";
     sc.commit_sync = get(o, "commit-sync", "0") != "0";
     sc.s3_prune = get(o, "s3-prune", "1") != "0";
-    sc.ple_ahead = std::stoi(get(o, "ple-ahead", "2"));
+    sc.ple_ahead = parse_strict_int(get(o, "ple-ahead", "2"), "--ple-ahead");
+    if (sc.ple_ahead < 0) fail("--ple-ahead {}: expected >= 0", sc.ple_ahead);
     sc.commit_pass0 = get(o, "commit-pass0", "1") != "0";
-    if (o.count("batch-adapt")) sc.batch_adapt = std::stoi(o.at("batch-adapt"));
+    if (o.count("batch-adapt")) sc.batch_adapt = parse_strict_int(o.at("batch-adapt"), "--batch-adapt");
     if (o.count("fuse-chain")) {
       const std::string& fs = o.at("fuse-chain");
-      const int v = (fs == "all") ? 15 : std::max(0, std::stoi(fs));
+      const int v = (fs == "all") ? 15 : std::max(0, parse_strict_int(fs, "--fuse-chain"));
       sc.fuse_chain = v | 0x100;
     } else if (const char* s = std::getenv("VX_FUSE_CHAIN"); s && *s) {
       const int v = (std::strcmp(s, "all") == 0) ? 15 : std::max(0, std::atoi(s));
@@ -1206,7 +1319,13 @@ class GpuBackend final : public Backend {
       info_.auto_draft_nodes = 0;
       info_.auto_draft_conf = 0.f;
     }
-    info_.max_rows = std::min({c.max_rows, sc.max_rows, std::max(1, slots) * (1 + std::stoi(get(eff_opts, "draft", info_.drafter ? std::to_string(info_.auto_draft_nodes) : "0")))});
+    const int draft_opt = parse_strict_int(get(eff_opts, "draft", info_.drafter ? std::to_string(info_.auto_draft_nodes) : "0"), "--draft");
+    if (draft_opt < 0) fail("serve: --draft must be >= 0 (got {})", draft_opt);
+    const int64_t want_rows = static_cast<int64_t>(std::max(1, slots)) * (1LL + static_cast<int64_t>(draft_opt));
+    const int64_t cap_rows = static_cast<int64_t>(std::min(c.max_rows, sc.max_rows));
+    info_.max_rows = static_cast<int>(std::min(cap_rows, want_rows));
+    max_lanes_.store(se_->pp_lanes_available() ? 2 : 1, std::memory_order_release);
+    sleeping_.store(false, std::memory_order_release);
     info_.prefill_rows = 0;
     refresh_residency_info();
     const double f_vram = info_.expert_residency;
@@ -1232,9 +1351,19 @@ class GpuBackend final : public Backend {
     info_.page_tokens = 64;
     info_.radix_cache = paged_ckpt_ok && snaps_allowed;
     info_.snapshots = (pp ? paged_ckpt_ok : eng::can_snapshot(*se_)) && snaps_allowed;
+    const auto env_gdn_fp16_off = []() -> bool {
+      if (const char* s = std::getenv("VX_GDN_STATE_FP16"); s && *s) {
+        const std::string_view v(s);
+        if (v == "0" || v == "off" || v == "false") return true;
+      }
+      if (const char* s_rad = std::getenv("VX_RADIX_GDN_FP16"); s_rad && *s_rad && std::atoi(s_rad) == 0) {
+        return true;
+      }
+      return false;
+    }();
     const bool has_gdn_fp16 =
         c.sel.mode == kern::Mode::Default && !c.sel.require_batch_invariance &&
-        !(std::getenv("VX_GDN_STATE_FP16") && std::string_view(std::getenv("VX_GDN_STATE_FP16")) == "0") &&
+        !env_gdn_fp16_off &&
         c.sel.has_opt_in("gdn-fp16") && !c.sel.has_disable("gdn-fp16");
     info_.snapshot_bytes = !pp ? eng::dense_bytes(*se_) : (has_gdn_fp16 ? (state_b_per_slot / 2u) : state_b_per_slot);
     info_.kv_bytes_per_token = !pp ? eng::kv_bytes_per_token(*se_) : 0;
@@ -1264,7 +1393,7 @@ class GpuBackend final : public Backend {
   }
 
   const BackendInfo& info() const override { return info_; }
-  int max_lanes() const override { return (se_ && se_->pp_lanes_available()) ? 2 : 1; }
+  int max_lanes() const override { return max_lanes_.load(std::memory_order_acquire); }
   // Scheduler manages async lanes directly via drain_lanes(); has_inflight_overlap() tracks single-request L1 PW only.
   bool has_inflight_overlap() const override {
     if (lane_ctx_[0].active || lane_ctx_[1].active) return false;
@@ -1319,7 +1448,10 @@ class GpuBackend final : public Backend {
         auto z = se_->prefill(it.slot, it.tokens, route);
         if (will_run_s4) ran_s4 = true;
         if (it.want_logits) it.logits = std::move(z);
-        st_.prefill_tokens += it.tokens.size();
+        {
+          std::lock_guard lk(stat_mu_);
+          st_.prefill_tokens += it.tokens.size();
+        }
       } catch (const ResourceExhaustedError& e) {
         refresh_residency_info();
         if (e.slot < 0) fail_resource(it.slot, "{}", e.what());
@@ -1335,7 +1467,10 @@ class GpuBackend final : public Backend {
     }
     if (ran_s4 && ws_lend_on_) ws_lent_ = true;
     refresh_residency_info();
-    st_.prefill_ms += ms_since(t0);
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.prefill_ms += ms_since(t0);
+    }
   }
 
   void decode(std::vector<DecodeItem>& items) override {
@@ -1503,33 +1638,7 @@ class GpuBackend final : public Backend {
         record_item_error(k, 503, ba.what());
       }
     }
-    bool more = false;
-    const bool no_eos = []() {
-      const char* e = std::getenv("VX_NO_EOS_STOP");
-      return e && *e && std::atoi(e) != 0;
-    }();
-    if (!any_suppress_overlap && !any_item_error) {
-      for (size_t k = 0; k < N; ++k) {
-        if (!items[k].more_follows) continue;
-        if (items[k].max_tokens_rem >= 0 && static_cast<int>(next_tokens[k].size()) >= items[k].max_tokens_rem) continue;
-        bool hit_eos = false;
-        for (int32_t tk : next_tokens[k]) {
-          if (!no_eos && std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end()) {
-            hit_eos = true;
-            break;
-          }
-          if (items[k].stop_tokens &&
-              std::find(items[k].stop_tokens->begin(), items[k].stop_tokens->end(), tk) != items[k].stop_tokens->end()) {
-            hit_eos = true;
-            break;
-          }
-        }
-        if (!hit_eos) {
-          more = true;
-          break;
-        }
-      }
-    }
+    const bool more = compute_more_follows(items, next_tokens, any_suppress_overlap, any_item_error);
     se_->commit(vi, paths, finals, more);
     // Successful synchronous return is the current one-lane completion boundary. All allocations happened above;
     // int32 append within reserved capacity, vector swap, and state moves publish without allocation. This is host
@@ -1545,11 +1654,14 @@ class GpuBackend final : public Backend {
       items[k].out.swap(next_tokens[k]);
       items[k].flags = next_flags[k];
     }
-    st_.windows++;
-    st_.decode_rows += vo.rows;
-    st_.misses += vo.misses;
-    st_.miss_bytes += vo.miss_bytes;
-    st_.decode_ms += ms_since(t0);
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.windows++;
+      st_.decode_rows += vo.rows;
+      st_.misses += vo.misses;
+      st_.miss_bytes += vo.miss_bytes;
+      st_.decode_ms += ms_since(t0);
+    }
   }
 
   void decode_launch(int lane, std::vector<DecodeItem>& items) override {
@@ -1560,7 +1672,6 @@ class GpuBackend final : public Backend {
     require_awake();
     LaneCtx& lc = lane_ctx_[lane];
     lc = {};
-    lc.active = true;
     lc.items_ptr = &items;
     lc.t0 = std::chrono::steady_clock::now();
     const size_t N = items.size();
@@ -1607,21 +1718,32 @@ class GpuBackend final : public Backend {
         lc.dps[k] = &lc.host_decs.back();
       }
     }
-    lc.trees = se_->draft(lc.rs, lc.roots, lc.pols, lc.draft_cfgs, lc.sts, lc.dps);
-    lc.vi.resize(N);
-    for (size_t k = 0; k < N; ++k) {
-      lc.vi[k].req = lc.rs[k];
-      lc.vi[k].tree = &lc.trees[k];
-      lc.vi[k].want_logits = lc.host[k];
-      set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
-      if (!lc.greedy[k] && !lc.host[k]) {
-        lc.vi[k].cfg = lc.cfgs[k];
-        lc.vi[k].st = lc.sts[k];
-        lc.dps[k]->philox_seed(&lc.vi[k].seed);
-        if (lc.cfgs[k]->relaxed()) lc.vi[k].relax_r = items[k].relax_r;
+    try {
+      lc.trees = se_->draft(lc.rs, lc.roots, lc.pols, lc.draft_cfgs, lc.sts, lc.dps);
+      lc.vi.resize(N);
+      for (size_t k = 0; k < N; ++k) {
+        lc.vi[k].req = lc.rs[k];
+        lc.vi[k].tree = &lc.trees[k];
+        lc.vi[k].want_logits = lc.host[k];
+        set_verify_suppress_overlap(lc.vi[k], items[k].suppress_overlap);
+        if (!lc.greedy[k] && !lc.host[k]) {
+          lc.vi[k].cfg = lc.cfgs[k];
+          lc.vi[k].st = lc.sts[k];
+          lc.dps[k]->philox_seed(&lc.vi[k].seed);
+          if (lc.cfgs[k]->relaxed()) lc.vi[k].relax_r = items[k].relax_r;
+        }
       }
+      se_->pp_verify_launch(lane, lc.vi);
+      lc.active = true;
+    } catch (...) {
+      try {
+        if (se_) se_->pp_abort_lanes();
+      } catch (...) {
+      }
+      lane_ctx_[0] = {};
+      lane_ctx_[1] = {};
+      throw;
     }
-    se_->pp_verify_launch(lane, lc.vi);
   }
 
   void decode_wait(int lane) override {
@@ -1630,15 +1752,20 @@ class GpuBackend final : public Backend {
     auto& items = *lc.items_ptr;
     const size_t N = items.size();
     struct LaneCleanupGuard {
+      spec::SpecEngine* se;
       LaneCtx (&ctx)[2];
       bool ok = false;
       ~LaneCleanupGuard() {
         if (!ok) {
+          try {
+            if (se) se->pp_abort_lanes();
+          } catch (...) {
+          }
           ctx[0] = {};
           ctx[1] = {};
         }
       }
-    } lane_guard{lane_ctx_, false};
+    } lane_guard{se_.get(), lane_ctx_, false};
     const spec::VerifyOut vo = se_->pp_verify_finish(lane, lc.vi);
     std::vector<std::vector<int32_t>> paths(N);
     std::vector<int32_t> finals(N, 0);
@@ -1720,7 +1847,8 @@ class GpuBackend final : public Backend {
         record_item_error(k, 503, ba.what());
       }
     }
-    se_->pp_commit_lane(lane, lc.vi, paths, finals, !lc.any_suppress_overlap && !any_item_error);
+    const bool more = compute_more_follows(items, next_tokens, lc.any_suppress_overlap, any_item_error);
+    se_->pp_commit_lane(lane, lc.vi, paths, finals, more);
     for (size_t k = 0; k < N; ++k) {
       if (items[k].error_status != 0) continue;
       auto& s = next_states[k];
@@ -1731,11 +1859,14 @@ class GpuBackend final : public Backend {
       items[k].out.swap(next_tokens[k]);
       items[k].flags = next_flags[k];
     }
-    st_.windows++;
-    st_.decode_rows += vo.rows;
-    st_.misses += vo.misses;
-    st_.miss_bytes += vo.miss_bytes;
-    st_.decode_ms += ms_since(lc.t0);
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.windows++;
+      st_.decode_rows += vo.rows;
+      st_.misses += vo.misses;
+      st_.miss_bytes += vo.miss_bytes;
+      st_.decode_ms += ms_since(lc.t0);
+    }
     lane_guard.ok = true;
     lc = {};
   }
@@ -1769,9 +1900,15 @@ class GpuBackend final : public Backend {
         }
         const SnapshotId id = next_++;
         pp_snaps_.emplace(id, std::move(cp));
-        st_.snapshots++;
-        st_.snapshot_ms += ms_since(t0);
+        {
+          std::lock_guard slk(stat_mu_);
+          st_.snapshots++;
+          st_.snapshot_ms += ms_since(t0);
+        }
         return id;
+      } catch (const DeviceFaultError&) {
+        (void)cudaGetLastError();
+        throw;
       } catch (...) {
         (void)cudaGetLastError();
         return -1;
@@ -1804,9 +1941,15 @@ class GpuBackend final : public Backend {
       const SnapshotId id = next_;
       snaps_.emplace(id, std::move(image));
       ++next_;
-      st_.snapshots++;
-      st_.snapshot_ms += ms_since(t0);
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.snapshots++;
+        st_.snapshot_ms += ms_since(t0);
+      }
       return id;
+    } catch (const DeviceFaultError&) {
+      (void)cudaGetLastError();
+      throw;
     } catch (...) {
       (void)cudaGetLastError();
       return -1;
@@ -1825,9 +1968,15 @@ class GpuBackend final : public Backend {
       const auto t0 = std::chrono::steady_clock::now();
       try {
         se_->restore_prefix_checkpoint(slot, *cp_ptr);
-        st_.restores++;
-        st_.restore_ms += ms_since(t0);
+        {
+          std::lock_guard slk(stat_mu_);
+          st_.restores++;
+          st_.restore_ms += ms_since(t0);
+        }
         return true;
+      } catch (const DeviceFaultError&) {
+        (void)cudaGetLastError();
+        throw;
       } catch (...) {
         (void)cudaGetLastError();
         return false;
@@ -1841,11 +1990,22 @@ class GpuBackend final : public Backend {
       img_ptr = &f->second;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    const auto s = tier::load_slot_snapshot(se_->base(), *img_ptr);
-    const bool ok = eng::load(*se_, s, slot);
-    st_.restores += ok;
-    st_.restore_ms += ms_since(t0);
-    return ok;
+    try {
+      const auto s = tier::load_slot_snapshot(se_->base(), *img_ptr);
+      const bool ok = eng::load(*se_, s, slot);
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.restores += ok;
+        st_.restore_ms += ms_since(t0);
+      }
+      return ok;
+    } catch (const DeviceFaultError&) {
+      (void)cudaGetLastError();
+      throw;
+    } catch (...) {
+      (void)cudaGetLastError();
+      return false;
+    }
   }
   void drop(SnapshotId id) override {
     std::lock_guard lk(snaps_mu_);
@@ -1873,9 +2033,15 @@ class GpuBackend final : public Backend {
       std::lock_guard lk(snaps_mu_);
       const PrefixId id = next_prefix_++;
       prefixes_.emplace(id, std::move(cp));
-      st_.snapshots++;
-      st_.snapshot_ms += ms_since(t0);
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.snapshots++;
+        st_.snapshot_ms += ms_since(t0);
+      }
       return id;
+    } catch (const DeviceFaultError&) {
+      (void)cudaGetLastError();
+      throw;
     } catch (...) {
       (void)cudaGetLastError();
       return -1;
@@ -1893,9 +2059,15 @@ class GpuBackend final : public Backend {
     const auto t0 = std::chrono::steady_clock::now();
     try {
       se_->restore_prefix_checkpoint(slot, *cp_ptr);
-      st_.restores++;
-      st_.restore_ms += ms_since(t0);
+      {
+        std::lock_guard slk(stat_mu_);
+        st_.restores++;
+        st_.restore_ms += ms_since(t0);
+      }
       return true;
+    } catch (const DeviceFaultError&) {
+      (void)cudaGetLastError();
+      throw;
     } catch (...) {
       (void)cudaGetLastError();
       return false;
@@ -1950,9 +2122,20 @@ class GpuBackend final : public Backend {
     if (!se_) return true;
     const auto t0 = std::chrono::steady_clock::now();
     release_all_prefix_checkpoints();
+    max_lanes_.store(1, std::memory_order_release);
+    sleeping_.store(true, std::memory_order_release);
+    lane_ctx_[0] = {};
+    lane_ctx_[1] = {};
+    try {
+      se_->close();
+    } catch (...) {
+    }
     se_.reset();
     ws_lent_ = false;
-    sleep_ms_ += ms_since(t0);
+    {
+      std::lock_guard lk(stat_mu_);
+      sleep_ms_ += ms_since(t0);
+    }
     return true;
   }
   bool wake() override {
@@ -1969,20 +2152,28 @@ class GpuBackend final : public Backend {
     measured_short_cap_ = resolve_short_prefill_cap(*next_se);
     scfg_.pf_short_max = measured_short_cap_;
     next_se->set_pf_short_max(measured_short_cap_);
+    const int lanes_now = next_se->pp_lanes_available() ? 2 : 1;
     se_ = std::move(next_se);
     ws_lent_ = next_lent;
     info_.measured_short_prefill_cap = measured_short_cap_;
     refresh_residency_info();
-    refresh_lossy_info();
 #if defined(VX_ENABLE_TEST_HOOKS)
     refresh_test_hooks();
 #endif
-    wake_ms_ = ms_since(t0);
-    ++wakes_;
+    max_lanes_.store(lanes_now, std::memory_order_release);
+    sleeping_.store(false, std::memory_order_release);
+    {
+      std::lock_guard lk(stat_mu_);
+      wake_ms_ = ms_since(t0);
+      ++wakes_;
+    }
     return true;
   }
-  bool sleeping() const override { return !se_; }
-  BackendStats stats() const override { return st_; }
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+  BackendStats stats() const override {
+    std::lock_guard lk(stat_mu_);
+    return st_;
+  }
   std::string status_json() const override {
     uint64_t held = 0;
     size_t n_snaps = 0;
@@ -1995,11 +2186,48 @@ class GpuBackend final : public Backend {
       for (const auto& [id, cp] : pp_snaps_) held += cp.host_bytes();
       for (const auto& [id, cp] : prefixes_) held += cp.host_bytes();
     }
+    int wakes = 0;
+    double wake_ms = 0, sleep_ms = 0;
+    {
+      std::lock_guard lk(stat_mu_);
+      wakes = wakes_;
+      wake_ms = wake_ms_;
+      sleep_ms = sleep_ms_;
+    }
+    const bool is_sleeping = sleeping_.load(std::memory_order_acquire);
     return std::format(R"({{"snapshots_held":{},"prefixes_held":{},"snapshot_bytes":{},"sleeping":{},"wakes":{},"last_wake_ms":{:.0f},"sleep_ms":{:.0f}}})",
-                       n_snaps, n_prefixes, held, se_ ? "false" : "true", wakes_, wake_ms_, sleep_ms_);
+                       n_snaps, n_prefixes, held, is_sleeping ? "true" : "false", wakes, wake_ms, sleep_ms);
   }
 
  private:
+  bool compute_more_follows(const std::vector<DecodeItem>& items,
+                            const std::vector<std::vector<int32_t>>& next_tokens,
+                            bool any_suppress_overlap, bool any_item_error) const {
+    if (any_suppress_overlap || any_item_error) return false;
+    static const bool no_eos = []() {
+      const char* e = std::getenv("VX_NO_EOS_STOP");
+      return e && *e && std::atoi(e) != 0;
+    }();
+    const size_t N = items.size();
+    for (size_t k = 0; k < N; ++k) {
+      if (!items[k].more_follows) continue;
+      if (items[k].max_tokens_rem >= 0 && static_cast<int>(next_tokens[k].size()) >= items[k].max_tokens_rem) continue;
+      bool hit_eos = false;
+      for (int32_t tk : next_tokens[k]) {
+        if (!no_eos && std::find(info_.eos.begin(), info_.eos.end(), tk) != info_.eos.end()) {
+          hit_eos = true;
+          break;
+        }
+        if (items[k].stop_tokens &&
+            std::find(items[k].stop_tokens->begin(), items[k].stop_tokens->end(), tk) != items[k].stop_tokens->end()) {
+          hit_eos = true;
+          break;
+        }
+      }
+      if (!hit_eos) return true;
+    }
+    return false;
+  }
   void require_awake() const {
     if (!se_) fail_resource(-1, "backend is sleeping (wake failed due to insufficient memory)");
   }
@@ -2053,8 +2281,12 @@ class GpuBackend final : public Backend {
       const bool dis_relax_info = no_relax_flag || cfg_.sel.has_disable("relax");
       const char* env_dr_info = std::getenv("VX_DEFAULT_RELAX");
       const bool env_dr_info_off = env_dr_info && *env_dr_info && std::strtod(env_dr_info, nullptr) <= 0.0;
-      const bool explicit_relax_zero = opts_.count("relax") && std::stod(opts_.at("relax")) <= 0.0;
-      const bool explicit_relax_pos = !no_relax_flag && opts_.count("relax") && std::stod(opts_.at("relax")) > 0.0;
+      const double relax_prose_v = opts_.count("relax-prose") ? parse_strict_double(opts_.at("relax-prose"), "--relax-prose") : -1.0;
+      const double relax_v = opts_.count("relax") ? parse_strict_double(opts_.at("relax"), "--relax") : 0.0;
+      const bool explicit_relax_prose_pos = opts_.count("relax-prose") && relax_prose_v > 0.0;
+      const bool explicit_relax_zero = opts_.count("relax") && relax_v <= 0.0 && !explicit_relax_prose_pos;
+      const bool explicit_relax_pos =
+          !dis_relax_info && ((opts_.count("relax") && relax_v > 0.0) || explicit_relax_prose_pos);
       if (cfg_.sel.mode == kern::Mode::Default && !cfg_.sel.require_batch_invariance &&
           (explicit_relax_pos || (!dis_relax_info && !env_dr_info_off && !explicit_relax_zero))) {
         lossy.insert("relax");
@@ -2100,6 +2332,9 @@ class GpuBackend final : public Backend {
   bool ws_lent_ = false;
   std::function<int(int)> kv_evict_cb_;
   mutable std::mutex snaps_mu_;
+  mutable std::mutex stat_mu_;
+  std::atomic<int> max_lanes_{1};
+  std::atomic<bool> sleeping_{false};
   BackendInfo info_;
   BackendStats st_;
   bool host_sampler_ = false;

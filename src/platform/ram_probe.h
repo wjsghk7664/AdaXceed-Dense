@@ -2,7 +2,9 @@
 // Available host RAM query shared by the expert pool sizing probe and the MTP drafter host-copy budget check,
 // accounting for both OS MemAvailable and active cgroup memory limits.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -59,7 +61,7 @@ inline RamProbe ram_probe() {
 #endif
   if (const char* sr = std::getenv("VX_SIM_RAM_GB"); sr && *sr) {
     const double sim_gb = std::atof(sr);
-    if (sim_gb > 0.0) {
+    if (std::isfinite(sim_gb) && sim_gb > 0.0 && sim_gb <= 1e6) {
       const uint64_t sim_b = static_cast<uint64_t>(sim_gb * 1073741824.0);
       p.mem_available = std::min(p.mem_available, sim_b);
       p.avail = std::min(p.avail, sim_b);

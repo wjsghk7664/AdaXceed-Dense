@@ -55,10 +55,11 @@ static void common_checks() {
 static void bulk_checks() {
   {
     auto m=small(); mem::Lease other;
-    check(m.acquire({mem::ItemKind::KvBlock,0,0},37,&other)==mem::Acquire::Ok,"different-kind receipt acquired");
+    check(m.acquire({mem::ItemKind::KvBlock,0,0},37,&other)==mem::Acquire::Absent,"non-expert item kind rejected cleanly");
+    check(m.acquire(item(0),37,&other)==mem::Acquire::Ok,"distinct receipt on expert 0 acquired");
     P1WindowLease p; p.acquire_ready(m,37,1,4); p.finish(37,true);
-    check(m.state(item())==mem::State::Leased,"different item kind in same epoch survives window lease release");
-    m.release(other); check(m.state(item())==mem::State::Ready,"different-kind owner retains valid single release");
+    check(m.state(item())==mem::State::Leased,"foreign retain in same epoch survives window lease release");
+    m.release(other); check(m.state(item())==mem::State::Ready,"foreign owner retains valid single release");
   }
   {
     auto m=small(); P1WindowLease p; p.acquire_ready(m,31,1,4);

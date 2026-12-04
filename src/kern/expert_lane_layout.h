@@ -20,11 +20,13 @@
 // Host and device: to_lane_group (4 canonical rows -> 1 group), canonical_row (1 row back from a lane matrix, for the
 // consumers that keep their row decoders), to_lane_matrix / to_lane_blob (host). The hot gate / up kernel (hc3 gulop)
 // reads the lane words directly (hc3_expert.cuh, LANE = true).
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 
@@ -208,11 +210,18 @@ inline void to_lane_blob(int type, uint8_t* blob, int64_t slab, int rows, std::v
   }
 }
 
+struct CanonBuf {
+  uint8_t* buf = nullptr;
+  uint64_t* cells = nullptr;
+  int max_cells = 0;
+  int64_t max_slab = 0;
+};
+
 #if defined(__CUDACC__)
 // ---- the readers that keep their row decoders (v4 / v2 / v3 / S1 gate_up; the same tool serves fallback and pf_gemm):
 // canon_cells writes the gate / up of the window's cells back to GGUF rows in a device scratch (cell c at c x 2 slab)
 // and returns the remapped cell pointers (0 stays 0: CPU-lane cells). Functional fallback for exact / reproducible modes, not fast.
-// prepare_canon(max cells, max slab) before graph capture (no allocation inside a capture).
+// Production paths pass an owner-local CanonBuf allocated before graph capture; standalone callers use the per-device scratch.
 template <int TYPE>
 __global__ void canon_cells_kernel(const uint64_t* cell_in, int64_t slab, int rows, uint8_t* scratch, uint64_t* cell_out) {
   const int c = blockIdx.y;
@@ -227,44 +236,113 @@ __global__ void canon_cells_kernel(const uint64_t* cell_in, int64_t slab, int ro
   uint8_t* row = scratch + c * 2 * slab + m * slab + r * rb;
   for_each_piece(TYPE, r & 3, t, [&](int co, int lo, int n) { copy_bytes(row + co, gb + lo, n); });
 }
-struct CanonScratch { uint8_t* buf = nullptr; uint64_t* cells = nullptr; int max_cells = 0; int64_t max_slab = 0; };
-inline CanonScratch& canon_scratch() {
+struct CanonScratch {
+  std::mutex mu;
+  uint8_t* buf = nullptr;
+  uint64_t* cells = nullptr;
+  int max_cells = 0;
+  int64_t max_slab = 0;
+  int refs = 0;
+  std::vector<void*> retired;  // old allocations kept alive while refs > 0 so captured graphs never UAF
+};
+inline CanonScratch& canon_scratch_for(int dev) {
   static CanonScratch s[64];
+  return s[dev & 63];
+}
+inline CanonScratch& canon_scratch() {
   int dev = 0;
   (void)cudaGetDevice(&dev);
-  return s[dev & 63];
+  return canon_scratch_for(dev);
+}
+inline void prepare_canon_locked(CanonScratch& s, int max_cells, int64_t max_slab) {
+  if (max_cells <= 0 || max_slab <= 0)
+    throw std::runtime_error("lane::prepare_canon: invalid dimensions");
+  if (s.buf && max_cells <= s.max_cells && max_slab <= s.max_slab) return;
+  const int new_cells = std::max(max_cells, s.max_cells);
+  const int64_t new_slab = std::max(max_slab, s.max_slab);
+  uint8_t* nb = nullptr;
+  uint64_t* nc = nullptr;
+  if (cudaMalloc(&nb, static_cast<size_t>(new_cells) * 2 * static_cast<size_t>(new_slab)) != cudaSuccess ||
+      cudaMalloc(&nc, static_cast<size_t>(new_cells) * sizeof(uint64_t)) != cudaSuccess) {
+    if (nb) (void)cudaFree(nb);
+    if (nc) (void)cudaFree(nc);
+    char msg[192];
+    std::snprintf(msg, sizeof(msg), "lane::prepare_canon: no device memory for %d cells x %lld B", new_cells,
+                  static_cast<long long>(2 * new_slab));
+    throw std::runtime_error(msg);
+  }
+  if (s.refs > 0) {
+    if (s.buf) s.retired.push_back(s.buf);
+    if (s.cells) s.retired.push_back(s.cells);
+  } else {
+    if (s.buf) (void)cudaFree(s.buf);
+    if (s.cells) (void)cudaFree(s.cells);
+  }
+  s.buf = nb;
+  s.cells = nc;
+  s.max_cells = new_cells;
+  s.max_slab = new_slab;
 }
 inline void prepare_canon(int max_cells, int64_t max_slab) {
   CanonScratch& s = canon_scratch();
-  if (s.buf && max_cells <= s.max_cells && max_slab <= s.max_slab) return;
-  if (s.buf) { cudaFree(s.buf); cudaFree(s.cells); s.buf = nullptr; s.cells = nullptr; }
-  if (cudaMalloc(&s.buf, static_cast<size_t>(max_cells) * 2 * max_slab) != cudaSuccess ||
-      cudaMalloc(&s.cells, static_cast<size_t>(max_cells) * sizeof(uint64_t)) != cudaSuccess) {
-    if (s.buf) { cudaFree(s.buf); s.buf = nullptr; }
-    if (s.cells) { cudaFree(s.cells); s.cells = nullptr; }
-    char msg[192];
-    std::snprintf(msg, sizeof(msg), "lane::prepare_canon: no device memory for %d cells x %lld B", max_cells, static_cast<long long>(2 * max_slab));
-    throw std::runtime_error(msg);
+  std::lock_guard<std::mutex> lk(s.mu);
+  prepare_canon_locked(s, max_cells, max_slab);
+}
+inline void acquire_canon(int max_cells, int64_t max_slab) {
+  CanonScratch& s = canon_scratch();
+  std::lock_guard<std::mutex> lk(s.mu);
+  prepare_canon_locked(s, max_cells, max_slab);
+  ++s.refs;
+}
+inline void release_canon(int dev) noexcept {
+  if (dev < 0 || dev >= 64) return;
+  CanonScratch& s = canon_scratch_for(dev);
+  std::lock_guard<std::mutex> lk(s.mu);
+  if (s.refs > 0) --s.refs;
+  if (s.refs == 0 && (s.buf || s.cells || !s.retired.empty())) {
+    int prev = -1;
+    const bool got = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!got) (void)cudaGetLastError();
+    const bool switched = (!got || prev != dev);
+    if (!switched || cudaSetDevice(dev) == cudaSuccess) {
+      if (s.buf) (void)cudaFree(s.buf);
+      if (s.cells) (void)cudaFree(s.cells);
+      for (void* p : s.retired) (void)cudaFree(p);
+      s.retired.clear();
+      s.buf = nullptr;
+      s.cells = nullptr;
+      s.max_cells = 0;
+      s.max_slab = 0;
+      if (got && switched) (void)cudaSetDevice(prev);
+    } else {
+      (void)cudaGetLastError();
+    }
   }
-  s.max_cells = max_cells, s.max_slab = max_slab;
 }
 // type: the tensor's (L4 or base) type. Rows are 640 x (10 superblocks): Flash-Next's ff / H; another geometry is refused
-inline const uint64_t* canon_cells(int type, const uint64_t* cell_ptr, int cells, int64_t slab, cudaStream_t st) {
+inline const uint64_t* canon_cells(int type, const uint64_t* cell_ptr, int cells, int64_t slab, cudaStream_t st,
+                                   const CanonBuf* owned = nullptr) {
   type = base(type);
-  CanonScratch& s = canon_scratch();
   const int64_t rb = 10LL * block_bytes(type);
   const int rows = (rb > 0 && (slab % rb) == 0) ? static_cast<int>(slab / rb) : 0;
-  if (!s.buf || cells > s.max_cells || slab > s.max_slab || rows <= 0 || (rows % 4) != 0) {
-    char msg[224];
-    std::snprintf(msg, sizeof(msg), "lane::canon_cells: scratch %d cells x %lld B, asked %d x %lld (type %d)", s.max_cells,
-                  static_cast<long long>(s.max_slab), cells, static_cast<long long>(slab), type);
-    throw std::runtime_error(msg);
-  }
-  const dim3 grid((2 * rows * 16 + 255) / 256, static_cast<unsigned>(cells));
-  if (type == 21) canon_cells_kernel<21><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, s.buf, s.cells);
-  else if (type == 22) canon_cells_kernel<22><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, s.buf, s.cells);
-  else canon_cells_kernel<18><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, s.buf, s.cells);
-  return s.cells;
+  auto launch = [&](uint8_t* buf, uint64_t* out_cells, int cap_cells, int64_t cap_slab) -> const uint64_t* {
+    if (!buf || !out_cells || cells < 0 || cells > cap_cells || slab > cap_slab || rows <= 0 || (rows % 4) != 0) {
+      char msg[224];
+      std::snprintf(msg, sizeof(msg), "lane::canon_cells: scratch %d cells x %lld B, asked %d x %lld (type %d)", cap_cells,
+                    static_cast<long long>(cap_slab), cells, static_cast<long long>(slab), type);
+      throw std::runtime_error(msg);
+    }
+    if (cells == 0) return out_cells;
+    const dim3 grid((2 * rows * 16 + 255) / 256, static_cast<unsigned>(cells));
+    if (type == 21) canon_cells_kernel<21><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, buf, out_cells);
+    else if (type == 22) canon_cells_kernel<22><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, buf, out_cells);
+    else canon_cells_kernel<18><<<grid, 256, 0, st>>>(cell_ptr, slab, rows, buf, out_cells);
+    return out_cells;
+  };
+  if (owned) return launch(owned->buf, owned->cells, owned->max_cells, owned->max_slab);
+  CanonScratch& s = canon_scratch();
+  std::lock_guard<std::mutex> lk(s.mu);
+  return launch(s.buf, s.cells, s.max_cells, s.max_slab);
 }
 #endif
 

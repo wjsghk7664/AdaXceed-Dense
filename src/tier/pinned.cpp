@@ -7,6 +7,7 @@
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -66,6 +67,8 @@ bool should_use_madv_hugepage(uint64_t bytes) {
 }  // namespace
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<platform::LogicalCpu>& cpus, int max_threads) {
+  if (bytes > std::numeric_limits<uint64_t>::max() - (k2M - 1))
+    fail("tier: pinned arena size overflow ({} bytes)", bytes);
   bytes_ = (bytes + k2M - 1) / k2M * k2M;
   if (!bytes_) return;
 #if defined(__linux__)
@@ -77,12 +80,23 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<platform::LogicalCpu>
   if (!p) fail("tier: allocation of {:.2f} GB failed", static_cast<double>(bytes_) / 1e9);
 #endif
   base_ = static_cast<uint8_t*>(p);
+  struct CtorGuard {
+    PinnedArena* self;
+    ~CtorGuard() { if (self) self->release(); }
+  } mem_guard{this};
   // first touch, 2 MiB pages handed out to the threads
   const uint64_t t0 = platform::now_ns();
   const int nt = std::max(1, std::min(max_threads, cpus.empty() ? 8 : static_cast<int>(cpus.size())));
   std::atomic<uint64_t> next{0};
   const uint64_t n_pages = bytes_ / k2M;
   std::vector<std::thread> th;
+  struct JoinGuard {
+    std::vector<std::thread>& v;
+    ~JoinGuard() {
+      for (auto& x : v)
+        if (x.joinable()) x.join();
+    }
+  } jg{th};
   for (int t = 0; t < nt; ++t)
     th.emplace_back([&, t] {
       if (!cpus.empty()) platform::pin_current_thread(cpus[static_cast<size_t>(t) % cpus.size()]);
@@ -95,6 +109,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<platform::LogicalCpu>
     });
   for (auto& x : th) x.join();
   touch_s_ = static_cast<double>(platform::now_ns() - t0) * 1e-9;
+  mem_guard.self = nullptr;
 }
 
 PinnedArena::~PinnedArena() { release(); }

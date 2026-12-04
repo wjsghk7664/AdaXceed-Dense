@@ -2,6 +2,8 @@
 #include "offload/market_dyn.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 #include <format>
 #include <numeric>
 
@@ -52,7 +54,10 @@ void MovingMarket::extend(int c, uint64_t base2, int more) {
 std::vector<Landing> MovingMarket::seed(const std::vector<Seed>& items) {
   std::vector<size_t> order(items.size());
   std::iota(order.begin(), order.end(), size_t{0});
-  auto pb = [&](const Seed& s) { return s.value / static_cast<double>(blob_[static_cast<size_t>(s.layer)]); };
+  auto pb = [&](const Seed& s) {
+    const double v = s.value / static_cast<double>(blob_[static_cast<size_t>(s.layer)]);
+    return std::isfinite(v) ? v : 0.0;
+  };
   std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
     const Seed &x = items[a], &y = items[b];
     if (pb(x) != pb(y)) return pb(x) > pb(y);
@@ -80,7 +85,7 @@ std::vector<Landing> MovingMarket::seed(const std::vector<Seed>& items) {
     st_[it] = State::Ready;
     gen_[it] = sr.gen;
     pin_[it] = s.pinned ? 1 : 0;
-    val_[it] = s.value;
+    val_[it] = (std::isfinite(s.value) && s.value >= 0.0) ? s.value : 0.0;
     used_ += blob_[static_cast<size_t>(s.layer)];
     out.push_back({s.layer, s.expert, c, slot, true});
   }
@@ -141,22 +146,30 @@ std::vector<Landing> MovingMarket::seed_extension(const std::vector<std::pair<in
 
 
 bool MovingMarket::bid(const mem::Bid& b) {
-  if (b.item.kind != mem::ItemKind::Expert) return false;
+  if (window_open_ || b.item.kind != mem::ItemKind::Expert || b.item.layer < 0 || b.item.layer >= NL_ ||
+      b.item.id < 0 || b.item.id >= E_)
+    return false;
+  if (!std::isfinite(b.value) || b.value < 0.0) {
+    ++st_count_.refused;
+    return false;
+  }
   const size_t it = idx(b.item.layer, b.item.id);
   if (slot_of_[it] >= 0) return true;
   const int c = cls_of_layer_[static_cast<size_t>(b.item.layer)];
   auto& sl = slots_[static_cast<size_t>(c)];
   int best = -1;
-  double best_pb = b.per_byte();
+  const double raw_bid_pb = b.per_byte();
+  double best_pb = std::isfinite(raw_bid_pb) ? raw_bid_pb : 0.0;
   for (size_t s = 0; s < sl.size(); ++s) {
-    if (sl[s].victim || closed(static_cast<size_t>(c), s)) continue;
+    if (sl[s].pf || sl[s].refill || sl[s].victim || closed(static_cast<size_t>(c), s)) continue;
     if (sl[s].owner < 0) {
       best = static_cast<int>(s);
       break;
     }
     const size_t o = static_cast<size_t>(sl[s].owner);
     if (pin_[o] || leases_[o] || st_[o] != State::Ready) continue;
-    const double pb = val_[o] / static_cast<double>(blob_[o / static_cast<size_t>(E_)]);
+    const double raw_pb = val_[o] / static_cast<double>(blob_[o / static_cast<size_t>(E_)]);
+    const double pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
     if (pb < best_pb) best_pb = pb, best = static_cast<int>(s);
   }
   if (best < 0) {
@@ -177,27 +190,32 @@ bool MovingMarket::bid(const mem::Bid& b) {
   slot_of_[it] = best;
   st_[it] = State::Reserved;
   gen_[it] = sr.gen;
-  val_[it] = b.value;
+  val_[it] = (std::isfinite(b.value) && b.value >= 0.0) ? b.value : 0.0;
   used_ += blob_[static_cast<size_t>(b.item.layer)];
   return true;
 }
 
 double MovingMarket::rent() const {
-  double r = -1;
+  bool have = false;
+  double r = 0.0;
   for (size_t c = 0; c < slots_.size(); ++c) {
-    const double inv_b = 1.0 / static_cast<double>(cls_[c].bytes);
+    const double inv_b = cls_[c].bytes > 0 ? (1.0 / static_cast<double>(cls_[c].bytes)) : 0.0;
     const auto& sl = slots_[c];
     for (size_t k = 0; k < sl.size(); ++k) {
       const SlotRec& s = sl[k];
-      if (closed(c, k)) continue;  // Workspace lending: a closed lent slot is no free room
+      if (s.pf || s.refill || s.victim || closed(c, k)) continue;  // Skip prefetch/refill/victim/lent slots
       if (s.owner < 0) return 0.0;
       const size_t o = static_cast<size_t>(s.owner);
       if (pin_[o]) continue;
-      const double pb = val_[o] * inv_b;
-      if (r < 0 || pb < r) r = pb;
+      const double raw_pb = val_[o] * inv_b;
+      const double pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+      if (!have || pb < r) {
+        r = pb;
+        have = true;
+      }
     }
   }
-  return r < 0 ? 0.0 : r;
+  return have ? r : 0.0;
 }
 
 int MovingMarket::free_slots(int c, uint32_t completed_epoch) const {
@@ -214,11 +232,15 @@ int MovingMarket::free_slots(int c, uint32_t completed_epoch) const {
 }
 
 State MovingMarket::state(const mem::Item& it) const {
+  if (it.kind != mem::ItemKind::Expert || it.layer < 0 || it.layer >= NL_ || it.id < 0 || it.id >= E_)
+    return State::Absent;
   const size_t i = idx(it.layer, it.id);
   return leases_[i] && st_[i] == State::Ready ? State::Leased : st_[i];
 }
 
 Acquire MovingMarket::acquire(const mem::Item& it, uint32_t epoch, mem::Lease* out) {
+  if (it.kind != mem::ItemKind::Expert || it.layer < 0 || it.layer >= NL_ || it.id < 0 || it.id >= E_)
+    return Acquire::Absent;
   const size_t i = idx(it.layer, it.id);
   switch (st_[i]) {
     case State::Absent: return Acquire::Absent;
@@ -290,13 +312,16 @@ void MovingMarket::release_epoch(uint32_t epoch) {
 }
 
 void MovingMarket::moving(const mem::Item& it) {
+  if (it.kind != mem::ItemKind::Expert || it.layer < 0 || it.layer >= NL_ || it.id < 0 || it.id >= E_) return;
   const size_t i = idx(it.layer, it.id);
   if (st_[i] == State::Reserved) st_[i] = State::Moving;
 }
 
 void MovingMarket::ready(const mem::Item& it, bool ok) {
+  if (it.kind != mem::ItemKind::Expert || it.layer < 0 || it.layer >= NL_ || it.id < 0 || it.id >= E_) return;
   const size_t i = idx(it.layer, it.id);
   if (st_[i] != State::Moving && st_[i] != State::Reserved) return;
+  if (slot_of_[i] < 0) return;
   const int cls = cls_of_layer_[static_cast<size_t>(it.layer)];
   if (slots_[static_cast<size_t>(cls)][static_cast<size_t>(slot_of_[i])].refill) return;  // needs its exact event ticket
   if (ok) {
@@ -356,7 +381,8 @@ std::vector<Victim> MovingMarket::begin_window(uint32_t epoch, uint32_t complete
         const size_t o = static_cast<size_t>(r.owner);
         if (pin_[o] || leases_[o] || st_[o] != State::Ready) continue;
         if (eligible && !(*eligible)[o]) continue;
-        pb = val_[o] * inv_b;
+        const double raw_pb = val_[o] * inv_b;
+        pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
         if (cand.size() == cap_k && pb > cand.front().pb) continue;
       }
       const Cand item{pb, static_cast<int>(s)};

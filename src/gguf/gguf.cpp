@@ -1,8 +1,10 @@
 #include "gguf/gguf.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <regex>
+#include <utility>
 
 #include "core/error.h"
 #include "core/ggml_types.h"
@@ -176,11 +178,16 @@ Shard read_shard(const fs::path& p, int shard_index) {
       sh.alignment = static_cast<uint64_t>(al);
     }
 
-  sh.tensors.resize(static_cast<size_t>(n_tensors));
-  for (auto& t : sh.tensors) {
+  // Re-check n_tensors against remaining bytes after parsing KV metadata, and grow incrementally
+  // so crafted huge counts hit EOF before allocating gigabytes.
+  if (n_tensors > c.remaining() / 24)
+    fail("{}: corrupt GGUF n_tensors {} (remaining bytes {})", p.string(), n_tensors, c.remaining());
+  sh.tensors.reserve(static_cast<size_t>(std::min<uint64_t>(n_tensors, 1ull << 16)));
+  for (uint64_t ti = 0; ti < n_tensors; ++ti) {
+    TensorInfo t;
     t.name = c.str();
     const uint32_t n_dims = c.get<uint32_t>();
-    if (n_dims > 8) fail("{}: tensor {} has invalid n_dims {}", p.string(), t.name, n_dims);
+    if (n_dims == 0 || n_dims > 8) fail("{}: tensor {} has invalid n_dims {}", p.string(), t.name, n_dims);
     t.n_elems = 1;
     for (uint32_t d = 0; d < n_dims; ++d) {
       const uint64_t dim = c.get<uint64_t>();
@@ -192,6 +199,7 @@ Shard read_shard(const fs::path& p, int shard_index) {
     t.type = c.get<uint32_t>();
     t.offset = c.get<uint64_t>();
     t.shard = shard_index;
+    sh.tensors.push_back(std::move(t));
   }
   sh.data_start = n_tensors > 0 ? align_up(c.offset(), sh.alignment) : c.offset();
   if (sh.data_start > sh.file_size)
@@ -246,7 +254,13 @@ Shard read_shard(const fs::path& p, int shard_index) {
              p.string(), t.name, q1_32_bytes, t.n_elems);
       }
     }
-    if (auto b = ggml_tensor_bytes(t.type, t.n_elems)) {
+    if (const auto info = ggml_type_info(t.type)) {
+      if (t.shape.empty() || (t.shape[0] % info->block_elems) != 0)
+        fail("{}: tensor {} ({}) innermost dim {} is not a multiple of block_elems {}", p.string(), t.name, info->name,
+             t.shape.empty() ? uint64_t{0} : t.shape[0], info->block_elems);
+      const auto b = ggml_tensor_bytes(t.type, t.n_elems);
+      if (!b)
+        fail("{}: tensor {} ({}) byte size overflow or misaligned element count {}", p.string(), t.name, info->name, t.n_elems);
       if (*b > data_bytes - t.offset)
         fail("{}: tensor {} byte size {} at offset {} exceeds shard data section ({} bytes)", p.string(), t.name, *b, t.offset, data_bytes);
       if (r + 1 < order.size() && *b > gap)
@@ -264,14 +278,17 @@ ModelFiles ModelFiles::open(const fs::path& path) {
   ModelFiles mf;
   static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf)");
   std::smatch m;
-  const std::string name = path.filename().string();
+  const auto u8name = path.filename().u8string();
+  const std::string name(reinterpret_cast<const char*>(u8name.data()), u8name.size());
   std::vector<fs::path> files;
   if (std::regex_match(name, m, split)) {
     const int count = std::stoi(m[3].str());
+    if (count <= 0) fail("invalid GGUF shard count {} in {}", count, name);
     for (int k = 1; k <= count; ++k) {
       char tail[32];
       std::snprintf(tail, sizeof tail, "-%05d-of-%05d.gguf", k, count);
-      files.push_back(path.parent_path() / (m[1].str() + tail));
+      const std::string shard_u8 = m[1].str() + tail;
+      files.push_back(path.parent_path() / fs::path(std::u8string(reinterpret_cast<const char8_t*>(shard_u8.data()), shard_u8.size())));
     }
   } else {
     files.push_back(path);

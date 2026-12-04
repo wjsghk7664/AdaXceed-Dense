@@ -11,6 +11,7 @@
 // misalignment of a lane's bytes is a lane constant (Off) like the dense Q6_K / Q8_0 decoders.
 // cell_ptr[cell] == 0 marks a cell the CPU lane computes during hybrid offload: every kernel here
 // skips it (no read, no write; the assembly writes its output), as S1's expert kernels do.
+#include <atomic>
 #include "kern/dense_gemv.cuh"
 #include "kern/expert_lane_layout.h"
 #include "quant/nl3.h"
@@ -232,10 +233,13 @@ inline int device_sms() {  // queried per device at runtime
 template <int F>
 inline void launch_gu3(const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x, const Dims& d, float* h,
                        int cells, cudaStream_t s) {
-  static bool attr = false;
-  if (!attr) {
+  static std::atomic<uint64_t> attr_mask{0};
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+  const uint64_t bit = uint64_t{1} << dev;
+  if ((attr_mask.load(std::memory_order_acquire) & bit) == 0u) {
     VX_CK(cudaFuncSetAttribute(expert_gate_up3_kernel<F>, cudaFuncAttributeMaxDynamicSharedMemorySize, grid_smem_bytes<F>()));
-    attr = true;
+    attr_mask.fetch_or(bit, std::memory_order_release);
   }
   const int items = cells * ((d.ff + 7) / 8);
   const int blocks = std::min(items, 2 * device_sms());
@@ -524,7 +528,11 @@ __global__ void __launch_bounds__(160) expert_down4_kernel(const WindowHeader* h
       if (NCH % 32 == 0 || i < NCH) {
         const int pc = i / D::NC, c = i - pc * D::NC;
         const uintptr_t a = reinterpret_cast<uintptr_t>(piece(pc));
-        v[m] = ldg128cs(reinterpret_cast<const uint8_t*>((a & ~uintptr_t(15)) + 16 * c));
+        const uintptr_t al = a & ~uintptr_t(15);
+        if (al + static_cast<uintptr_t>(16 * c) < a + static_cast<uintptr_t>(D::GB))
+          v[m] = ldg128cs(reinterpret_cast<const uint8_t*>(al + static_cast<uintptr_t>(16 * c)));
+        else
+          v[m] = make_uint4(0u, 0u, 0u, 0u);
       }
     }
 #pragma unroll
@@ -639,7 +647,16 @@ inline void launch_expert_down4_fused(int type, const exec::WindowHeader* hdr, c
 __device__ __forceinline__ uint32_t ldsu(const uint8_t* p) {
   const uintptr_t a = reinterpret_cast<uintptr_t>(p);
   const uint8_t* b = reinterpret_cast<const uint8_t*>(a & ~uintptr_t(3));
-  return __funnelshift_r(lds32(b), lds32(b + 4), static_cast<uint32_t>(a & 3) * 8);
+  const uint32_t sh = static_cast<uint32_t>(a & 3u) * 8u;
+  const uint32_t lo = lds32(b);
+  const uint32_t hi = sh ? lds32(b + 4) : 0u;
+  return __funnelshift_r(lo, hi, sh);
+}
+// 1 byte at an arbitrary shared address via aligned 32-bit shared load
+__device__ __forceinline__ uint32_t ldsu8(const uint8_t* p) {
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+  const uint8_t* b = reinterpret_cast<const uint8_t*>(a & ~uintptr_t(3));
+  return (lds32(b) >> (static_cast<uint32_t>(a & 3u) * 8u)) & 0xffu;
 }
 // N consecutive words at a 2-byte aligned shared address (N + 1 aligned loads)
 template <int N>
@@ -694,8 +711,8 @@ template <> struct GU4<T_IQ2_S> {  // 82 B: d, qs[32], signs[32], qh[8], scales[
     const float d = f16f(ldsu(p) & 0xffffu);
     const int ib = 2 * q + i;
     const uint32_t qs = ldsu(p + 2 + 4 * ib), sg = ldsu(p + 34 + 4 * ib);
-    const uint32_t qhb = (ldsu(p + 66 + (ib & ~1)) >> (8 * (ib & 1))) & 0xffu;
-    const uint32_t scb = (ldsu(p + 74 + (ib & ~1)) >> (8 * (ib & 1))) & 0xffu;
+    const uint32_t qhb = ldsu8(p + 66 + ib);
+    const uint32_t scb = ldsu8(p + 74 + ib);
     float r = 0.f;
 #pragma unroll
     for (int hh = 0; hh < 2; ++hh) {  // l = 2 hh, 2 hh + 1: one scale per 16 values
@@ -779,7 +796,11 @@ __global__ void __launch_bounds__(32 * kGu4Warps) expert_gate_up4_kernel(const W
       if (NCH % 32 == 0 || i < NCH) {
         const int pc = i / D::NC, c = i - pc * D::NC;
         const uintptr_t a = reinterpret_cast<uintptr_t>(piece(pc));
-        v[m] = ldg128cs(reinterpret_cast<const uint8_t*>((a & ~uintptr_t(15)) + 16 * c));
+        const uintptr_t al = a & ~uintptr_t(15);
+        if (al + static_cast<uintptr_t>(16 * c) < a + static_cast<uintptr_t>(D::SB))
+          v[m] = ldg128cs(reinterpret_cast<const uint8_t*>(al + static_cast<uintptr_t>(16 * c)));
+        else
+          v[m] = make_uint4(0u, 0u, 0u, 0u);
       }
     }
 #pragma unroll
@@ -994,10 +1015,10 @@ inline bool expert_gate_up2_accepts(int type) {
   return deq32_rt_supported(type);
 }
 inline void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                                   const Dims& d, float* h, int cells, cudaStream_t s) {
+                                   const Dims& d, float* h, int cells, cudaStream_t s, const lane::CanonBuf* canon = nullptr) {
   if (is_nl3_type(type)) {
-    if (d.H % 32 != 0 || d.ff <= 0)
-      vx::fail("launch_expert_gate_up2: NL3 type {} requires H % 32 == 0 and ff > 0 (got H {}, ff {})", type, d.H, d.ff);
+    if (d.H != 2560 || d.ff <= 0 || (d.ff & 3) != 0)
+      vx::fail("launch_expert_gate_up2: NL3/NL4 type {} requires H == 2560 and ff % 4 == 0 (got H {}, ff {})", type, d.H, d.ff);
     static const bool nl3_trace_on = [] {
       const char* tr = std::getenv("VX_NL3_TRACE");
       return tr && *tr && std::atoi(tr) != 0;
@@ -1019,7 +1040,9 @@ inline void launch_expert_gate_up2(int type, const exec::WindowHeader* hdr, cons
     return launch_expert_gate_up4(type, hdr, cell_ptr, slab, x, d, h, cells, s);
   // Convert a lane-layout tensor (L4 layout-marked type) back to GGUF rows in lane scratch for row-based decoders
   if (lane::is_lane(type)) {
-    cell_ptr = lane::canon_cells(type, cell_ptr, cells, slab, s);
+    if (d.H != 2560 || d.ff <= 0 || (d.ff & 3) != 0)
+      vx::fail("launch_expert_gate_up2: L4 lane type {} requires H == 2560 and ff % 4 == 0 (got H {}, ff {})", type, d.H, d.ff);
+    cell_ptr = lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
     type = lane::base(type);
   }
   if (g_expert_v3 && d.H == 2560 && d.ff > 0) {

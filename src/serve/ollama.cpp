@@ -102,7 +102,7 @@ void map_options(const json& j, json& b) {
       b["max_tokens"] = static_cast<int>(np);
     } else {
       const int64_t np = o["num_predict"].get<int64_t>();
-      if (np == -1 || np == -2) b["max_tokens"] = nullptr;
+      if (np == -1 || np == -2) b["max_tokens"] = std::numeric_limits<int>::max();
       else if (np >= 1 && np <= static_cast<int64_t>(std::numeric_limits<int>::max())) b["max_tokens"] = static_cast<int>(np);
       else throw std::runtime_error("options.num_predict must be >= 1 or -1");
     }
@@ -273,6 +273,17 @@ OllamaResult ollama_chat(Api& api, const std::string& body, const std::string& m
         content = m["content"];
       }
       json x = {{"role", m["role"]}, {"content", content}};
+      if (m.contains("name") && !m["name"].is_null()) {
+        if (!m["name"].is_string()) return OllamaResult{err(400, "message name must be a string"), nullptr, nullptr};
+        x["name"] = m["name"];
+      } else if (m.contains("tool_name") && !m["tool_name"].is_null()) {
+        if (!m["tool_name"].is_string()) return OllamaResult{err(400, "message tool_name must be a string"), nullptr, nullptr};
+        x["name"] = m["tool_name"];
+      }
+      if (m.contains("tool_call_id") && !m["tool_call_id"].is_null()) {
+        if (!m["tool_call_id"].is_string()) return OllamaResult{err(400, "message tool_call_id must be a string"), nullptr, nullptr};
+        x["tool_call_id"] = m["tool_call_id"];
+      }
       if (m.contains("thinking") && !m["thinking"].is_null()) {
         if (!m["thinking"].is_string()) return OllamaResult{err(400, "message thinking must be a string"), nullptr, nullptr};
         x["reasoning_content"] = m["thinking"];
@@ -395,6 +406,19 @@ HttpReply ollama_version() { return HttpReply{200, "application/json", "{\"versi
 HttpReply ollama_show(const std::string& model_id) {
   return HttpReply{200, "application/json", dumps(json{{"details", {{"format", "gguf"}, {"family", "qwen4exp"}}}, {"model_info", {{"general.name", model_id}}},
                                                        {"capabilities", json::array({"completion", "tools", "thinking"})}})};
+}
+
+HttpReply ollama_ps(const std::string& model_id, bool sleeping) {
+  json models = json::array();
+  if (!sleeping) {
+    models.push_back(json{{"name", model_id},
+                          {"model", model_id},
+                          {"size", 0},
+                          {"digest", ""},
+                          {"details", {{"format", "gguf"}, {"family", "qwen4exp"}, {"parameter_size", ""}, {"quantization_level", ""}}},
+                          {"size_vram", 0}});
+  }
+  return HttpReply{200, "application/json", dumps(json{{"models", models}})};
 }
 
 }  // namespace vx::serve

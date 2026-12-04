@@ -168,27 +168,29 @@ __device__ __forceinline__ uint4 kvfp8_half8(const uint8_t* codes, const __half*
                                                               const __half* v_scales, int n_tok, float scale,
                                                               float* out) {
   __shared__ float sh_red[32];
-  __shared__ float sh_weights[256];
   const int d = threadIdx.x;
+  if (n_tok <= 0) {
+    out[d] = 0.0f;
+    return;
+  }
   const float qd = q[d];
-  float max_logit = -1e30f;
-  float logits_local = -1e30f;
+  float max_logit = -INFINITY;
   for (int t = 0; t < n_tok; ++t) {
     const float kd = kvfp8_get(k_codes, k_scales, static_cast<int64_t>(t) * 256 + d);
     const float dot = block_sum(qd * kd, sh_red) * scale;
-    if (d == t) logits_local = dot;
     if (dot > max_logit) max_logit = dot;
   }
-  const float exp_w = (d < n_tok) ? expf(logits_local - max_logit) : 0.0f;
-  const float denom = block_sum(exp_w, sh_red);
-  if (d < n_tok) sh_weights[d] = exp_w / denom;
-  __syncthreads();
+  float denom = 0.0f;
   float acc = 0.0f;
   for (int t = 0; t < n_tok; ++t) {
+    const float kd = kvfp8_get(k_codes, k_scales, static_cast<int64_t>(t) * 256 + d);
+    const float dot = block_sum(qd * kd, sh_red) * scale;
+    const float w = expf(dot - max_logit);
+    denom += w;
     const float vd = kvfp8_get(v_codes, v_scales, static_cast<int64_t>(t) * 256 + d);
-    acc = fmaf(sh_weights[t], vd, acc);
+    acc = fmaf(w, vd, acc);
   }
-  out[d] = acc;
+  out[d] = (denom > 0.0f) ? (acc / denom) : 0.0f;
 }
 
 }  // namespace vx::kern

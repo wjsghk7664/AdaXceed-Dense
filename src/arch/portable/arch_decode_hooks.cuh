@@ -31,7 +31,9 @@ __device__ float g_q8s_ss4[1][1];
 inline void pack_q8_to_q8s_down(const uint8_t*, uint8_t*, int, int) {}
 inline void pack_q8_to_q8s_up(const uint8_t*, uint8_t*, int, int) {}
 
-inline constexpr bool hc_q8s_supported(int, int, int, int, int, int) { return false; }
+inline constexpr bool hc_q8s_supported(int, int, int, int, int, int, bool = false, int = T_F16, int = 10240, int = 4) {
+  return false;
+}
 
 inline void launch_hc_q8s(
     const exec::WindowHeader*, int,
@@ -67,6 +69,8 @@ inline constexpr int router_bf16_tc_mode() { return 0; }
 inline constexpr bool hc_tc_supported(int, int, int, bool, int, int, int, int, int) { return false; }
 inline constexpr bool try_launch_router_bf16_tc(int, const GemvArgs&, int, cudaStream_t) { return false; }
 inline constexpr bool try_launch_f16_or_q8_tc(int, const GemvArgs&, int, cudaStream_t) { return false; }
+
+inline void init_device() {}
 
 inline void launch_hc_tc(
     const GemvArgs&, const uint8_t*, int64_t,

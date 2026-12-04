@@ -207,6 +207,11 @@ CpuLane::CpuLane(const CpuLaneConfig& cfg, View host, std::vector<LayerFmt> laye
                  int d_model, int d_ff)
     : cfg_(cfg), v_(host), L_(std::move(layers)), E_(n_expert), H_(d_model), FF_(d_ff), NC_(d_ff / cpu::kChunk), ex_(std::move(experts)),
       isa_(cpu::select_isa()) {
+  cfg_.delay_max_us = std::isfinite(cfg_.delay_max_us) ? std::clamp(cfg_.delay_max_us, 0.0, 1e6) : 0.0;
+  cfg_.delay_prob = std::isfinite(cfg_.delay_prob) ? std::clamp(cfg_.delay_prob, 0.0, 1.0) : 0.0;
+  cfg_.e_slow_us = std::isfinite(cfg_.e_slow_us) ? std::clamp(cfg_.e_slow_us, 0.0, 1e6) : 0.0;
+  cfg_.sim_ram_gbs = (std::isfinite(cfg_.sim_ram_gbs) && cfg_.sim_ram_gbs > 0.0) ? std::clamp(cfg_.sim_ram_gbs, 0.01, 1e6) : 0.0;
+  cfg_.q8_pf_down = std::clamp(cfg_.q8_pf_down, 0, 4096);
   // chunk geometry: a layer without one (nc 0) uses max(64, down block_elems) so block-aligned down slices never return -1
   NC_ = 0;
   const int total_w = static_cast<int>(cfg_.p_cpus.size()) +
@@ -243,7 +248,19 @@ CpuLane::CpuLane(const CpuLaneConfig& cfg, View host, std::vector<LayerFmt> laye
       }
     }
     NC_ = std::max(NC_, f.nc);
-    for (int c = 0; c < f.nc; ++c) max_nn_ = std::max(max_nn_, f.cb[c + 1] - f.cb[c]);
+    const int gu_t = static_cast<int>(f.t_gu);
+    const bool l4_fmt = kern::lane::is_lane(gu_t);
+    const bool nl_fmt = kern::lane::is_nl3(gu_t) || kern::lane::is_nl4(gu_t);
+    const int base_gu = kern::lane::base(gu_t);
+    if ((l4_fmt || nl_fmt) && (H_ != 2560 || (l4_fmt && f.gu_row != 10LL * kern::lane::block_bytes(base_gu))))
+      fail("cpu_lane: lane/NL3/NL4 layer type {} requires H == 2560 and canonical gu_row (got H={}, gu_row={})",
+           f.t_gu, H_, f.gu_row);
+    for (int c = 0; c < f.nc; ++c) {
+      const int cn0 = f.cb[c], cnn = f.cb[c + 1] - cn0;
+      if ((l4_fmt || nl_fmt) && (cnn <= 0 || (cn0 & 3) != 0 || (cnn & 3) != 0))
+        fail("cpu_lane: lane/NL3/NL4 chunk {} requires 4-row alignment (n0={}, nn={})", c, cn0, cnn);
+      max_nn_ = std::max(max_nn_, cnn);
+    }
   }
   const int n = static_cast<int>(cfg_.p_cpus.size() + cfg_.e_cpus.size());
   for (int i = 0; i < n; ++i) {
@@ -288,8 +305,14 @@ void CpuLane::set_expert_numa_nodes(std::vector<int8_t> nodes) {
 CpuLane::~CpuLane() { stop(); }
 
 void CpuLane::start() {
+  if (!threads_.empty()) return;
   stop_.store(false);
-  for (auto& w : wk_) threads_.emplace_back([this, p = w.get()] { run(p); });
+  try {
+    for (auto& w : wk_) threads_.emplace_back([this, p = w.get()] { run(p); });
+  } catch (...) {
+    stop();
+    throw;
+  }
 }
 
 void CpuLane::stop() {
@@ -424,12 +447,24 @@ bool CpuLane::accepts(uint32_t type, Role role) {
 }
 
 int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const {
-  const LayerFmt& f = L_[layer];
+  if (layer < 0 || static_cast<size_t>(layer) >= L_.size() || expert < 0 || expert >= E_ || T < 0)
+    fail("cpu_lane: compute_chunk out of bounds (layer={}, expert={}, T={})", layer, expert, T);
+  const LayerFmt& f = L_[static_cast<size_t>(layer)];
+  if (chunk < 0 || chunk >= f.nc)
+    fail("cpu_lane: compute_chunk chunk={} out of bounds [0, {})", chunk, f.nc);
   HostExpert he = ex_[static_cast<size_t>(layer) * E_ + expert];
   if (live_) he.blob = live_[static_cast<size_t>(layer) * E_ + expert].load(std::memory_order_acquire);  // S5 tier
+  if (!he.blob)
+    fail("cpu_lane: null expert blob for layer {} expert {}", layer, expert);
   const int n0 = f.cb[chunk], nn = f.cb[chunk + 1] - n0;  // the chunk's neurons (ChunkGeom)
   const bool l4_gu = kern::lane::is_lane(static_cast<int>(f.t_gu));
+  const bool nl_gu = kern::lane::is_nl3(static_cast<int>(f.t_gu)) || kern::lane::is_nl4(static_cast<int>(f.t_gu));
   const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
+  if ((l4_gu || nl_gu) &&
+      (H_ != 2560 || nn <= 0 || (n0 & 3) != 0 || (nn & 3) != 0 ||
+       (l4_gu && f.gu_row != 10LL * kern::lane::block_bytes(static_cast<int>(base_gu)))))
+    fail("cpu_lane: lane/NL3/NL4 compute_chunk invalid geometry (type={}, H={}, n0={}, nn={}, gu_row={})",
+         f.t_gu, H_, n0, nn, f.gu_row);
   const uint8_t* raw_gate = he.blob + static_cast<size_t>(n0) * f.gu_row;
   const uint8_t* raw_up = he.blob + f.slab_gu + static_cast<size_t>(n0) * f.gu_row;
   if (!he.r4_codes && l4_gu) {
@@ -553,7 +588,7 @@ void CpuLane::maybe_delay(Worker* w) {
   if (static_cast<double>(r % 1000000) * 1e-6 >= cfg_.delay_prob) return;
   const double us = static_cast<double>(xorshift(w->rng) % 1000000) * 1e-6 * cfg_.delay_max_us;
   const double t0 = now_us();
-  while (now_us() - t0 < us) VX_PAUSE();
+  while (now_us() - t0 < us && !stop_.load(std::memory_order_relaxed)) VX_PAUSE();
 }
 
 void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retired) {
@@ -561,16 +596,26 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
   const uint32_t nch = h->n_chunks;
   const uint32_t expected = h->n_units;
   const uint64_t generation = h->area_generation;
-  if (!nch || nch > static_cast<uint32_t>(NC_) || unit >= expected || h->n_items > kMaxItems) {
+  if (!nch || nch > static_cast<uint32_t>(NC_) || nch > static_cast<uint32_t>(v_.L.NC) || unit >= expected || h->n_items > kMaxItems) {
     bump(w->st.late_writes, uint64_t{1});
     if (drain_) drain_->report_fault(a, pub, generation, kDrainBadShape);
     return;
   }
   const int k = static_cast<int>(unit / nch), c = static_cast<int>(unit % nch);
+  if (k < 0 || k >= static_cast<int>(h->n_items) || k >= kMaxItems) {
+    bump(w->st.late_writes, uint64_t{1});
+    if (drain_) drain_->report_fault(a, pub, generation, kDrainBadShape);
+    return;
+  }
   const int j = h->slot[k];
+  if (j < 0 || j >= kMaxItems) {
+    bump(w->st.late_writes, uint64_t{1});
+    if (drain_) drain_->report_fault(a, pub, generation, kDrainBadShape);
+    return;
+  }
   exec::WorkDesc* d = v_.desc(a, j, c);
   const ItemRec* it = v_.item(a, j);
-  if (k >= static_cast<int>(h->n_items) || it->pub != pub) {
+  if (it->pub != pub) {
     // not a unit of this publication (the GPU closes the claim word before it rewrites an area, so this does not happen;
     // if it ever does, touching the slot's words would corrupt another publication's item): count it, write nothing
     bump(w->st.late_writes, uint64_t{1});
@@ -578,6 +623,12 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
   }
   const uint32_t t = d->ticket;
   const int T = it->n_rows;
+  if (T < 0 || T > v_.L.IR || T > kItemRows || it->layer < 0 || static_cast<size_t>(it->layer) >= L_.size() ||
+      c < 0 || c >= L_[static_cast<size_t>(it->layer)].nc || it->expert < 0 || it->expert >= E_) {
+    bump(w->st.late_writes, uint64_t{1});
+    if (drain_) drain_->report_fault(a, pub, generation, kDrainBadShape);
+    return;
+  }
   CpuPubDiag* dg = nullptr;  // sched_log: this publication's record, if the window thread opened it
   if (diag_ && !retired) {
     CpuPubDiag& r = diag_[pub % kDiagPubs];
@@ -591,24 +642,29 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
       const uint64_t c0 = dg ? platform::now_ns() : 0;
       const double t0 = now_us();
       const exec::WorkRow* rows = v_.rows(a, j);
-      for (int r = 0; r < T; ++r) std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, v_.x(a, rows[r].row), sizeof(float) * H_);
+      for (int r = 0; r < T; ++r) {
+        if (rows[r].row < 0 || rows[r].row >= v_.L.MR)
+          fail("cpu_lane: row {} out of range [0, {})", rows[r].row, v_.L.MR);
+        std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, v_.x(a, rows[r].row), sizeof(float) * H_);
+      }
       // partial rows of this chunk: partial(a, j, r, c) for r = 0..T-1, stride NC * H between rows
       const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data());
       if (cfg_.sim_ram_gbs > 0) {
         const LayerFmt& lf_mc = L_[it->layer];
         const double ch_bytes = static_cast<double>(lf_mc.blob) / std::max(1, lf_mc.nc);
-        const uint64_t bus_ns = static_cast<uint64_t>(ch_bytes / cfg_.sim_ram_gbs);
+        const double raw_bus_ns = ch_bytes / cfg_.sim_ram_gbs;
+        const uint64_t bus_ns = static_cast<uint64_t>(std::isfinite(raw_bus_ns) ? std::clamp(raw_bus_ns, 0.0, 1e12) : 0.0);
         const uint64_t t0_ns = static_cast<uint64_t>(t0 * 1e3);
         uint64_t cur = mc_cursor_ns_.load(std::memory_order_relaxed), target;
         do {
           const uint64_t base = std::max(cur, t0_ns);
           target = base + bus_ns;
         } while (!mc_cursor_ns_.compare_exchange_weak(cur, target, std::memory_order_relaxed));
-        while (platform::now_ns() < target) VX_PAUSE();
+        while (platform::now_ns() < target && !stop_.load(std::memory_order_relaxed)) VX_PAUSE();
       }
       if (w->e_core && cfg_.e_slow_us > 0.0) {
         const uint64_t target_ns = platform::now_ns() + static_cast<uint64_t>(cfg_.e_slow_us * 1e3);
-        while (platform::now_ns() < target_ns) VX_PAUSE();
+        while (platform::now_ns() < target_ns && !stop_.load(std::memory_order_relaxed)) VX_PAUSE();
       }
       const double dt = now_us() - t0;
       if (dg) {
@@ -651,7 +707,7 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
     bump(w->st.skipped, uint64_t{1});
     if (dg) std::atomic_ref<uint32_t>(dg->skipped).fetch_add(1u, std::memory_order_relaxed);
   }
-  if (!faulted) st_rel(&v_.done_chunk(a, j, c)->by_cpu, t);
+  if (!skipped && !faulted && !has_fault()) st_rel(&v_.done_chunk(a, j, c)->by_cpu, t);
   // item aggregation: the last finisher sums the partials in chunk order, then publishes the item word
   std::atomic_ref<uint64_t> ag(*v_.agg(a, j));
   uint64_t o = ag.load(std::memory_order_acquire), nv;
@@ -686,7 +742,10 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
       wr(w->st.sum_us, w->st.sum_n ? 0.9 * w->st.sum_us + 0.1 * ds : ds);
       bump(w->st.sum_n, uint64_t{1});
     }
-    if (!faulted || skip == 0) st_rel(&v_.done_item(a, j)->by_cpu, t);
+    if (skip == 0 && !faulted && !has_fault()) st_rel(&v_.done_item(a, j)->by_cpu, t);
+    // Always publish slot-drain completion (by_gpu word on done_item) once all nch chunks finish
+    // or are skipped/faulted, so k_plan/k_route_plan can safely reuse item slot j on future windows.
+    st_rel(&v_.done_item(a, j)->by_gpu, t);
     if (dg) {
       std::atomic_ref<uint64_t>(dg->item_done[k]).store(platform::now_ns(), std::memory_order_relaxed);
       std::atomic_ref<uint16_t>(dg->item_rows[k]).store(static_cast<uint16_t>(T), std::memory_order_relaxed);
@@ -734,6 +793,10 @@ bool CpuLane::try_one_numa(Worker* w, uint32_t g) {
     aq.n_items = std::min<uint32_t>(h->n_items, kMaxItems);
     aq.taken_bits[0] = aq.taken_bits[1] = aq.taken_bits[2] = aq.taken_bits[3] = 0;
     for (uint32_t k = 0; k < aq.n_items; ++k) {
+      if (h->slot[k] >= kMaxItems) {
+        aq.item_node[k] = -1;
+        continue;
+      }
       const ItemRec* it = v_.item(a, h->slot[k]);
       const size_t eidx = (it->layer >= 0 && it->expert >= 0)
                               ? (static_cast<size_t>(it->layer) * static_cast<size_t>(E_) + static_cast<size_t>(it->expert))
@@ -754,15 +817,17 @@ bool CpuLane::try_one_numa(Worker* w, uint32_t g) {
       lock_area(a);
       LayerDrainOwner::CloseBatch batch;
       if (drain_->try_close(a, p, batch)) {
-        const AreaHdr* h = v_.hdr(a);
-        sync_area_locked(a, p, h);
-        AreaNumaQueue& aq = area_q_[a];
-        const uint32_t lim = std::min<uint32_t>(batch.end, kMaxItems * kMaxChunks);
-        for (uint32_t u = 0; u < lim; ++u) {
-          const uint64_t bit = uint64_t{1} << (u & 63u);
-          if (!(aq.taken_bits[u >> 6] & bit)) {
-            aq.taken_bits[u >> 6] |= bit;
-            ret_units[n_ret++] = u;
+        if (batch.first < batch.end) {
+          const AreaHdr* h = v_.hdr(a);
+          sync_area_locked(a, p, h);
+          AreaNumaQueue& aq = area_q_[a];
+          const uint32_t lim = std::min<uint32_t>(batch.end, kMaxItems * kMaxChunks);
+          for (uint32_t u = 0; u < lim; ++u) {
+            const uint64_t bit = uint64_t{1} << (u & 63u);
+            if (!(aq.taken_bits[u >> 6] & bit)) {
+              aq.taken_bits[u >> 6] |= bit;
+              ret_units[n_ret++] = u;
+            }
           }
         }
         closed = true;
@@ -921,6 +986,9 @@ bool CpuLane::try_dq(Worker* w) {
   if (!skipped) {
     try {
       const double t0 = now_us();
+      if (ch < 0 || ch >= dq_.NC || nch <= 0 || nch > dq_.NC || q->layer < 0 ||
+          static_cast<size_t>(q->layer) >= L_.size() || q->expert < 0 || q->expert >= E_)
+        fail("cpu_lane: dq slot out of range (ch={}, nch={}, layer={}, expert={})", ch, nch, q->layer, q->expert);
       std::memcpy(w->xbuf.data(), dq_.x + static_cast<size_t>(best) * H_, sizeof(float) * H_);
       compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data());
       bump(w->st.dq_busy_us, now_us() - t0);

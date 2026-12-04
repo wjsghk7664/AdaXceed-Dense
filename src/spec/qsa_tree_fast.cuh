@@ -218,62 +218,120 @@ inline int vx_qsa_lsa_kc() {
   return kc;
 }
 
-inline constexpr int kLsaMaxLayers = 16;
+inline constexpr int kLsaMaxLayers = 17;  // 0..15 main QSA layers, 16 reserved for MTP QSA layer
 inline constexpr int kLsaMaxSb = 2048;      // up to 2048 super-blocks * 16 blocks * 4 tokens = 131,072 tokens
 inline constexpr int kLsaMaxGroups = 16;
 
 struct LsaDevState {
+  int dev = -1;
   float* mu = nullptr;                 // [kLsaMaxLayers][kLsaMaxSb][128]
   float* rad = nullptr;                // [kLsaMaxLayers][kLsaMaxSb]
-  float* min_sc = nullptr;             // [kLsaMaxLayers][kLsaMaxSb]
-  int32_t* built_nc = nullptr;         // [kLsaMaxLayers]
+  int32_t* built_nc = nullptr;         // [2 * kLsaMaxLayers]: [0..N-1]=built_nc, [N..2N-1]=req_sig
   uint8_t* keep_mask = nullptr;        // [kLsaMaxGroups][kLsaMaxSb]
   unsigned long long* stats = nullptr; // [0]=total_sb, [1]=pruned_sb, [2]=exact_pruned_sb, [3]=windows
-};
 
-inline LsaDevState& qsa_lsa_state_for(int dev) {
-  static LsaDevState st[64]{};
-  return st[dev & 63];
-}
+  LsaDevState() = default;
+  LsaDevState(const LsaDevState&) = delete;
+  LsaDevState& operator=(const LsaDevState&) = delete;
+  ~LsaDevState() { release(); }
 
-inline void qsa_lsa_init_device() {
-  if (vx_qsa_lsa_mode() <= 0) return;
-  int dev = 0;
-  cudaGetDevice(&dev);
-  LsaDevState& s = qsa_lsa_state_for(dev);
-  if (s.mu) return;
-  cudaMalloc(&s.mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float));
-  cudaMalloc(&s.rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float));
-  cudaMalloc(&s.min_sc, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float));
-  cudaMalloc(&s.built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t));
-  cudaMalloc(&s.keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t));
-  cudaMalloc(&s.stats, 4 * sizeof(unsigned long long));
-  cudaMemset(s.built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t));
-  cudaMemset(s.keep_mask, 1, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t));
-  cudaMemset(s.stats, 0, 4 * sizeof(unsigned long long));
-}
+  void init() {
+    if (vx_qsa_lsa_mode() <= 0 || mu) return;
+    int cur = 0;
+    VX_CK(cudaGetDevice(&cur));
+    dev = cur;
+    auto cleanup = [&]() {
+      if (mu) { (void)cudaFree(mu); mu = nullptr; }
+      if (rad) { (void)cudaFree(rad); rad = nullptr; }
+      if (built_nc) { (void)cudaFree(built_nc); built_nc = nullptr; }
+      if (keep_mask) { (void)cudaFree(keep_mask); keep_mask = nullptr; }
+      if (stats) { (void)cudaFree(stats); stats = nullptr; }
+      dev = -1;
+    };
+    try {
+      VX_CK(cudaMalloc(&mu, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * 128 * sizeof(float)));
+      VX_CK(cudaMalloc(&rad, static_cast<size_t>(kLsaMaxLayers) * kLsaMaxSb * sizeof(float)));
+      VX_CK(cudaMalloc(&built_nc, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
+      VX_CK(cudaMalloc(&keep_mask, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
+      VX_CK(cudaMalloc(&stats, 4 * sizeof(unsigned long long)));
+      VX_CK(cudaMemset(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t)));
+      VX_CK(cudaMemset(keep_mask, 1, static_cast<size_t>(kLsaMaxGroups) * kLsaMaxSb * sizeof(uint8_t)));
+      VX_CK(cudaMemset(stats, 0, 4 * sizeof(unsigned long long)));
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  }
 
-inline void qsa_lsa_report_all() {
-  const int mode = vx_qsa_lsa_mode();
-  if (mode <= 0) return;
-  int orig_dev = 0;
-  cudaGetDevice(&orig_dev);
-  for (int dev = 0; dev < 64; ++dev) {
-    LsaDevState& s = qsa_lsa_state_for(dev);
-    if (!s.stats) continue;
-    cudaSetDevice(dev);
+  void invalidate(cudaStream_t st = nullptr) noexcept {
+    if (vx_qsa_lsa_mode() <= 0 || !built_nc || dev < 0) return;
+    int orig = -1;
+    const bool got = (cudaGetDevice(&orig) == cudaSuccess);
+    if (!got) (void)cudaGetLastError();
+    const bool switched = (!got || orig != dev);
+    if (switched && cudaSetDevice(dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (st) (void)cudaMemsetAsync(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t), st);
+    else (void)cudaMemset(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t));
+    if (got && switched) (void)cudaSetDevice(orig);
+  }
+
+  void report() noexcept {
+    const int mode = vx_qsa_lsa_mode();
+    if (mode <= 0 || !stats || dev < 0) return;
+    int orig = -1;
+    const bool got = (cudaGetDevice(&orig) == cudaSuccess);
+    if (!got) (void)cudaGetLastError();
+    const bool switched = (!got || orig != dev);
+    if (switched && cudaSetDevice(dev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
     unsigned long long h[4] = {0, 0, 0, 0};
-    if (cudaMemcpy(h, s.stats, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess && h[0] > 0) {
+    if (cudaMemcpy(h, stats, sizeof(h), cudaMemcpyDeviceToHost) == cudaSuccess && h[0] > 0) {
       const double pct = 100.0 * static_cast<double>(h[1]) / static_cast<double>(h[0]);
       const double epct = 100.0 * static_cast<double>(h[2]) / static_cast<double>(h[0]);
       std::fprintf(stderr, "[VX_QSA_LSA] dev=%d mode=%d kc=%d calls=%llu total_sb=%llu pruned_sb=%llu (%.2f%%) exact_ub_prunable=%llu (%.2f%%)\n",
                    dev, mode, vx_qsa_lsa_kc(), h[3], h[0], h[1], pct, h[2], epct);
-      cudaMemset(s.stats, 0, sizeof(h));
-      cudaMemset(s.built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * sizeof(int32_t));
+      (void)cudaMemset(stats, 0, sizeof(h));
+      (void)cudaMemset(built_nc, 0, static_cast<size_t>(kLsaMaxLayers) * 2 * sizeof(int32_t));
     }
+    if (got && switched) (void)cudaSetDevice(orig);
   }
-  cudaSetDevice(orig_dev);
-}
+
+  void abandon() noexcept {
+    mu = nullptr;
+    rad = nullptr;
+    built_nc = nullptr;
+    keep_mask = nullptr;
+    stats = nullptr;
+    dev = -1;
+  }
+
+  void release() noexcept {
+    if (!mu && !rad && !built_nc && !keep_mask && !stats) {
+      dev = -1;
+      return;
+    }
+    int orig = -1;
+    const bool got = (cudaGetDevice(&orig) == cudaSuccess);
+    if (!got) (void)cudaGetLastError();
+    const bool switched = (dev >= 0 && (!got || orig != dev));
+    if (!switched || cudaSetDevice(dev) == cudaSuccess) {
+      if (mu) { (void)cudaFree(mu); mu = nullptr; }
+      if (rad) { (void)cudaFree(rad); rad = nullptr; }
+      if (built_nc) { (void)cudaFree(built_nc); built_nc = nullptr; }
+      if (keep_mask) { (void)cudaFree(keep_mask); keep_mask = nullptr; }
+      if (stats) { (void)cudaFree(stats); stats = nullptr; }
+      if (got && switched) (void)cudaSetDevice(orig);
+    } else {
+      (void)cudaGetLastError();
+    }
+    dev = -1;
+  }
+};
 
 __device__ __forceinline__ uint32_t lsa_f2k(float f) {
   const uint32_t b = __float_as_uint(f);
@@ -317,8 +375,8 @@ __device__ __forceinline__ uint32_t lsa_kth_smem(const uint32_t* keys, int n, in
 // 1 CTA (256 threads = 8 warps): builds super-block centroids mu_c = (1/16) sum_{m=0..15} k_{16c+m} and radii r_c = max_m ||k_{16c+m} - mu_c||_2
 __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th, const TreeReq* treqs, const Row* rows,
                                                                const RequestSlot* slots, const TreeRow* trows, Pools p, int ql,
-                                                               Dims d, float* mu, float* rad, int32_t* built_nc) {
-  if (th->n_req != 1 || ql < 0 || ql >= kLsaMaxLayers) return;
+                                                               int cache_ql, Dims d, float* mu, float* rad, int32_t* built_nc) {
+  if (th->n_req != 1 || cache_ql < 0 || cache_ql >= kLsaMaxLayers) return;
   const TreeReq tq = treqs[0];
   if (tq.count <= 0) return;
   const int r0 = tq.first;
@@ -328,7 +386,7 @@ __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th
   const int nc = min(P >> 4, kLsaMaxSb);
   const RequestSlot rs = slots[rows[r0].req];
   const int32_t req_sig = (rows[r0].req << 20) ^ (nc > 0 ? kern::page_of(p.block_table[rs.kv_table + ql * d.max_pages]) : 0);
-  int old_nc = (built_nc[kLsaMaxLayers + ql] == req_sig) ? built_nc[ql] : 0;
+  int old_nc = (built_nc[kLsaMaxLayers + cache_ql] == req_sig) ? built_nc[cache_ql] : 0;
   if (nc < old_nc) old_nc = 0;
   if (nc <= old_nc) return;
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
@@ -345,7 +403,7 @@ __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th
       sum4.w += v.w;
     }
     const float4 mu4 = make_float4(sum4.x * 0.0625f, sum4.y * 0.0625f, sum4.z * 0.0625f, sum4.w * 0.0625f);
-    *reinterpret_cast<float4*>(mu + (static_cast<int64_t>(ql) * kLsaMaxSb + c) * 128 + 4 * lane) = mu4;
+    *reinterpret_cast<float4*>(mu + (static_cast<int64_t>(cache_ql) * kLsaMaxSb + c) * 128 + 4 * lane) = mu4;
     float rmax = 0.f;
 #pragma unroll
     for (int m = 0; m < 16; ++m) {
@@ -354,12 +412,12 @@ __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th
       const float d2 = kern::group_sum<32>(dx * dx + dy * dy + dz * dz + dw * dw);
       rmax = fmaxf(rmax, sqrtf(d2));
     }
-    if (lane == 0) rad[ql * kLsaMaxSb + c] = rmax;
+    if (lane == 0) rad[cache_ql * kLsaMaxSb + c] = rmax;
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    built_nc[ql] = nc;
-    built_nc[kLsaMaxLayers + ql] = req_sig;
+    built_nc[cache_ql] = nc;
+    built_nc[kLsaMaxLayers + cache_ql] = req_sig;
   }
 }
 
@@ -367,7 +425,7 @@ __global__ void __launch_bounds__(256) qsa_lsa_build_sb_kernel(const TreeHdr* th
 template <int S>
 __global__ void __launch_bounds__(256) qsa_lsa_stage1_kernel(const TreeHdr* th, const TreeReq* treqs, const WindowHeader* hdr,
                                                              const Row* rows, const RequestSlot* slots, const TreeRow* trows,
-                                                             Pools p, int ql, const float* iq, Dims d, int groups,
+                                                             Pools p, int ql, int cache_ql, const float* iq, Dims d, int groups,
                                                              const float* mu, const float* rad, uint8_t* keep_mask,
                                                              unsigned long long* stats, int mode, int kc) {
   __shared__ float s_cent[kLsaMaxSb];
@@ -390,7 +448,7 @@ __global__ void __launch_bounds__(256) qsa_lsa_stage1_kernel(const TreeHdr* th, 
   const int nc = min(P >> 4, kLsaMaxSb);
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   uint8_t* mask = keep_mask + bg * kLsaMaxSb;
-  if (ql < 0 || ql >= kLsaMaxLayers || th->n_req != 1 || P <= d.ix_top_blocks || nc <= 32 || ( d.page / d.ix_ratio ) != 16) {
+  if (cache_ql < 0 || cache_ql >= kLsaMaxLayers || th->n_req != 1 || P <= d.ix_top_blocks || nc <= 32 || ( d.page / d.ix_ratio ) != 16) {
     for (int c = tid; c < nc; c += blockDim.x) mask[c] = 1u;
     return;
   }
@@ -412,8 +470,8 @@ __global__ void __launch_bounds__(256) qsa_lsa_stage1_kernel(const TreeHdr* th, 
   __syncthreads();
 
   const float inv = 1.0f / sqrtf(static_cast<float>(d.ix_dim));
-  const float* mu_l = mu + static_cast<int64_t>(ql) * kLsaMaxSb * 128;
-  const float* rad_l = rad + static_cast<int64_t>(ql) * kLsaMaxSb;
+  const float* mu_l = mu + static_cast<int64_t>(cache_ql) * kLsaMaxSb * 128;
+  const float* rad_l = rad + static_cast<int64_t>(cache_ql) * kLsaMaxSb;
 
   for (int c = w; c < nc; c += 8) {
     const float4 m4 = *reinterpret_cast<const float4*>(mu_l + c * 128 + 4 * lane);
@@ -591,7 +649,7 @@ __global__ void __launch_bounds__(256) tree_qsa_scores_share3_lsa_kernel(const T
   for (; b < P; b += stride) {
     const int sb = b >> 4;
     if (b < P_sb && sb < kLsaMaxSb && mask && mask[sb] == 0u) {
-      if (writer && my_j < nr) scores[static_cast<int64_t>(r0 + my_j) * d.max_blocks + b] = -1.0f;
+      if (writer && my_j < nr) scores[static_cast<int64_t>(r0 + my_j) * d.max_blocks + b] = 0.0f;
       continue;
     }
     const float4 kn = key(b);
@@ -621,25 +679,22 @@ inline void tree_qsa_scores_v3_launch(int R, const WindowHeader* hdr, const Row*
 }
 inline void tree_qsa_scores_long_launch(int R, int max_req, const TreeHdr* th, const TreeReq* tq, const WindowHeader* hdr, const Row* rows,
                                         const RequestSlot* slots, const TreeRow* trows, const int32_t* anc, const Pools& p, int ql,
-                                        const float* iq, const Dims& d, float* scores, const Scratch& sc, cudaStream_t st) {
+                                        const float* iq, const Dims& d, float* scores, const Scratch& sc, cudaStream_t st,
+                                        bool is_mtp = false, bool allow_lsa = true, const LsaDevState* ls = nullptr) {
   const int S = tree_qsa_long_rows(R), g = (R + S - 1) / S, gx = (d.max_blocks + 7) / 8;
   const dim3 grid(std::min(gx, tree_qsa_long_cap(R)), max_req * g);
-  const int lsa = vx_qsa_lsa_mode();
-  if (lsa > 0 && d.ix_heads == 4 && d.ix_dim == 128 && (d.page / d.ix_ratio) == 16) {
-    int dev = 0;
-    cudaGetDevice(&dev);
-    LsaDevState& ls = qsa_lsa_state_for(dev);
-    if (ls.mu) {
-      qsa_lsa_build_sb_kernel<<<1, 256, 0, st>>>(th, tq, rows, slots, trows, p, ql, d, ls.mu, ls.rad, ls.built_nc);
-      if (S == 2) {
-        qsa_lsa_stage1_kernel<2><<<max_req * g, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, p, ql, iq, d, g, ls.mu, ls.rad, ls.keep_mask, ls.stats, lsa, vx_qsa_lsa_kc());
-        tree_qsa_scores_share3_lsa_kernel<2><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g, ls.keep_mask);
-      } else {
-        qsa_lsa_stage1_kernel<4><<<max_req * g, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, p, ql, iq, d, g, ls.mu, ls.rad, ls.keep_mask, ls.stats, lsa, vx_qsa_lsa_kc());
-        tree_qsa_scores_share3_lsa_kernel<4><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g, ls.keep_mask);
-      }
-      return;
+  const int lsa = allow_lsa ? vx_qsa_lsa_mode() : 0;
+  if (lsa > 0 && ls && ls->mu && d.ix_heads == 4 && d.ix_dim == 128 && (d.page / d.ix_ratio) == 16) {
+    const int cache_ql = is_mtp ? (kLsaMaxLayers - 1) : (ql < kLsaMaxLayers - 1 ? ql : -1);
+    qsa_lsa_build_sb_kernel<<<1, 256, 0, st>>>(th, tq, rows, slots, trows, p, ql, cache_ql, d, ls->mu, ls->rad, ls->built_nc);
+    if (S == 2) {
+      qsa_lsa_stage1_kernel<2><<<max_req * g, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, p, ql, cache_ql, iq, d, g, ls->mu, ls->rad, ls->keep_mask, ls->stats, lsa, vx_qsa_lsa_kc());
+      tree_qsa_scores_share3_lsa_kernel<2><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g, ls->keep_mask);
+    } else {
+      qsa_lsa_stage1_kernel<4><<<max_req * g, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, p, ql, cache_ql, iq, d, g, ls->mu, ls->rad, ls->keep_mask, ls->stats, lsa, vx_qsa_lsa_kc());
+      tree_qsa_scores_share3_lsa_kernel<4><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g, ls->keep_mask);
     }
+    return;
   }
   if (S == 2) tree_qsa_scores_share3_kernel<2><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g);
   else tree_qsa_scores_share3_kernel<4><<<grid, 256, 0, st>>>(th, tq, hdr, rows, slots, trows, anc, p, ql, iq, d, scores, sc, g);
@@ -734,7 +789,7 @@ inline QsaLongCal tree_qsa_long_calibrate(const Dims& D, const std::vector<int>&
             for (int i = 0; i < NB; ++i) {
               cudaMemsetAsync(flush, rep * NB + i, n_flush, st);
               if (kind == 1) tree_qsa_scores_v3_launch(R, hdr, rows, slots, trow, anc, p, 0, iq, d, sco, sc, st);
-              if (kind == 2) tree_qsa_scores_long_launch(R, max_req, th, tq, hdr, rows, slots, trow, anc, p, 0, iq, d, sco, sc, st);
+              if (kind == 2) tree_qsa_scores_long_launch(R, max_req, th, tq, hdr, rows, slots, trow, anc, p, 0, iq, d, sco, sc, st, false, false);
             }
             cudaEventRecord(e1, st);
             float ms = 0.f;

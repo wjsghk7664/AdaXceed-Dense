@@ -1083,6 +1083,8 @@ inline void launch_tree_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowH
     launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 12>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
   } else if (qg == 6) {
     launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 6>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
+  } else if (qg == 3) {
+    launch_tree_qsa_attn2_part_qg<C, SELF, MINB, 3>(grid, st, hdr, rows, slots, trows, anc, p, ql, q, sel, n_sel, sel_stride, d, max_chunks, part_o, part_ml, sc);
   } else {
     fail("spec: tree_qsa_attn2_part unsupported q_heads/kv_heads group {}", qg);
   }
@@ -1583,7 +1585,7 @@ __global__ void commit_ple_kernel(int n_req, const CommitReq* creq, const Commit
 // [TG-2] Fused single-GPU commit_conv + commit_ple + d_pend HCH copy in one kernel launch.
 __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
     int n_req, const CommitReq* creq, const CommitEntry* ce, const RequestSlot* slots, Pools p, Dims d, Scratch sc,
-    float* d_pend, const float* hyper, int Rm) {
+    float* d_pend, const float* hyper, int pend_stride) {
   const int q = blockIdx.z;
   if (q >= n_req) return;
   const CommitReq cr = creq[q];
@@ -1609,10 +1611,10 @@ __global__ void __launch_bounds__(256) commit_conv_ple_pend_kernel(
     }
   } else if (d_pend && hyper) {
     const int k = by - (p.n_gdn + 1);
-    if (k > cr.n || idx >= d.HCH) return;
+    if (k > cr.n || k >= pend_stride || idx >= d.HCH) return;
     const int src_row = (k == 0) ? cr.reserved : ce[cr.off + k - 1].slot;
     if (src_row < 0) return;
-    d_pend[(static_cast<int64_t>(cr.req) * (Rm + 1) + k) * d.HCH + idx] =
+    d_pend[(static_cast<int64_t>(cr.req) * pend_stride + k) * d.HCH + idx] =
         hyper[static_cast<int64_t>(src_row) * d.HCH + idx];
   }
 }
@@ -1653,7 +1655,10 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
   if (r >= hdr->n_rows) return;
   const float* z = logits + static_cast<int64_t>(r) * vocab;
   float m = -INFINITY;
-  for (int i = tid; i < vocab; i += blockDim.x) m = fmaxf(m, z[i] * inv_t);
+  for (int i = tid; i < vocab; i += blockDim.x) {
+    const float sc = z[i] * inv_t;
+    if (isfinite(sc)) m = fmaxf(m, sc);
+  }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   if (lane == 0) fsh[w] = m;
@@ -1662,8 +1667,14 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
   __syncthreads();
+  const bool m_fin = isfinite(m);
   float s = 0.f;
-  for (int i = tid; i < vocab; i += blockDim.x) s += expf(z[i] * inv_t - m);
+  if (m_fin) {
+    for (int i = tid; i < vocab; i += blockDim.x) {
+      const float sc = z[i] * inv_t;
+      if (isfinite(sc)) s += expf(sc - m);
+    }
+  }
   s = kern::block_sum(s, fsh);
   float prev_v = INFINITY;
   int prev_i = -1;
@@ -1694,8 +1705,11 @@ __global__ void __launch_bounds__(1024) topk_softmax_kernel(const WindowHeader* 
       if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
     }
     if (tid == 0) {
-      out_tok[r * k + kk] = bi;
-      out_p[r * k + kk] = expf(bv * inv_t - m) / s;
+      const bool valid = (bi >= 0 && bi < vocab);
+      out_tok[r * k + kk] = valid ? bi : min(kk, vocab - 1);
+      const float bv_s = bv * inv_t;
+      const float p_val = (valid && m_fin && isfinite(bv_s) && isfinite(s) && s > 0.f) ? (expf(bv_s - m) / s) : 0.f;
+      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -1755,11 +1769,19 @@ __global__ void __launch_bounds__(256) topk_part_kernel(const WindowHeader* hdr,
   const int per = (vocab + P - 1) / P, lo = blockIdx.x * per, hi = min(vocab, lo + per);
   const float* z = logits + static_cast<int64_t>(r) * vocab;
   float m = -INFINITY;
-  for (int i = lo + tid; i < hi; i += blockDim.x) m = fmaxf(m, z[i] * inv_t);
+  for (int i = lo + tid; i < hi; i += blockDim.x) {
+    const float sc = z[i] * inv_t;
+    if (isfinite(sc)) m = fmaxf(m, sc);
+  }
   m = topk_block_max(m, fsh);
+  const bool m_fin = isfinite(m);
   float s = 0.f;
-  if (m != -INFINITY)  // a slice of cleared entries only (reduced draft vocabulary) adds nothing
-    for (int i = lo + tid; i < hi; i += blockDim.x) s += expf(z[i] * inv_t - m);
+  if (m_fin) {  // a slice of cleared/non-finite entries only (reduced draft vocabulary) adds nothing
+    for (int i = lo + tid; i < hi; i += blockDim.x) {
+      const float sc = z[i] * inv_t;
+      if (isfinite(sc)) s += expf(sc - m);
+    }
+  }
   s = kern::block_sum(s, fsh);
   TopkPart& o = part[static_cast<int64_t>(r) * P + blockIdx.x];
   if (tid == 0) o.m = m, o.s = s;
@@ -1788,11 +1810,14 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const WindowHeader* hdr
   if (r >= hdr->n_rows) return;
   const TopkPart* q = part + static_cast<int64_t>(r) * P;
   float M = -INFINITY;
-  for (int b = tid; b < P; b += blockDim.x) M = fmaxf(M, q[b].m);
+  for (int b = tid; b < P; b += blockDim.x) {
+    const float qm = q[b].m;
+    if (!isnan(qm)) M = fmaxf(M, qm);
+  }
   M = topk_block_max(M, fsh);
   float S = 0.f;
   for (int b = tid; b < P; b += blockDim.x)
-    if (q[b].m != -INFINITY) S += q[b].s * expf(q[b].m - M);
+    if (isfinite(M) && isfinite(q[b].m) && isfinite(q[b].s)) S += q[b].s * expf(q[b].m - M);
   S = kern::block_sum(S, fsh);
   float prev_v = INFINITY;
   int prev_i = -1;
@@ -1807,8 +1832,13 @@ __global__ void __launch_bounds__(256) topk_merge_kernel(const WindowHeader* hdr
     }
     topk_block_best(bv, bi, fsh, ish);
     if (tid == 0) {
-      out_tok[r * k + kk] = bi;
-      out_p[r * k + kk] = expf(bv * inv_t - M) / S;
+      const bool valid = (bi >= 0 && bi < 0x7fffffff);
+      out_tok[r * k + kk] = valid ? bi : 0;
+      const float bv_s = bv * inv_t;
+      const float p_val = (valid && isfinite(M) && isfinite(bv_s) && isfinite(S) && S > 0.f)
+                              ? (expf(bv_s - M) / S)
+                              : 0.f;
+      out_p[r * k + kk] = isfinite(p_val) ? p_val : 0.f;
     }
     prev_v = bv;
     prev_i = bi;
@@ -2125,7 +2155,8 @@ __global__ void __launch_bounds__(256) pph_slice_kernel(const WindowHeader* hdr,
 #pragma unroll
   for (int u = 0; u < 4; ++u) {
     const int gi = b + tid * 4 + u;
-    a[u] = gi < e ? z[gi] : -INFINITY;
+    const float raw = gi < e ? z[gi] : -INFINITY;
+    a[u] = isnan(raw) ? -INFINITY : raw;
     ai[u] = gi < e ? gi : 0x7fffffff;
     m = fmaxf(m, a[u]);
   }
@@ -2140,9 +2171,10 @@ __global__ void __launch_bounds__(256) pph_slice_kernel(const WindowHeader* hdr,
   }
   __syncthreads();
   const float M0 = mx;
+  const bool m0_fin = isfinite(M0);
   float acc = 0.f;
 #pragma unroll
-  for (int u = 0; u < 4; ++u) acc += a[u] == -INFINITY ? 0.f : expf(a[u] - M0);
+  for (int u = 0; u < 4; ++u) acc += (m0_fin && isfinite(a[u])) ? expf(a[u] - M0) : 0.f;
   const float S0 = pph_block_sum(acc, red);
   // stage 1: each warp's best 16 (the taken entry becomes (-inf, max index), which no later round prefers to a real one)
   for (int k = 0; k < kPphSliceTop; ++k) {
@@ -2247,7 +2279,9 @@ __global__ void __launch_bounds__(kPphFinalThreads) pph_final_kernel(const Windo
   const int eff_type = head_type >= 0 ? head_type
                                       : (head_row_bytes == static_cast<int64_t>(H / 256) * 176 ? kern::T_Q5_K : kern::T_Q6_K);
   for (int c = w; c < kPphM; c += kPphFinalThreads / 32) {
-    const uint8_t* row = head + static_cast<int64_t>(vocab_ids[si[c]]) * head_row_bytes;
+    const bool valid_c = (si[c] >= 0 && si[c] < 0x7fffffff);
+    const int safe_i = valid_c ? si[c] : 0;
+    const uint8_t* row = head + static_cast<int64_t>(vocab_ids[safe_i]) * head_row_bytes;
     float acc = 0.f;
     for (int gr = lane; gr < H / 32; gr += 32) {
       float y[32];
@@ -2262,17 +2296,26 @@ __global__ void __launch_bounds__(kPphFinalThreads) pph_final_kernel(const Windo
       for (int k = 0; k < 32; ++k) acc = fmaf(y[k], xg[k], acc);
     }
     acc = kern::group_sum<32>(acc);
-    if (lane == 0) ex[c] = acc;
+    if (lane == 0) ex[c] = (valid_c && !isnan(acc)) ? acc : -INFINITY;
   }
   __syncthreads();
   if (w == 0) {  // warp 0: two candidates and two slices a lane, fixed-order shuffle sums (as v2)
     float m = fmaxf(fmaxf(ex[lane], ex[lane + 32]), fmaxf(smax[base + lane], smax[base + lane + 32]));
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    double rest = static_cast<double>(ssum[base + lane]) * exp(static_cast<double>(smax[base + lane] - m)) +
-                  static_cast<double>(ssum[base + lane + 32]) * exp(static_cast<double>(smax[base + lane + 32] - m));
-    double cand = exp(static_cast<double>(ex[lane] - m)) + exp(static_cast<double>(ex[lane + 32] - m));
-    double pre = exp(static_cast<double>(sv[lane] - m)) + exp(static_cast<double>(sv[lane + 32] - m));
+    const bool m_fin = isfinite(m);
+    const auto safe_term = [&](float sum_v, float max_v) -> double {
+      return (m_fin && isfinite(max_v) && isfinite(sum_v))
+                 ? static_cast<double>(sum_v) * exp(static_cast<double>(max_v - m))
+                 : 0.0;
+    };
+    const auto safe_exp = [&](float v) -> double {
+      return (m_fin && isfinite(v)) ? exp(static_cast<double>(v - m)) : 0.0;
+    };
+    double rest = safe_term(ssum[base + lane], smax[base + lane]) +
+                  safe_term(ssum[base + lane + 32], smax[base + lane + 32]);
+    double cand = safe_exp(ex[lane]) + safe_exp(ex[lane + 32]);
+    double pre = safe_exp(sv[lane]) + safe_exp(sv[lane + 32]);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
       rest += __shfl_xor_sync(0xffffffffu, rest, o);
@@ -2284,10 +2327,14 @@ __global__ void __launch_bounds__(kPphFinalThreads) pph_final_kernel(const Windo
     // top K of the exact logits by rank (ties: lower draft-vocabulary index), K <= kPphM
     for (int c = lane; c < kPphM; c += 32) {
       int rank = 0;
-      for (int c2 = 0; c2 < kPphM; ++c2) rank += ex[c2] > ex[c] || (ex[c2] == ex[c] && si[c2] < si[c]);
+      for (int c2 = 0; c2 < kPphM; ++c2) {
+        rank += ex[c2] > ex[c] || (ex[c2] == ex[c] && (si[c2] < si[c] || (si[c2] == si[c] && c2 < c)));
+      }
       if (rank < K) {
-        out_tok[static_cast<int64_t>(r) * K + rank] = vocab_ids[si[c]];
-        out_p[static_cast<int64_t>(r) * K + rank] = expf(ex[c] - m) / tot;
+        const int safe_i = (si[c] >= 0 && si[c] < 0x7fffffff) ? si[c] : 0;
+        out_tok[static_cast<int64_t>(r) * K + rank] = vocab_ids[safe_i];
+        out_p[static_cast<int64_t>(r) * K + rank] =
+            (m_fin && isfinite(ex[c]) && isfinite(tot) && tot > 0.f) ? (expf(ex[c] - m) / tot) : 0.f;
       }
     }
   }

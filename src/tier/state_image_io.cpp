@@ -11,6 +11,11 @@
 #if defined(__linux__)
 #include <fcntl.h>
 #include <unistd.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 namespace vx::tier {
@@ -29,15 +34,32 @@ void state_image_spill(StateImage& img, const std::filesystem::path& file) {
   const double t0 = static_cast<double>(platform::now_ns()) * 1e-9;
   // Prepare the host path before the file operation: publication below then has no allocating assignment.
   std::filesystem::path saved_file = file;
+  std::filesystem::path tmp_file = file;
+  tmp_file += ".tmp." + std::to_string(platform::now_ns());
+  struct TmpGuard {
+    const std::filesystem::path& p;
+    bool keep = false;
+    ~TmpGuard() {
+      if (!keep) {
+        std::error_code ec;
+        std::filesystem::remove(p, ec);
+      }
+    }
+  } tmp_guard{tmp_file};
 #if defined(__linux__)
-  const int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_DIRECT | O_CLOEXEC, 0644);
+  bool direct = true;
+  int fd = ::open(tmp_file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_DIRECT | O_CLOEXEC, 0644);
+  if (fd < 0 && (errno == EINVAL || errno == EOPNOTSUPP || errno == EPERM)) {
+    direct = false;
+    fd = ::open(tmp_file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+  }
   if (fd < 0) fail("tier: cannot write the state image {} (errno {})", file.string(), errno);
   try {
     for (uint64_t offset = 0; offset < padded;) {
       const size_t want = static_cast<size_t>(std::min<uint64_t>(4u << 20, padded - offset));
       const ssize_t n = ::pwrite(fd, img.ram.get() + offset, want, static_cast<off_t>(offset));
       if (n < 0 && errno == EINTR) continue;
-      if (n <= 0 || static_cast<uint64_t>(n) % kAlign)
+      if (n <= 0 || (direct && static_cast<uint64_t>(n) % kAlign))
         fail("tier: write error in state image {}", file.string());
       offset += static_cast<uint64_t>(n);
     }
@@ -47,8 +69,34 @@ void state_image_spill(StateImage& img, const std::filesystem::path& file) {
     throw;
   }
   if (::close(fd) != 0) fail("tier: close error in state image {}", file.string());
+  if (::rename(tmp_file.c_str(), file.c_str()) != 0)
+    fail("tier: atomic rename failed for state image {} (errno {})", file.string(), errno);
+  tmp_guard.keep = true;
+#elif defined(_WIN32)
+  HANDLE h = CreateFileW(tmp_file.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    fail("tier: cannot write the state image {} (win32 {})", file.string(), static_cast<unsigned long>(GetLastError()));
+  try {
+    for (uint64_t offset = 0; offset < padded;) {
+      const DWORD want = static_cast<DWORD>(std::min<uint64_t>(4u << 20, padded - offset));
+      DWORD wrote = 0;
+      if (!WriteFile(h, img.ram.get() + offset, want, &wrote, nullptr) || wrote == 0)
+        fail("tier: write error in state image {} (win32 {})", file.string(), static_cast<unsigned long>(GetLastError()));
+      offset += wrote;
+    }
+    if (!FlushFileBuffers(h))
+      fail("tier: flush error in state image {} (win32 {})", file.string(), static_cast<unsigned long>(GetLastError()));
+  } catch (...) {
+    CloseHandle(h);
+    throw;
+  }
+  if (!CloseHandle(h))
+    fail("tier: close error in state image {} (win32 {})", file.string(), static_cast<unsigned long>(GetLastError()));
+  if (!MoveFileExW(tmp_file.wstring().c_str(), file.wstring().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    fail("tier: atomic rename failed for state image {} (win32 {})", file.string(), static_cast<unsigned long>(GetLastError()));
+  tmp_guard.keep = true;
 #else
-  std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+  std::ofstream stream(tmp_file, std::ios::binary | std::ios::trunc);
   if (!stream) fail("tier: cannot write the state image {}", file.string());
   for (uint64_t offset = 0; offset < padded;) {
     const uint64_t count = std::min<uint64_t>(4u << 20, padded - offset);
@@ -60,6 +108,10 @@ void state_image_spill(StateImage& img, const std::filesystem::path& file) {
   if (!stream) fail("tier: flush error in state image {}", file.string());
   stream.close();
   if (!stream) fail("tier: close error in state image {}", file.string());
+  std::error_code ec;
+  std::filesystem::rename(tmp_file, file, ec);
+  if (ec) fail("tier: atomic rename failed for state image {}: {}", file.string(), ec.message());
+  tmp_guard.keep = true;
 #endif
   img.file.swap(saved_file);
   img.file_bytes = padded;

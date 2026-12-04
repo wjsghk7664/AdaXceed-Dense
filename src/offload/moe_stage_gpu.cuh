@@ -374,6 +374,7 @@ __global__ void __launch_bounds__(512) k_window_begin(Dev D, const HostCtl* ctl)
   if (t == 0) {
     *D.g2_n = ng2;
     *D.flags = ctl->flags;
+    if (!armed) D.flags->eff_tail_rank = -2;
     *D.n_pulls = 0;
     if (D.ssd_pend) {
       D.ssd_pend->layer = -1;
@@ -445,6 +446,7 @@ __global__ void __launch_bounds__(512) k_window_begin2(Dev D, const HostCtl* ctl
   if (t == 0) {
     *D.g2_n = ng2;
     *D.flags = ctl->flags;
+    if (!armed) D.flags->eff_tail_rank = -2;
     *D.n_pulls = 0;
     if (D.ssd_pend) {
       D.ssd_pend->layer = -1;
@@ -567,6 +569,16 @@ __global__ void __launch_bounds__(256) k_pred_score(Dev D, const exec::WindowHea
 // layer's class for each, write the prefetch jobs (side stream) and the landing entries (flag set by the pull).
 // atomic_pick (pred_side): this kernel runs on the side stream while the main stream's k_plan of another layer may pop
 // victims of the same class and append landings, so both take victims and landing slots with atomics (as k_plan does).
+__device__ __forceinline__ int pop_victim_atomic(int* vic_top) {
+  int cur = *reinterpret_cast<const volatile int*>(vic_top);
+  while (cur > 0) {
+    const int prev = atomicCAS(vic_top, cur, cur - 1);
+    if (prev == cur) return cur - 1;
+    cur = prev;
+  }
+  return -1;
+}
+
 __global__ void __launch_bounds__(512) k_pred_select(Dev D, const exec::WindowHeader* hdr, int m, int which, int lg_done,
                                                      int atomic_pick) {
   __shared__ float bv[16];
@@ -620,27 +632,26 @@ __global__ void __launch_bounds__(512) k_pred_select(Dev D, const exec::WindowHe
   uint32_t kb = 0;
   for (int k = 0; k < npick; ++k) {
     if (D.pf_n[m] >= kMaxPfJobs) break;
-    int top, li;
+    if (D.land_n[m] >= kMaxLand) break;
+    int vidx;
     if (atomic_pick) {
-      top = atomicSub(&D.vic_top[c], 1);  // value before: the victim index is top - 1
-      if (top <= 0) { atomicAdd(&D.vic_top[c], 1); break; }
-      li = atomicAdd(&D.land_n[m], 1);
-      if (li >= kMaxLand) { atomicSub(&D.land_n[m], 1); atomicAdd(&D.vic_top[c], 1); break; }
+      vidx = pop_victim_atomic(&D.vic_top[c]);
+      if (vidx < 0) break;
     } else {
-      if (D.land_n[m] >= kMaxLand) break;
-      top = D.vic_top[c];
+      const int top = D.vic_top[c];
       if (top <= 0) break;
       D.vic_top[c] = top - 1;
-      li = D.land_n[m];
+      vidx = top - 1;
     }
+    const int li = D.land_n[m];
     const int ex = pick[k];
     LandEntry le;
     le.expert = ex;
     le.cls = static_cast<int16_t>(c);
     le.kind = static_cast<int16_t>(which == 0 ? 1 : 2);
-    le.slot = D.vic_slot[c * kMaxVic + top - 1];
+    le.slot = D.vic_slot[c * kMaxVic + vidx];
     le.flag = 0u;
-    le.ptr = D.vic_ptr[c * kMaxVic + top - 1];
+    le.ptr = D.vic_ptr[c * kMaxVic + vidx];
     le.layer = m;
     le.pad = 0;
     D.land[m * kMaxLand + li] = le;
@@ -654,7 +665,7 @@ __global__ void __launch_bounds__(512) k_pred_select(Dev D, const exec::WindowHe
     const int pn = D.pf_n[m];
     D.pf[m * kMaxPfJobs + pn] = j;
     __threadfence();
-    if (!atomic_pick) D.land_n[m] = li + 1;  // atomic_pick reserved the slot above; flag 0 keeps it unmatched until the copy
+    D.land_n[m] = li + 1;
     // Release-store job count after publishing the descriptor acquired by k_pf_pull on the side stream
     st_rel_sys(reinterpret_cast<uint32_t*>(&D.pf_n[m]), static_cast<uint32_t>(pn + 1));
     ++issued;
@@ -1198,7 +1209,9 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   // Dynamic candidates keep their distinct ready-view semantics. No tier combination is enabled here.
   // Static any does not read live residency; P1 keeps the original slot ranks and weights.
   if (D.mass_k > 0.f && e < R) s_mass_keep[e] = loss_policy::mass_keep(wts + e * NU, NU, D.mass_k);
-  const int eff_tr = (D.tail_mode == 2 && D.flags && D.flags->eff_tail_rank >= -1) ? D.flags->eff_tail_rank : D.tail_rank;
+  const int eff_tr = (!(D.all_vram_static || avs_rt_on(D)) && D.tail_mode == 2 && D.flags && D.flags->eff_tail_rank >= -1)
+                         ? D.flags->eff_tail_rank
+                         : D.tail_rank;
   if ((eff_tr >= 0 && D.tail_mode != 0) || D.tail_depth >= 0 || D.union_cap >= 0) {
     bool in = D.vram_ptr[static_cast<int64_t>(l) * E + e] != 0;
     for (int i = 0; !in && i < min(D.land_n[l], kMaxLand); ++i)
@@ -1417,6 +1430,17 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
   if (pts) plan_phase_ns[3] = gtime();
   // the CPU lane's words (pinned memory, read over PCIe) only when this layer would publish CPU items (s_k uniform)
   if (s_k > 0) {
+    if (w == 0) {
+      bool drained = false;
+      if (lane < kMaxItems) {
+        const uint32_t t = D.ticket[a * kMaxItems + lane];
+        drained = exec::vx_reached(ld_acq_sys(&D.hv.done_item(a, lane)->by_gpu), t);
+      }
+      const unsigned fb = __ballot_sync(0xffffffffu, drained);
+      if (drained) s_free[__popc(fb & ((1u << lane) - 1u))] = lane;
+      if (lane == 0) s_nfree = __popc(fb);
+    }
+    __syncthreads();
     if (e == 0) {
       const AreaHdr* h = D.hv.hdr(a);
       const uint32_t hp = ld_vol(&h->prog);
@@ -1425,24 +1449,21 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       // the area may be rewritten only when every unit of its last publication is finished (no "nothing published last
       // time" shortcut: a layer that published nothing leaves an older, maybe unfinished, publication in place)
       s_area_ok = hp == 0u || (static_cast<uint32_t>(fn >> 32) == hp && static_cast<uint32_t>(fn) >= nu);
+      bool same_rec = false;
+      int old_l = -1;
       if (s_area_ok && hp != 0u && D.drain_records) {
         const uint64_t cl = drain_load64(D.hv.claim(a));
         const uint32_t claimed = static_cast<uint32_t>(cl) & exec::kClaimCountMask;
-        const int old_l = h->layer;
+        old_l = h->layer;
         bool ok = old_l >= 0 && old_l < D.NL;
         if (ok) {
           LayerDrainRecord& old = D.drain_records[old_l];
-          const bool same = old.token.id.publication == hp && old.token.id.area_generation == h->area_generation;
-          if (same) {
+          same_rec = old.token.id.publication == hp && old.token.id.area_generation == h->area_generation;
+          if (same_rec) {
             ok = static_cast<uint32_t>(fn) == nu && static_cast<uint32_t>(cl >> 32) == hp &&
                  (static_cast<uint32_t>(cl) & exec::kClaimClosed) && claimed <= nu &&
                  ld_acq_sys(&old.close_request) == 1 && ld_acq_sys(&old.claimed) == claimed &&
                  ld_acq_sys(&old.retired) == nu - claimed && ld_acq_sys(&old.fault) == 0 && ld_acq_sys(&old.publisher_fault) == 0;
-            if (ok) {
-              old.finished = nu;  // cached observation of matching fin, not a new completion counter
-              drain_store64(&old.completed_generation, h->area_generation);
-              __threadfence_system();  // cache proof visible BEFORE rotating-area metadata changes
-            }
           } else {
             // Superseded record: layer old_l planned again after this publication in a later window, often with
             // k = 0 (drain_prepare resets the per-layer record even when nothing is published). Once overwritten, the
@@ -1457,26 +1478,20 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
         }
         s_area_ok = ok ? 1 : 0;
       }
-      if (s_area_ok && hp != 0u) {
-        // close the claim word before anything of the area is rewritten: a worker that read the old prog and claim word
-        // but not yet the unit count could otherwise read the new count and claim a unit past the old one (its CAS on
-        // the unchanged old word would otherwise succeed and read stale bounds).
+      s_k = s_area_ok ? min(s_k, min(s_nfree, kMaxItems)) : 0;
+      if (s_k > 0 && hp != 0u) {
+        if (D.drain_records && same_rec) {
+          LayerDrainRecord& old = D.drain_records[old_l];
+          old.finished = nu;  // cached observation of matching fin, not a new completion counter
+          drain_store64(&old.completed_generation, h->area_generation);
+          __threadfence_system();  // cache proof visible BEFORE rotating-area metadata changes
+        }
+        // close the claim word only when area `a` will actually be republished (s_k > 0): writing 0xffffffff when
+        // s_nfree == 0 would leave hp unchanged with claimed = 0x7fffffff > nu and permanently wedge area `a`.
         *reinterpret_cast<volatile uint64_t*>(D.hv.claim(a)) = (static_cast<uint64_t>(hp) << 32) | 0xffffffffull;
         __threadfence_system();
       }
     }
-    if (w == 0) {
-      bool drained = false;
-      if (lane < kMaxItems) {
-        const uint32_t t = D.ticket[a * kMaxItems + lane];
-        drained = exec::vx_reached(ld_acq_sys(&D.hv.done_item(a, lane)->by_cpu), t);
-      }
-      const unsigned fb = __ballot_sync(0xffffffffu, drained);
-      if (drained) s_free[__popc(fb & ((1u << lane) - 1u))] = lane;
-      if (lane == 0) s_nfree = __popc(fb);
-    }
-    __syncthreads();
-    if (e == 0) s_k = s_area_ok ? min(s_k, min(s_nfree, kMaxItems)) : 0;
     __syncthreads();
   }
   const int k = s_k;
@@ -1545,7 +1560,7 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
       const int c = D.cls_of_layer[l];
       const bool ip = D.flags->in_place != 0;
       if ((hsrc || ssd_pend) && !pending && !ip && !D.no_demand_land) {
-        const int top = atomicSub(&D.vic_top[c], 1) - 1;
+        const int top = pop_victim_atomic(&D.vic_top[c]);
         if (top >= 0) {
           dst = D.vic_ptr[c * kMaxVic + top];
           li = atomicAdd(&D.land_n[l], 1);
@@ -1564,8 +1579,6 @@ __global__ void __launch_bounds__(512) k_plan(Dev D, const exec::WindowHeader* h
             atomicSub(&D.land_n[l], 1);  // log full: keep the bytes, do not promote (slot was popped -> lost this window)
             li = -1;
           }
-        } else {
-          atomicAdd(&D.vic_top[c], 1);
         }
       }
       if ((hsrc || ssd_pend) && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
@@ -1897,7 +1910,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     vx::kern::moe_route_row(hdr, rk.logits, rk.sh_logit, rk.d, rk.chosen, rk.wts, rk.sg, static_cast<int>(blockIdx.x));
   const int R = hdr->n_rows;
   if (static_cast<int>(blockIdx.x) >= R) return;
-  if ((D.all_vram_static || avs_rt_on(D)) && (!kPrune || !tp.n || *tp.n == 0)) {
+  if ((D.all_vram_static || avs_rt_on(D)) && (!tp.n || *tp.n == 0)) {
     const int r = static_cast<int>(blockIdx.x);
     const int e = static_cast<int>(threadIdx.x);
     const int NU = D.n_used, E = D.E;
@@ -1926,8 +1939,11 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       }
       return;
     }
+    if (e < 32) {
+      __threadfence();  // all warp-0 lanes flush their chosen / wts / sg stores before lane 0 signals
+      __syncwarp();
+    }
     if (e == 0) {
-      __threadfence();
       const unsigned long long tk = atomicAdd(D.a6w, 1ull);
       s_last = tk + 1ull == static_cast<unsigned long long>(R) ? 1 : 0;
       if (s_last) {
@@ -1938,7 +1954,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     __syncthreads();
     if (!s_last) return;
     const int C = R * NU;
-    for (int c = e; c < C; c += blockDim.x) s_ch[c] = rk.chosen[c];
+    for (int c = e; c < C; c += blockDim.x) s_ch[c] = __ldcg(rk.chosen + c);
     if (e < R) {
       s_req[e] = rows ? rows[e].req : 0;
       s_depth_drop_row[e] = (D.tail_depth_vram_rank > 0 && D.tail_depth >= 0 && rows &&
@@ -1984,8 +2000,11 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
     }
     return;
   }
-  if (e == 0) {  // thread 0 wrote this row's chosen / wts / sg
+  if (e < 32) {  // warp 0 wrote this row's chosen / wts / sg (lanes 0..NU-1 in v2, lane 0 in v1)
     __threadfence();
+    __syncwarp();
+  }
+  if (e == 0) {
     const unsigned long long tk = atomicAdd(D.a6w, 1ull);
     s_last = tk + 1ull == static_cast<unsigned long long>(R) ? 1 : 0;
     if (s_last) {
@@ -2153,7 +2172,9 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   const bool k_depth = D.tail_depth >= 0, k_union = !kLean && D.union_cap >= 0, k_mass = !kLean && D.mass_k > 0.f;
   const bool k_where = !kLean && D.tail_where != 0;
   if (k_mass && e < R) s_mass_keep[e] = loss_policy::mass_keep(s_wt + e * NU, NU, D.mass_k);
-  const int eff_tr = (D.tail_mode == 2 && D.flags && D.flags->eff_tail_rank >= -1) ? D.flags->eff_tail_rank : D.tail_rank;
+  const int eff_tr = (!(D.all_vram_static || avs_rt_on(D)) && D.tail_mode == 2 && D.flags && D.flags->eff_tail_rank >= -1)
+                         ? D.flags->eff_tail_rank
+                         : D.tail_rank;
   if ((eff_tr >= 0 && D.tail_mode != 0) || k_depth || k_union) {
     bool in = vres != 0;
     for (int i = 0; !in && i < s_nland; ++i) in = s_le[i] == e && s_lf[i] == ep;
@@ -2310,30 +2331,38 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
   if (pts) plan_phase_ns[3] = gtime();
   if (s_k > 0) {
     if (drain) {  // Ph1 records (S5 tier / PP): k_plan's sequence
+      if (w == 0) {
+        bool drained = false;
+        if (lane < kMaxItems) {
+          const uint32_t t = D.ticket[a * kMaxItems + lane];
+          drained = exec::vx_reached(ld_acq_sys(&D.hv.done_item(a, lane)->by_gpu), t);
+        }
+        const unsigned fb = __ballot_sync(0xffffffffu, drained);
+        if (drained) s_free[__popc(fb & ((1u << lane) - 1u))] = lane;
+        if (lane == 0) s_nfree = __popc(fb);
+      }
+      __syncthreads();
       if (e == 0) {
         const AreaHdr* h = D.hv.hdr(a);
         const uint32_t hp = ld_vol(&h->prog);
         const uint64_t fn = drain_load64(D.hv.fin(a));
         const uint32_t nu = ld_vol(&h->n_units);
         s_area_ok = hp == 0u || (static_cast<uint32_t>(fn >> 32) == hp && static_cast<uint32_t>(fn) >= nu);
+        bool same_rec = false;
+        int old_l = -1;
         if (s_area_ok && hp != 0u) {
           const uint64_t cl64 = drain_load64(D.hv.claim(a));
           const uint32_t claimed = static_cast<uint32_t>(cl64) & exec::kClaimCountMask;
-          const int old_l = h->layer;
+          old_l = h->layer;
           bool ok = old_l >= 0 && old_l < D.NL;
           if (ok) {
             LayerDrainRecord& old = D.drain_records[old_l];
-            const bool same = old.token.id.publication == hp && old.token.id.area_generation == h->area_generation;
-            if (same) {
+            same_rec = old.token.id.publication == hp && old.token.id.area_generation == h->area_generation;
+            if (same_rec) {
               ok = static_cast<uint32_t>(fn) == nu && static_cast<uint32_t>(cl64 >> 32) == hp &&
                    (static_cast<uint32_t>(cl64) & exec::kClaimClosed) && claimed <= nu &&
                    ld_acq_sys(&old.close_request) == 1 && ld_acq_sys(&old.claimed) == claimed &&
                    ld_acq_sys(&old.retired) == nu - claimed && ld_acq_sys(&old.fault) == 0 && ld_acq_sys(&old.publisher_fault) == 0;
-              if (ok) {
-                old.finished = nu;
-                drain_store64(&old.completed_generation, h->area_generation);
-                __threadfence_system();
-              }
             } else {
               ok = static_cast<uint32_t>(fn) == nu && static_cast<uint32_t>(cl64 >> 32) == hp &&
                    (static_cast<uint32_t>(cl64) & exec::kClaimClosed) && claimed <= nu;
@@ -2341,50 +2370,50 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
           }
           s_area_ok = ok ? 1 : 0;
         }
-        if (s_area_ok && hp != 0u) {
+        s_k = s_area_ok ? min(s_k, min(s_nfree, kMaxItems)) : 0;
+        if (s_k > 0 && hp != 0u) {
+          if (same_rec) {
+            LayerDrainRecord& old = D.drain_records[old_l];
+            old.finished = nu;
+            drain_store64(&old.completed_generation, h->area_generation);
+            __threadfence_system();
+          }
           *reinterpret_cast<volatile uint64_t*>(D.hv.claim(a)) = (static_cast<uint64_t>(hp) << 32) | 0xffffffffull;
           __threadfence_system();
         }
       }
+      __syncthreads();
+    } else {
       if (w == 0) {
-        bool drained = false;
+        // the area may be rewritten only when every unit of its last publication is finished (k_plan's rule); its words and
+        // the item slots' completion words are read by the lanes at once, then one system fence: acquire for the
+        // completion words, and the claim close (only when republishing, nk > 0) is ordered before any rewrite of the area
+        const AreaHdr* h = D.hv.hdr(a);
+        unsigned long long v = 0;
+        if (lane == 0) v = ld_vol(&h->prog);
+        else if (lane == 1) v = ld_vol64(D.hv.fin(a));
+        else if (lane == 2) v = ld_vol(&h->n_units);
+        uint32_t t = 0, bc = 0;
         if (lane < kMaxItems) {
-          const uint32_t t = D.ticket[a * kMaxItems + lane];
-          drained = exec::vx_reached(ld_acq_sys(&D.hv.done_item(a, lane)->by_cpu), t);
+          t = D.ticket[a * kMaxItems + lane];
+          bc = ld_vol(&D.hv.done_item(a, lane)->by_gpu);
         }
+        const uint32_t hp = static_cast<uint32_t>(__shfl_sync(0xffffffffu, v, 0));
+        const uint64_t fn = __shfl_sync(0xffffffffu, v, 1);
+        const uint32_t nu = static_cast<uint32_t>(__shfl_sync(0xffffffffu, v, 2));
+        const bool ok = hp == 0u || (static_cast<uint32_t>(fn >> 32) == hp && static_cast<uint32_t>(fn) >= nu);
+        const bool drained = lane < kMaxItems && exec::vx_reached(bc, t);
         const unsigned fb = __ballot_sync(0xffffffffu, drained);
+        const int nfree = __popc(fb);
         if (drained) s_free[__popc(fb & ((1u << lane) - 1u))] = lane;
-        if (lane == 0) s_nfree = __popc(fb);
+        const int nk = ok ? min(s_k, min(nfree, kMaxItems)) : 0;
+        if (nk > 0 && hp != 0u && lane == 0)
+          *reinterpret_cast<volatile uint64_t*>(D.hv.claim(a)) = (static_cast<uint64_t>(hp) << 32) | 0xffffffffull;
+        __threadfence_system();
+        if (lane == 0) s_nfree = nfree, s_area_ok = ok ? 1 : 0, s_k = nk;
       }
-    } else if (w == 0) {
-      // the area may be rewritten only when every unit of its last publication is finished (k_plan's rule); its words and
-      // the item slots' completion words are read by the lanes at once, then one system fence: acquire for the
-      // completion words, and the claim close (a finished publication's) is ordered before any rewrite of the area
-      const AreaHdr* h = D.hv.hdr(a);
-      unsigned long long v = 0;
-      if (lane == 0) v = ld_vol(&h->prog);
-      else if (lane == 1) v = ld_vol64(D.hv.fin(a));
-      else if (lane == 2) v = ld_vol(&h->n_units);
-      uint32_t t = 0, bc = 0;
-      if (lane < kMaxItems) {
-        t = D.ticket[a * kMaxItems + lane];
-        bc = ld_vol(&D.hv.done_item(a, lane)->by_cpu);
-      }
-      const uint32_t hp = static_cast<uint32_t>(__shfl_sync(0xffffffffu, v, 0));
-      const uint64_t fn = __shfl_sync(0xffffffffu, v, 1);
-      const uint32_t nu = static_cast<uint32_t>(__shfl_sync(0xffffffffu, v, 2));
-      const bool ok = hp == 0u || (static_cast<uint32_t>(fn >> 32) == hp && static_cast<uint32_t>(fn) >= nu);
-      if (ok && hp != 0u && lane == 0)
-        *reinterpret_cast<volatile uint64_t*>(D.hv.claim(a)) = (static_cast<uint64_t>(hp) << 32) | 0xffffffffull;
-      __threadfence_system();
-      const bool drained = lane < kMaxItems && exec::vx_reached(bc, t);
-      const unsigned fb = __ballot_sync(0xffffffffu, drained);
-      if (drained) s_free[__popc(fb & ((1u << lane) - 1u))] = lane;
-      if (lane == 0) s_nfree = __popc(fb), s_area_ok = ok ? 1 : 0;
+      __syncthreads();
     }
-    __syncthreads();
-    if (e == 0) s_k = s_area_ok ? min(s_k, min(s_nfree, kMaxItems)) : 0;
-    __syncthreads();
   }
   const int k = s_k;
   const int NC = s_nc;
@@ -2454,7 +2483,7 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
       const int c = D.cls_of_layer[l];
       const bool ip = s_ipf != 0;
       if (hsrc && !pending && !ip && !D.no_demand_land) {
-        const int top = atomicSub(&D.vic_top[c], 1) - 1;
+        const int top = pop_victim_atomic(&D.vic_top[c]);
         if (top >= 0) {
           dst = D.vic_ptr[c * kMaxVic + top];
           li = atomicAdd(&D.land_n[l], 1);
@@ -2473,8 +2502,6 @@ __global__ void __launch_bounds__(512) k_route_plan(Dev D, const exec::WindowHea
             atomicSub(&D.land_n[l], 1);
             li = -1;
           }
-        } else {
-          atomicAdd(&D.vic_top[c], 1);
         }
       }
       if (hsrc && !dst && jl < D.n_stage && !ip) dst = D.staging + static_cast<uint64_t>(jl) * D.slot_bytes;
@@ -2757,10 +2784,10 @@ __global__ void __launch_bounds__(256) k_pull_ssd_pipe(Dev D, tier::GateDev G, i
   unsigned long long spin_ns = 0ull;
   unsigned long long copy_ns = 0ull;
   unsigned long long first_copy_t0 = 0ull;
+  const unsigned long long tw_guard = (threadIdx.x == 0) ? gtime() : 0ull;
   for (int step = 0; step < pend_n; ++step) {
     if (threadIdx.x == 0) {
-      const unsigned long long tw_guard = gtime();
-      const unsigned long long tw0 = (blockIdx.x == 0) ? tw_guard : 0ull;
+      const unsigned long long tw0 = (blockIdx.x == 0) ? gtime() : 0ull;
       bool spun = false;
       bool timed_out = false;
       int found = -1;
@@ -2813,11 +2840,11 @@ __global__ void __launch_bounds__(256) k_pull_ssd_pipe(Dev D, tier::GateDev G, i
           break;
         }
       }
-      if (!ok && blockIdx.x == 0) {
+      if (!ok) {
         if (land >= 0 && land < kMaxLand)
           *reinterpret_cast<volatile uint32_t*>(&D.land[l * kMaxLand + land].flag) = kLandFailed;
-        atomicAdd(&D.ssd_pend->n_err, 1);
-        tier::gate_dev::st_rel_sys(&G.ring->w.err, tier::gate_dev::ld_acq_sys(&G.ring->w.err) + 1u);
+        if (atomicAdd(&D.ssd_pend->n_err, 1) == 0)
+          tier::gate_dev::st_rel_sys(&G.ring->w.err, tier::gate_dev::ld_acq_sys(&G.ring->w.err) + 1u);
       }
       s_src = ok ? ptr : 0ull;
       s_dst = dst;
@@ -3053,7 +3080,7 @@ __device__ __forceinline__ void fallback_loop(const Dev& D, int l, const float* 
     const int fl = kPost ? __ldcg(&D.fb_list[u]) : D.fb_list[u];
     const int j = fl >> 8, c = fl & 255;
     const int n0 = D.geom->b[l][c], nn = D.geom->b[l][c + 1] - n0;
-    if ((lane_gu || nl3_gu || nl4_gu) && ((n0 | nn) & 3)) __trap();  // lane / NL3 / NL4 groups need 4-row chunk bounds
+    if ((lane_gu || nl3_gu || nl4_gu) && (H != 2560 || ((n0 | nn) & 3))) __trap();  // lane / NL3 / NL4 groups need H==2560 & 4-row chunk bounds
     const int64_t pb = (dr * nn) / D.ff;  // the chunk's bytes of one down row
     uint8_t* sg = stg;
     uint8_t* su = stg + nn * gur;
@@ -3444,6 +3471,7 @@ __global__ void __launch_bounds__(256) k_carry_add(Dev D, const exec::WindowHead
 // keep the sum order. Then the layer saves its own injection weights (inj holds them from hc_mix(hc_ffn) to the combine).
 __global__ void __launch_bounds__(256) k_carry_inj(Dev D, const exec::WindowHeader* hdr, int l, int s0, int s1,
                                                    const float* inj, float* hyper) {
+  if (avs_rt_on(D)) return;
   constexpr int kG = 5, kK = 16;  // groups: up to 4 tail-defer source layers, then late-CPU layer l - 1; ranks < 16
   __shared__ float s_w[kG * kK];
   __shared__ const float* s_p[kG * kK];

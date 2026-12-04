@@ -92,7 +92,14 @@ VX_DS_HD uint32_t fkey(float f) {
   return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 VX_DS_HD float funkey(uint32_t k) { return bitsf((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k); }
-VX_DS_HD double ex(float d) { return exp(static_cast<double>(d)); }
+VX_DS_HD double exd(double d) {
+#if defined(__CUDA_ARCH__)
+  return ::exp(d);
+#else
+  return std::exp(d);
+#endif
+}
+VX_DS_HD double ex(float d) { return exd(static_cast<double>(d)); }
 
 // ---- parameters and results ---------------------------------------------------------------------------------------
 struct Params {
@@ -332,9 +339,31 @@ VX_DS_HD void build(X& x, float* w, int V, const uint32_t* mask, const int32_t* 
     if (tok != kIntMax) d.mode = kPoint, d.tok = tok, d.n = 1;
     return;
   }
-  d.inv_t = fdiv(1.f, p.temperature);
-  const float inv_t = d.inv_t;
-  const float mx = x.max_f(V, [&](int t) { return finite(w[t]) ? fmul(w[t], inv_t) : NEG; });
+  float inv_t = fdiv(1.f, p.temperature);
+  float mx = finite(inv_t) ? x.max_f(V, [&](int t) { return finite(w[t]) ? fmul(w[t], inv_t) : NEG; }) : NEG;
+  if (!finite(inv_t) || !finite(mx)) {
+    const float raw_mx = x.max_f(V, [&](int t) { return finite(w[t]) ? w[t] : NEG; });
+    if (finite(raw_mx)) {
+      const float neg_max = bitsf(0xff7fffffu);  // -FLT_MAX: keeps key >= 0x00800000 and ex() == 0.0
+      x.for_each(V, [&](int t) {
+        const float wt = w[t];
+        if (!finite(wt)) return;
+        if (wt == raw_mx) {
+          w[t] = 0.f;
+        } else if (!finite(inv_t)) {
+          w[t] = neg_max;
+        } else {
+          const float diff = fsub(wt, raw_mx);
+          const float sc = (diff == 0.f) ? 0.f : fmul(diff, inv_t);
+          w[t] = finite(sc) ? sc : neg_max;
+        }
+      });
+      x.sync();
+    }
+    inv_t = 1.f;
+    mx = 0.f;
+  }
+  d.inv_t = inv_t;
   d.mx = mx;
   const auto key = [&](int t) -> uint32_t { return finite(w[t]) ? fkey(fsub(fmul(w[t], inv_t), mx)) : 0u; };
   const auto in_bound = [](uint32_t k, int t, uint32_t b_key, int32_t b_id) { return k != 0 && (k > b_key || (k == b_key && t <= b_id)); };
@@ -628,11 +657,11 @@ VX_DS_HD void walk_relaxed(X& x, int V, const WNode* nodes, const int32_t* cand,
           const int c = cand[nv.first_ch + j];
           if (nodes[c].pruned) continue;
           const int tk = nodes[c].token;
-          if (tk >= special_start) continue;
+          if (tk < 0 || tk >= V || tk >= special_start) continue;
           const float zt = row.w[tk];
           if (!finite(zt)) continue;
           // Subtract in double, as the host oracle does (not exp(float(zt-zmax))).
-          const double rel = exp(static_cast<double>(zt) - static_cast<double>(zmax));
+          const double rel = exd(static_cast<double>(zt) - static_cast<double>(zmax));
           if (!(rel >= min_rel)) continue;
           const uint32_t above = x.count(V, [&](int t) { return row.w[t] > zt || (row.w[t] == zt && t < tk); });
           if ((rel >= R && above < 20) || (mtp3_ru && above == 1 && rel >= 0.65 * R)) { accepted = c; ++out.rejections; break; }

@@ -493,6 +493,7 @@ VX_E2_FINLINE __m256i bcast128(const uint8_t* p) {
 }
 
 VX_E2_FINLINE void pf_row(const uint8_t* row, size_t bytes) {
+    if (bytes == 0) return;
     _mm_prefetch(reinterpret_cast<const char*>(row), _MM_HINT_T0);
     _mm_prefetch(reinterpret_cast<const char*>(row + bytes - 1), _MM_HINT_T0);
 }
@@ -1177,7 +1178,7 @@ inline void rows_b32(const uint8_t* W, size_t rb, int nrows, int ncols, const Ac
     [[maybe_unused]] const __m512i KV512 = _mm512_broadcast_i32x4(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tbl::kvalues_iq4nl)));
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
-        if (pf > 0 && r + pf < nrows) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * BB);
+        if (pf > 0 && pf < nrows - r) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * BB);
         __m512 acc01[T];
         for (int tk = 0; tk < T; ++tk) acc01[tk] = _mm512_setzero_ps();
         int bi = 0;
@@ -1216,7 +1217,7 @@ inline void rows_b32(const uint8_t* W, size_t rb, int nrows, int ncols, const Ac
 #else
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
-        if (pf > 0 && r + pf < nrows) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * BB);
+        if (pf > 0 && pf < nrows - r) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * BB);
         __m256 acc0[T], acc1[T];
         for (int tk = 0; tk < T; ++tk) acc0[tk] = acc1[tk] = _mm256_setzero_ps();
         int bi = 0;
@@ -1370,7 +1371,7 @@ inline void rows_q2_0(const uint8_t* W, size_t rb, int nrows, int ncols, const A
     };
     for (int r = 0; r < nrows; ++r) {
         const uint8_t* row = W + static_cast<size_t>(r) * rb;
-        if (pf > 0 && r + pf < nrows) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * 18);
+        if (pf > 0 && pf < nrows - r) pf_row(row + static_cast<size_t>(pf) * rb, static_cast<size_t>(nb) * 18);
         __m256 acc0[T], acc1[T];
         for (int tk = 0; tk < T; ++tk) acc0[tk] = acc1[tk] = _mm256_setzero_ps();
         int bi = 0;
@@ -1542,8 +1543,9 @@ inline void rows_dot_t(QType qt, int var, const uint8_t* W, size_t rb, int nrows
         case QType::Q8_0: {
             const bool nl = qt == QType::IQ4_NL;
             constexpr int RT = T <= 2 ? 4 : T <= 4 ? 2 : 1;
-            if (var == kDsTile) nl ? rows_b32_tile<T, RT, true, 0>(W, rb, nrows, ncols, a, y, ldy) : rows_b32_tile<T, RT, false, 0>(W, rb, nrows, ncols, a, y, ldy);
-            else if (var == kDsTilePf) nl ? rows_b32_tile<T, RT, true, 1024>(W, rb, nrows, ncols, a, y, ldy) : rows_b32_tile<T, RT, false, 1024>(W, rb, nrows, ncols, a, y, ldy);
+            const bool can_tile = (ncols / 32) <= 88;
+            if (can_tile && var == kDsTile) nl ? rows_b32_tile<T, RT, true, 0>(W, rb, nrows, ncols, a, y, ldy) : rows_b32_tile<T, RT, false, 0>(W, rb, nrows, ncols, a, y, ldy);
+            else if (can_tile && var == kDsTilePf) nl ? rows_b32_tile<T, RT, true, 1024>(W, rb, nrows, ncols, a, y, ldy) : rows_b32_tile<T, RT, false, 1024>(W, rb, nrows, ncols, a, y, ldy);
             else nl ? rows_b32<T, true>(W, rb, nrows, ncols, a, y, ldy, pf) : rows_b32<T, false>(W, rb, nrows, ncols, a, y, ldy, pf);
             break;
         }
@@ -1551,6 +1553,7 @@ inline void rows_dot_t(QType qt, int var, const uint8_t* W, size_t rb, int nrows
         case QType::NL3_32:
         case QType::NL3_16:
         case QType::NL3_8: {
+            if (ncols != 2560 || nrows <= 0 || (nrows & 3) != 0) std::abort();
             const Rows<T> R(a);
             const int nsb = ncols / 256;
             const int type = static_cast<int>(qt);
@@ -1683,6 +1686,7 @@ inline void rows_dot_t(QType qt, int var, const uint8_t* W, size_t rb, int nrows
         }
         case QType::NL4_32:
         case QType::NL4_16: {
+            if (ncols != 2560 || nrows <= 0 || (nrows & 3) != 0) std::abort();
             const Rows<T> R(a);
             const int nsb = ncols / 256;
             const int type = static_cast<int>(qt);

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdlib>
 #include <format>
 #include <fstream>
 #include <queue>
@@ -511,9 +513,13 @@ AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<
   for (;;) {
     const DraftNode& nv = t.nodes[static_cast<size_t>(v)];
     const std::vector<float> z = zrow(v);
-    int32_t am = 0;  // argmax, ties: the lower id (as the GPU argmax and Dist::argmax)
-    for (int32_t i = 1; i < static_cast<int32_t>(z.size()); ++i)
-      if (z[static_cast<size_t>(i)] > z[static_cast<size_t>(am)]) am = i;
+    if (z.empty()) fail_request(-1, "verify_relaxed: empty logits");
+    int32_t am = -1;  // argmax over finite logits, ties: the lower id
+    for (int32_t i = 0; i < static_cast<int32_t>(z.size()); ++i) {
+      const float zi = z[static_cast<size_t>(i)];
+      if (std::isfinite(zi) && (am < 0 || zi > z[static_cast<size_t>(am)])) am = i;
+    }
+    if (am < 0) fail_request(-1, "verify_relaxed: all logits are masked or non-finite");
     const float zmax = z[static_cast<size_t>(am)];
     // in the top 20 (rank by logit, ties: lower id) with p(t) >= R x p_max
     const bool mtp3_ru = mtp3_runner_up_override.has_value() ? *mtp3_runner_up_override : [] {
@@ -524,6 +530,7 @@ AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<
     // argmax special/control token, id >= 248044 in Qwen3.8) via relaxed verification.
     const int32_t special_start = z.size() == 248320 ? 248044 : static_cast<int32_t>(z.size());
     auto passes = [&](int32_t tk) {
+      if (tk < 0 || tk >= static_cast<int32_t>(z.size())) return false;
       if (am >= special_start || tk >= special_start) return false;
       const float zt = z[static_cast<size_t>(tk)];
       if (!(R > 0.0) || !std::isfinite(zt) || !std::isfinite(zmax)) return false;

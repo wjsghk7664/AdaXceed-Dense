@@ -1,4 +1,4 @@
-# Hardware Profiles
+# CUDAXceed Hardware Profiles (`sm_61`..`sm_121a`)
 
-Store per-machine or per-architecture tuning presets here (generated from `vx probe` and verified via `scripts/cx_verify.sh`).
-Forks keep their profiles under `profiles/<arch>/` (e.g., `profiles/volta/`, `profiles/ampere/`, `profiles/blackwell/`).
+Store per-machine or per-topology tuning presets for portable CUDA builds or architecture forks (`VoltaXceed`, `AmpereXceed`, `BlackwellXceed`) here — generated from `vx probe` and verified via `scripts/cx_verify.sh`.
+See [`docs/ARCH_FORK_GUIDE.md`](../docs/ARCH_FORK_GUIDE.md) for how architecture forks organize per-GPU roofline profiles under `profiles/<pack>/`.

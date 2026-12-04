@@ -427,6 +427,7 @@ const char* lossy_name(Lossy l) {
 }
 // grade per R range of the entry, e.g. "exact" or "R1-4 exact, R5-8 unverified"; lossy grades include their Lossy disposition
 std::string grade_name(const Entry& e) {
+  if (e.r_min > e.r_max) return {};
   auto one = [&](int r) {
     switch (e.grade(r)) {
       case Precision::Exact: return std::string("exact");
@@ -435,14 +436,40 @@ std::string grade_name(const Entry& e) {
     }
     return std::string("unverified");
   };
-  std::string s;
-  int lo = e.r_min;
-  for (int r = e.r_min; r <= e.r_max; ++r)
-    if (r == e.r_max || one(r + 1) != one(lo)) {
-      if (!s.empty()) s += ", ";
-      s += (lo == e.r_min && r == e.r_max) ? one(lo) : std::format("R{}-{} {}", lo, r, one(lo));
-      lo = r + 1;
+  const int64_t rmin = e.r_min;
+  const int64_t rmax_end = static_cast<int64_t>(e.r_max) + 1;
+  std::vector<int64_t> pts{rmin, rmax_end};
+  pts.reserve(2 + e.verdicts.size() * 2);
+  for (const Verdict& v : e.verdicts) {
+    const int64_t a = std::max(rmin, static_cast<int64_t>(v.r_lo));
+    const int64_t b = std::min(rmax_end, static_cast<int64_t>(v.r_hi) + 1);
+    if (a < b) {
+      pts.push_back(a);
+      pts.push_back(b);
     }
+  }
+  std::sort(pts.begin(), pts.end());
+  pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+  std::string s, cur_g;
+  int64_t run_lo = 0, run_hi = -1;
+  auto flush = [&]() {
+    if (run_hi < run_lo) return;
+    if (!s.empty()) s += ", ";
+    s += (run_lo == rmin && run_hi == e.r_max) ? cur_g : std::format("R{}-{} {}", run_lo, run_hi, cur_g);
+  };
+  for (size_t i = 0; i + 1 < pts.size(); ++i) {
+    const int64_t seg_lo = pts[i], seg_hi = pts[i + 1] - 1;
+    const std::string g = one(static_cast<int>(seg_lo));
+    if (run_hi >= run_lo && g == cur_g) {
+      run_hi = seg_hi;
+    } else {
+      flush();
+      run_lo = seg_lo;
+      run_hi = seg_hi;
+      cur_g = g;
+    }
+  }
+  flush();
   return s;
 }
 std::string verdicts_json(const Entry& e) {

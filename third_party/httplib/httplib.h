@@ -1397,6 +1397,7 @@ struct Request {
 
   // private members...
   bool body_consumed_ = false;
+  bool body_read_failed_ = false;
   size_t redirect_count_ = CPPHTTPLIB_REDIRECT_MAX_COUNT;
   size_t content_length_ = 0;
   ContentProvider content_provider_;
@@ -1544,6 +1545,8 @@ public:
     (void)sec;
     (void)usec;
   }
+
+  virtual void set_max_read_timeout(time_t msec) { (void)msec; }
 
   ssize_t write(const char *ptr);
   ssize_t write(const std::string &s);
@@ -1921,7 +1924,8 @@ private:
   int bind_internal(const std::string &host, int port, int socket_flags);
   bool listen_internal();
 
-  bool routing(Request &req, Response &res, Stream &strm);
+  bool routing(Request &req, Response &res, Stream &strm,
+               bool pre_routing_done = false);
   bool handle_file_request(Request &req, Response &res);
   bool check_if_not_modified(const Request &req, Response &res,
                              const std::string &etag, time_t mtime) const;

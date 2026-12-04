@@ -1694,7 +1694,8 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   const int e = threadIdx.x, lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
   const int NU = d.n_used;
   if (r >= hdr->n_rows) return;
-  const float lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float raw_lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float lg = isnan(raw_lg) ? -INFINITY : raw_lg;
   float m = lg;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -1716,9 +1717,10 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   m = lane < nw ? fsh[lane] : -INFINITY;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const bool m_fin = isfinite(m);
 #if VX_ARCH_SLOW_FP64
   if (use_fast_fp32_math(fast_fp32)) {
-    const float pef = e < d.n_expert ? expf(lg - m) : 0.f;
+    const float pef = (e < d.n_expert && m_fin) ? expf(lg - m) : 0.f;
     float* spe_f = reinterpret_cast<float*>(spe);
     float* top_pf = reinterpret_cast<float*>(top_p);
     spe_f[e] = pef;
@@ -1753,8 +1755,9 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
       }
     }
     if (lane < NU) {
-      top_e[lane] = mine;
-      top_pf[lane] = spe_f[mine] / sf;
+      const int safe_e = (mine >= 0 && mine < d.n_expert) ? mine : lane;
+      top_e[lane] = safe_e;
+      top_pf[lane] = (sf > 0.f) ? (spe_f[safe_e] / sf) : (1.f / static_cast<float>(NU));
     }
     __syncwarp();
     const int nk = renorm ? k_keep : NU;
@@ -1762,14 +1765,14 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
     for (int k = 0; k < nk; ++k) top += top_pf[k];
     if (lane < k_keep) {
       chosen[r * k_keep + lane] = top_e[lane];
-      wts[r * k_keep + lane] = top_pf[lane] / top;
+      wts[r * k_keep + lane] = (top > 0.f) ? (top_pf[lane] / top) : (1.f / static_cast<float>(nk));
     }
     if (lane == 0) sg[r] = sigmoid_f(sh_logit[r]);
     return;
   }
 #endif
   (void)fast_fp32;
-  const double pe = e < d.n_expert ? exp(static_cast<double>(lg - m)) : 0.0;
+  const double pe = (e < d.n_expert && m_fin) ? exp(static_cast<double>(lg - m)) : 0.0;
   spe[e] = pe;
   double s = pe;
 #pragma unroll
@@ -1801,8 +1804,9 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
     }
   }
   if (lane < NU) {
-    top_e[lane] = mine;
-    top_p[lane] = spe[mine] / s;
+    const int safe_e = (mine >= 0 && mine < d.n_expert) ? mine : lane;
+    top_e[lane] = safe_e;
+    top_p[lane] = (s > 0.0) ? (spe[safe_e] / s) : (1.0 / static_cast<double>(NU));
   }
   __syncwarp();
   const int nk = renorm ? k_keep : NU;
@@ -1810,7 +1814,7 @@ inline cudaError_t set_pf_qsa_attn_tc_max_smem(KvMode m, int bytes) {
   for (int k = 0; k < nk; ++k) top += top_p[k];
   if (lane < k_keep) {
     chosen[r * k_keep + lane] = top_e[lane];
-    wts[r * k_keep + lane] = static_cast<float>(top_p[lane] / top);
+    wts[r * k_keep + lane] = static_cast<float>((top > 0.0) ? (top_p[lane] / top) : (1.0 / static_cast<double>(nk)));
   }
   if (lane == 0) sg[r] = sigmoid_f(sh_logit[r]);
 }

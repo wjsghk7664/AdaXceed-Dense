@@ -5,10 +5,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <thread>
@@ -23,6 +25,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -55,6 +58,7 @@ struct NvmlPciInfo {
 };
 struct Nvml {
   void* lib = nullptr;
+  bool initialized = false;
   int (*init)() = nullptr;
   int (*shutdown)() = nullptr;
   int (*by_pci)(const char*, nvmlDevice_t*) = nullptr;
@@ -119,8 +123,29 @@ struct Nvml {
       compute_procs_v1 = reinterpret_cast<int (*)(nvmlDevice_t, unsigned int*, NvmlProcInfoV1*)>(
           sym("nvmlDeviceGetComputeRunningProcesses"));
     }
-    return init && by_pci && init() == 0;
+    if (!init || !by_pci || init() != 0) {
+      close();
+      return false;
+    }
+    initialized = true;
+    return true;
   }
+  void close() noexcept {
+    if (initialized && shutdown) shutdown();
+    initialized = false;
+    if (lib) {
+#if defined(_WIN32)
+      FreeLibrary(static_cast<HMODULE>(lib));
+#else
+      dlclose(lib);
+#endif
+      lib = nullptr;
+    }
+  }
+  ~Nvml() { close(); }
+  Nvml() = default;
+  Nvml(const Nvml&) = delete;
+  Nvml& operator=(const Nvml&) = delete;
   bool busy_by_other_proc(nvmlDevice_t h, unsigned int self_pid) const {
     if (compute_procs_v2) {
       std::vector<NvmlProcInfoV2> infos(32);
@@ -181,7 +206,10 @@ std::string arch_mismatch_message(int cc_major, int cc_minor) {
   msg += ", compiled: ";
   msg += VX_COMPILED_CUDA_ARCHS;
 #endif
-  msg += "; rebuild CUDAXceed with -DCX_NATIVE_ARCH=ON for this GPU)";
+#ifndef CX_BRAND_NAME
+#define CX_BRAND_NAME "CUDAXceed"
+#endif
+  msg += "; rebuild " CX_BRAND_NAME " with -DCX_NATIVE_ARCH=ON for this GPU)";
   return msg;
 }
 
@@ -333,7 +361,34 @@ void wakeup_hbm_d2d(void* d1, const void* d0, size_t copy_bytes, cudaStream_t st
   }
 }
 
+struct ScopedCudaDevice {
+  int saved = -1;
+  bool have = false;
+  ScopedCudaDevice() { have = (cudaGetDevice(&saved) == cudaSuccess); if (!have) (void)cudaGetLastError(); }
+  ~ScopedCudaDevice() {
+    if (have && cudaSetDevice(saved) != cudaSuccess) (void)cudaGetLastError();
+  }
+};
+
+struct AffinityGuard {
+#if defined(_WIN32)
+  GROUP_AFFINITY saved{};
+  bool have = false;
+  AffinityGuard() { have = GetThreadGroupAffinity(GetCurrentThread(), &saved) != 0; }
+  ~AffinityGuard() { if (have) SetThreadGroupAffinity(GetCurrentThread(), &saved, nullptr); }
+#elif defined(__linux__)
+  cpu_set_t saved{};
+  bool have = false;
+  AffinityGuard() { CPU_ZERO(&saved); have = sched_getaffinity(0, sizeof(saved), &saved) == 0; }
+  ~AffinityGuard() { if (have) (void)sched_setaffinity(0, sizeof(saved), &saved); }
+#else
+  AffinityGuard() = default;
+  ~AffinityGuard() = default;
+#endif
+};
+
 LinkMeasure measure_link(const GpuInfo& g, const platform::CpuInfo& ci, const Options& o) {
+  AffinityGuard aff_guard;
   LinkMeasure lm;
   lm.gpu = g.index;
   // Respect the caller CPU set or process affinity mask; prefer the card node for first-touch placement.
@@ -641,7 +696,7 @@ void probe_gpus(Result& r, const Options& o) {
       r.links.push_back(lm);
     }
   }
-  if (have_nvml && nvml.shutdown) nvml.shutdown();
+  nvml.close();
   if (any_dev_set && have_saved_dev &&
       (o.devices.empty() || std::find(o.devices.begin(), o.devices.end(), saved_dev) != o.devices.end())) {
     if (cudaSetDevice(saved_dev) != cudaSuccess) (void)cudaGetLastError();
@@ -649,6 +704,7 @@ void probe_gpus(Result& r, const Options& o) {
 }
 
 void measure_device_bandwidth(int dev, double& h2d_gbs, double& d2h_gbs, double& hbm_gbs) {
+  ScopedCudaDevice dev_guard;
   h2d_gbs = 0.0;
   d2h_gbs = 0.0;
   hbm_gbs = 0.0;
@@ -731,6 +787,7 @@ void measure_device_bandwidth(int dev, double& h2d_gbs, double& d2h_gbs, double&
 }
 
 void measure_concurrent_bandwidth(const std::vector<int>& devs, std::vector<double>& conc_h2d_gbs) {
+  ScopedCudaDevice dev_guard;
   conc_h2d_gbs.assign(devs.size(), 0.0);
   if (devs.size() < 2) return;
   std::vector<int> udevs;
@@ -829,6 +886,7 @@ void sysfs_pci_ancestors(const std::string& bus_id, std::string& root_complex, s
 }
 
 void measure_p2p_pair_bandwidth(int dev_a, int dev_b, bool p2p_ok, double& uni_gbs, double& bi_gbs) {
+  ScopedCudaDevice dev_guard;
   uni_gbs = 0.0;
   bi_gbs = 0.0;
   if (!p2p_ok) return;
@@ -1104,7 +1162,7 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
       out.pairs.push_back(p);
     }
   }
-  if (have_nvml && nvml.shutdown) nvml.shutdown();
+  nvml.close();
 
   // Also detect shared upstream bottleneck when concurrent H2D sum is significantly lower than solo sum on same NUMA/PHB
   double sum_solo = 0.0, sum_conc = 0.0;

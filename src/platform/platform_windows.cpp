@@ -92,15 +92,18 @@ MappedFile::~MappedFile() { close(); }
 MappedFile::MappedFile(MappedFile&& o) noexcept { *this = std::move(o); }
 MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
   if (this != &o) {
+    std::scoped_lock lk(keep_mu_, o.keep_mu_);
     close();
     data_ = o.data_;
     size_ = o.size_;
+    prefetch_claimed_ = o.prefetch_claimed_;
     handle_ = o.handle_;
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);
     keep_ranges_ = std::move(o.keep_ranges_);
     o.data_ = nullptr;
     o.size_ = 0;
+    o.prefetch_claimed_ = 0;
     o.handle_ = o.file_handle_ = nullptr;
   }
   return *this;
@@ -120,11 +123,15 @@ void MappedFile::drop_cache(bool whole_file) const {
       off += ln;
     }
   };
-  if (whole_file || keep_ranges_.empty()) {
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  if (!whole_file) {
+    std::lock_guard<std::mutex> lk(keep_mu_);
+    ranges = keep_ranges_;
+  }
+  if (whole_file || ranges.empty()) {
     unlock_span(0, size_);
     return;
   }
-  auto ranges = keep_ranges_;
   std::sort(ranges.begin(), ranges.end());
   uint64_t cur = 0;
   for (const auto& [b, e] : ranges) {
@@ -136,9 +143,14 @@ void MappedFile::drop_cache(bool whole_file) const {
 void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   if (!data_ || offset >= size_ || length == 0) return;
   constexpr uint64_t kPage = 4096;
+  const uint64_t clamped_len = std::min(length, size_ - offset);
+  const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = std::min(size_, (offset + length + kPage - 1) & ~(kPage - 1));
-  if (e > b) keep_ranges_.emplace_back(b, e);
+  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  if (e > b) {
+    std::lock_guard<std::mutex> lk(keep_mu_);
+    keep_ranges_.emplace_back(b, e);
+  }
 }
 
 ProcessMemory process_memory() {
@@ -309,8 +321,11 @@ MemoryInfo memory_info() {
 // ---- storage -----------------------------------------------------------------------------------
 StorageInfo storage_for(const fs::path& p) {
   StorageInfo si;
+  std::error_code ec;
+  const fs::path abs_p = fs::absolute(p, ec);
+  if (ec) return si;
   wchar_t vol[MAX_PATH] = {};
-  if (!GetVolumePathNameW(fs::absolute(p).c_str(), vol, MAX_PATH)) return si;
+  if (!GetVolumePathNameW(abs_p.c_str(), vol, MAX_PATH)) return si;
   std::wstring v = vol;  // "D:\"
   if (v.size() < 2 || v[1] != L':') {
     si.kind = StorageKind::Network;
@@ -322,7 +337,8 @@ StorageInfo storage_for(const fs::path& p) {
 
   STORAGE_DEVICE_NUMBER num{};
   DWORD got = 0;
-  if (DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &num, sizeof num, &got, nullptr))
+  if (DeviceIoControl(h, IOCTL_STORAGE_GET_DEVICE_NUMBER, nullptr, 0, &num, sizeof num, &got, nullptr) &&
+      got >= sizeof(STORAGE_DEVICE_NUMBER))
     si.device = "PhysicalDrive" + std::to_string(num.DeviceNumber);
 
   STORAGE_PROPERTY_QUERY q{};
@@ -330,12 +346,15 @@ StorageInfo storage_for(const fs::path& p) {
   q.QueryType = PropertyStandardQuery;
   alignas(8) uint8_t buf[1024] = {};
   STORAGE_BUS_TYPE bus = BusTypeUnknown;
-  if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf, sizeof buf, &got, nullptr))
+  if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, buf, sizeof buf, &got, nullptr) &&
+      got >= sizeof(STORAGE_DEVICE_DESCRIPTOR))
     bus = reinterpret_cast<STORAGE_DEVICE_DESCRIPTOR*>(buf)->BusType;
 
   q.PropertyId = StorageDeviceSeekPenaltyProperty;
   DEVICE_SEEK_PENALTY_DESCRIPTOR seek{};
-  const bool have_seek = DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &seek, sizeof seek, &got, nullptr);
+  const bool have_seek =
+      DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &seek, sizeof seek, &got, nullptr) &&
+      got >= sizeof(DEVICE_SEEK_PENALTY_DESCRIPTOR);
   CloseHandle(h);
 
   if (bus == BusTypeNvme) si.kind = StorageKind::NVMe;
@@ -368,9 +387,11 @@ bool pin_current_thread(const LogicalCpu& cpu) {
   tpts.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
   tpts.StateMask = 0;
   SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &tpts, sizeof(tpts));
+  constexpr int kBits = static_cast<int>(sizeof(KAFFINITY) * 8);
+  if (cpu.id < 0 || cpu.id / kBits > 0xFFFF) return false;
   GROUP_AFFINITY ga{};
-  ga.Group = static_cast<WORD>(cpu.id / 64);
-  ga.Mask = KAFFINITY(1) << (cpu.id % 64);
+  ga.Group = static_cast<WORD>(cpu.id / kBits);
+  ga.Mask = KAFFINITY(1) << (cpu.id % kBits);
   return SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr) != 0;
 }
 
@@ -420,9 +441,9 @@ std::string hostname() {
 }
 
 fs::path cache_dir() {
-  if (const char* a = std::getenv("LOCALAPPDATA"); a && *a) return fs::path(a) / "VoltaXceed";
-  if (const char* u = std::getenv("USERPROFILE"); u && *u) return fs::path(u) / ".cache" / "VoltaXceed";
-  return fs::temp_directory_path() / "VoltaXceed";
+  if (const char* a = std::getenv("LOCALAPPDATA"); a && *a) return fs::path(a) / "voltaxceed";
+  if (const char* u = std::getenv("USERPROFILE"); u && *u) return fs::path(u) / ".cache" / "voltaxceed";
+  return fs::temp_directory_path() / "voltaxceed";
 }
 
 }  // namespace vx::platform

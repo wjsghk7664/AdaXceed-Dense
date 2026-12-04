@@ -1,6 +1,8 @@
 #include "mem/market.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstddef>
 
 namespace vx::mem {
 
@@ -22,9 +24,14 @@ bool StaticMarket::bid(const Bid& b) {
 void StaticMarket::seal() {
   std::vector<size_t> idx(pending_.size());
   for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
+  auto pb = [](const Bid& b) {
+    const double v = b.per_byte();
+    return std::isfinite(v) ? v : 0.0;
+  };
   std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
     const Bid &x = pending_[a], &y = pending_[b];
-    if (x.per_byte() != y.per_byte()) return x.per_byte() > y.per_byte();
+    const double px = pb(x), py = pb(y);
+    if (px != py) return px > py;
     if (x.item.kind != y.item.kind) return static_cast<int>(x.item.kind) < static_cast<int>(y.item.kind);
     if (x.item.kind == ItemKind::Expert && x.item.id != y.item.id) return x.item.id < y.item.id;
     if (x.item.layer != y.item.layer) return x.item.layer < y.item.layer;
@@ -34,9 +41,14 @@ void StaticMarket::seal() {
   admitted_.clear();
   used_ = 0;
   rent_ = 0;
+  bool any_rejected = false;
   for (size_t i : idx) {
     const Bid& b = pending_[i];
-    if (used_ + b.bytes > cap_) continue;  // a smaller item further down may still fit
+    if (admitted_.count(b.item)) continue;  // deduplicate repeated bids for the same item
+    if (b.bytes > cap_ || used_ > cap_ - b.bytes) {
+      any_rejected = true;
+      continue;  // a smaller item further down may still fit
+    }
     Placement p;
     p.item = b.item;
     p.tier = tier_;
@@ -46,9 +58,9 @@ void StaticMarket::seal() {
     admitted_.emplace(b.item, p);
     used_ += b.bytes;
     order_.push_back(b);
-    rent_ = b.per_byte();
+    rent_ = pb(b);
   }
-  if (order_.size() == pending_.size()) rent_ = 0;  // everything fits: room is free
+  if (!any_rejected) rent_ = 0;  // everything fits: room is free
   sealed_ = true;
 }
 
@@ -70,17 +82,20 @@ Acquire StaticMarket::acquire(const Item& it, uint32_t epoch, Lease* out) {
 
 void StaticMarket::release(const Lease& l) {
   auto f = admitted_.find(l.item);
-  if (f == admitted_.end() || f->second.gen != l.gen || f->second.leases == 0) return;
-  --f->second.leases;
+  if (f == admitted_.end() || f->second.tier != l.tier || f->second.slot != l.slot || f->second.gen != l.gen || f->second.leases == 0)
+    return;
   auto e = epoch_leases_.find(l.epoch);
   if (e == epoch_leases_.end()) return;
   auto& v = e->second;
+  bool found = false;
   for (size_t i = 0; i < v.size(); ++i)
     if (v[i].first == l.item && v[i].second == l.gen) {
       v.erase(v.begin() + static_cast<std::ptrdiff_t>(i));
+      --f->second.leases;
+      found = true;
       break;
     }
-  if (v.empty()) epoch_leases_.erase(e);
+  if (found && v.empty()) epoch_leases_.erase(e);
 }
 
 void StaticMarket::release_epoch(uint32_t epoch) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 
@@ -39,6 +40,7 @@ double interp(const std::vector<std::pair<double, double>>& c, double f) {
     if (f <= c[k].first) {
       const auto [f0, h0] = c[k - 1];
       const auto [f1, h1] = c[k];
+      if (f1 == f0) return h1;
       return h0 + (h1 - h0) * (f - f0) / (f1 - f0);
     }
   return c.back().second;
@@ -83,31 +85,48 @@ StateShape state_shape(const model::ModelBinding& mb) {
 
 StateBytes state_bytes(const StateShape& s, const StateConfig& c) {
   StateBytes b;
-  const uint64_t q = static_cast<uint64_t>(s.n_qsa);
-  const uint64_t kv = q * s.kv_heads * (static_cast<uint64_t>(s.key_len) * c.kv_k_bytes + static_cast<uint64_t>(s.value_len) * c.kv_v_bytes +
-                                         (static_cast<uint64_t>(s.key_len) + s.value_len) / 64 * c.kv_group_scale_bytes);  // kv_q8 patch
-  const uint64_t ix = c.indexer == IndexerStore::PooledF32 ? q * s.ix_dim * 4 / s.ix_ratio : q * s.ix_dim * 2;
+  const uint64_t q = static_cast<uint64_t>(std::max(s.n_qsa, 0));
+  const uint64_t ix_ratio = static_cast<uint64_t>(std::max(s.ix_ratio, 1));
+  const uint64_t kv_page = static_cast<uint64_t>(std::max(c.kv_page, 1));
+  const uint64_t ctx = static_cast<uint64_t>(std::max(c.ctx, 0));
+  const uint64_t reqs = static_cast<uint64_t>(std::max(c.requests, 0));
+  const uint64_t kv = q * static_cast<uint64_t>(std::max(s.kv_heads, 0)) *
+                      (static_cast<uint64_t>(std::max(s.key_len, 0)) * static_cast<uint64_t>(std::max(c.kv_k_bytes, 0)) +
+                       static_cast<uint64_t>(std::max(s.value_len, 0)) * static_cast<uint64_t>(std::max(c.kv_v_bytes, 0)) +
+                       (static_cast<uint64_t>(std::max(s.key_len, 0)) + static_cast<uint64_t>(std::max(s.value_len, 0))) / 64 *
+                           static_cast<uint64_t>(std::max(c.kv_group_scale_bytes, 0)));  // kv_q8 patch
+  const uint64_t ix = c.indexer == IndexerStore::PooledF32 ? q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4 / ix_ratio
+                                                           : q * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 2;
   b.kv_per_token = kv + ix;
-  const uint64_t pages = (static_cast<uint64_t>(c.ctx) + c.kv_page - 1) / c.kv_page;
-  b.kv_per_request = b.kv_per_token * pages * c.kv_page;
-  b.gdn_per_request = static_cast<uint64_t>(s.n_gdn) * s.v_heads * s.kd * s.vd * c.gdn_state_bytes;
-  b.conv_per_request = static_cast<uint64_t>(s.n_gdn) * s.conv_hist * s.conv_dim * 4;
-  b.ple_per_request = static_cast<uint64_t>(s.ple_slots) * s.hch * 4;
-  b.ring_per_request = q * s.ix_ratio * s.ix_dim * 4;  // raw keys of the open indexer block
+  const uint64_t pages = (ctx + kv_page - 1) / kv_page;
+  b.kv_per_request = b.kv_per_token * pages * kv_page;
+  b.gdn_per_request = static_cast<uint64_t>(std::max(s.n_gdn, 0)) * static_cast<uint64_t>(std::max(s.v_heads, 0)) *
+                      static_cast<uint64_t>(std::max(s.kd, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) *
+                      static_cast<uint64_t>(std::max(c.gdn_state_bytes, 0));
+  b.conv_per_request = static_cast<uint64_t>(std::max(s.n_gdn, 0)) * static_cast<uint64_t>(std::max(s.conv_hist, 0)) *
+                       static_cast<uint64_t>(std::max(s.conv_dim, 0)) * 4;
+  b.ple_per_request = static_cast<uint64_t>(std::max(s.ple_slots, 0)) * static_cast<uint64_t>(std::max(s.hch, 0)) * 4;
+  b.ring_per_request = q * ix_ratio * static_cast<uint64_t>(std::max(s.ix_dim, 0)) * 4;  // raw keys of the open indexer block
   b.per_request = b.kv_per_request + b.gdn_per_request + b.conv_per_request + b.ple_per_request + b.ring_per_request;
-  b.frontier = static_cast<uint64_t>(c.frontier_nodes) * s.v_heads * s.kd * s.vd * c.gdn_state_bytes;
-  b.replay = static_cast<uint64_t>(c.replay_nodes) * s.n_gdn *
-             (2ull * s.k_heads * s.kd + static_cast<uint64_t>(s.v_heads) * s.vd * 2 + 2ull * s.v_heads) * c.replay_bytes;
-  const uint64_t slots = std::min<uint64_t>(static_cast<uint64_t>(c.max_rows) * c.n_used, static_cast<uint64_t>(c.n_expert));
-  b.staging = slots * c.max_blob * static_cast<uint64_t>(c.staging_buffers);
+  b.frontier = static_cast<uint64_t>(std::max(c.frontier_nodes, 0)) * static_cast<uint64_t>(std::max(s.v_heads, 0)) *
+               static_cast<uint64_t>(std::max(s.kd, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) *
+               static_cast<uint64_t>(std::max(c.gdn_state_bytes, 0));
+  b.replay = static_cast<uint64_t>(std::max(c.replay_nodes, 0)) * static_cast<uint64_t>(std::max(s.n_gdn, 0)) *
+             (2ull * static_cast<uint64_t>(std::max(s.k_heads, 0)) * static_cast<uint64_t>(std::max(s.kd, 0)) +
+              static_cast<uint64_t>(std::max(s.v_heads, 0)) * static_cast<uint64_t>(std::max(s.vd, 0)) * 2 +
+              2ull * static_cast<uint64_t>(std::max(s.v_heads, 0))) *
+             static_cast<uint64_t>(std::max(c.replay_bytes, 0));
+  const uint64_t slots = std::min<uint64_t>(static_cast<uint64_t>(std::max(c.max_rows, 0)) * static_cast<uint64_t>(std::max(c.n_used, 0)),
+                                            static_cast<uint64_t>(std::max(c.n_expert, 0)));
+  b.staging = slots * c.max_blob * static_cast<uint64_t>(std::max(c.staging_buffers, 0));
   b.reserve = c.graph_reserve + c.driver_reserve;
-  const uint64_t blocks = pages * c.kv_page / static_cast<uint64_t>(s.ix_ratio);
-  b.activations = static_cast<uint64_t>(c.max_rows) * (s.act_floats_per_row * 4 + blocks * 4);
-  b.logits = static_cast<uint64_t>(c.max_rows) * static_cast<uint64_t>(s.vocab) * 4;
-  b.spec = c.proposal_bytes + static_cast<uint64_t>(c.spec_kv_rows) * b.kv_per_token;
+  const uint64_t blocks = pages * kv_page / ix_ratio;
+  b.activations = static_cast<uint64_t>(std::max(c.max_rows, 0)) * (s.act_floats_per_row * 4 + blocks * 4);
+  b.logits = static_cast<uint64_t>(std::max(c.max_rows, 0)) * static_cast<uint64_t>(std::max(s.vocab, 0)) * 4;
+  b.spec = c.proposal_bytes + static_cast<uint64_t>(std::max(c.spec_kv_rows, 0)) * b.kv_per_token;
   b.prefill = c.prefill_workspace;
   b.per_request_extra = c.mtp_state_per_request + c.sampler_per_request;
-  b.total = (b.per_request + b.per_request_extra) * static_cast<uint64_t>(c.requests) + b.frontier + b.replay + b.staging +
+  b.total = (b.per_request + b.per_request_extra) * reqs + b.frontier + b.replay + b.staging +
             b.activations + b.logits + b.spec + b.prefill + b.reserve;
   b.host_total = c.host_pool + c.bounce_ring + c.io_ring + c.demand_reserve;
   return b;
@@ -123,7 +142,8 @@ int StateBytes::max_requests(uint64_t budget) const {
   const uint64_t fixed = frontier + replay + staging + activations + logits + spec + prefill + reserve;
   const uint64_t each = per_request + per_request_extra;
   if (budget <= fixed || each == 0) return 0;
-  return static_cast<int>((budget - fixed) / each);
+  const uint64_t n = (budget - fixed) / each;
+  return static_cast<int>(std::min<uint64_t>(n, static_cast<uint64_t>(std::numeric_limits<int>::max())));
 }
 
 std::string describe(const StateBytes& b, const StateConfig& c) {
@@ -168,7 +188,7 @@ Inputs inputs_from_model(const model::ModelBinding& mb, int kv_k_bytes, int kv_v
 Result compute(const Inputs& in) {
   Result r;
   r.kv = kv_size(in, in.ctx);
-  r.one_time = in.dense + in.mtp_bytes + r.kv + in.state_bytes * static_cast<uint64_t>(in.requests) + in.workspace_bytes;
+  r.one_time = in.dense + in.mtp_bytes + r.kv + in.state_bytes * static_cast<uint64_t>(std::max(in.requests, 1)) + in.workspace_bytes;
 
   uint64_t vram_sum = 0;
   for (const auto& c : in.cards) vram_sum += c.vram;
@@ -358,8 +378,10 @@ Result compute(const Inputs& in) {
   r.vram_fraction = in.routed_expert ? static_cast<double>(r.expert_vram) / static_cast<double>(in.routed_expert) : 1;
   r.hit = r.vram_fraction >= 1 ? 1.0 : interp(in.hit_curve, r.vram_fraction);
   const double b_e = static_cast<double>(in.n_layer) * in.n_expert_used * in.expert_avg;  // routed bytes per token, T=1
-  r.t_dense_ms = static_cast<double>(in.dense) / (in.bw_hbm * 1e9) * 1e3;
-  r.t_hit_ms = r.hit * b_e / (in.bw_hbm * 1e9) * 1e3;
+  if (in.bw_hbm > 0) {
+    r.t_dense_ms = static_cast<double>(in.dense) / (in.bw_hbm * 1e9) * 1e3;
+    r.t_hit_ms = r.hit * b_e / (in.bw_hbm * 1e9) * 1e3;
+  }
   if (in.bw_cpu > 0) r.t_miss_cpu_ms = (1 - r.hit) * b_e / (in.bw_cpu * 1e9) * 1e3;
   if (r.ple_ssd) r.notes.push_back("part of the PLE table is on SSD: one row read per token per missing head (latency, not bandwidth)");
   if (r.expert_ssd) r.notes.push_back("some experts are on SSD: the miss path then needs the SSD tier");
@@ -556,7 +578,7 @@ std::vector<StartupCandidate> startup_candidates(const Inputs& in, const BranchI
       std::vector<int> ids(k);
       for (size_t i = 0; i < k; ++i) ids[i] = static_cast<int>(i);
       subsets.push_back(ids);
-      std::vector<int> v_ids(by_vram.begin(), by_vram.begin() + static_cast<ptrdiff_t>(k));
+      std::vector<int> v_ids(by_vram.begin(), by_vram.begin() + static_cast<std::ptrdiff_t>(k));
       std::sort(v_ids.begin(), v_ids.end());
       if (v_ids != ids) subsets.push_back(std::move(v_ids));
     }

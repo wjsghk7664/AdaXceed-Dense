@@ -67,11 +67,13 @@ private:
   std::shared_ptr<ArrayType> array_;
   std::shared_ptr<ObjectType> object_;
   std::shared_ptr<CallableType> callable_;
+  uint16_t call_chain_depth_ = 0;
   json primitive_;
 
   Value(const std::shared_ptr<ArrayType> & array) : array_(array) {}
   Value(const std::shared_ptr<ObjectType> & object) : object_(object) {}
-  Value(const std::shared_ptr<CallableType> & callable) : object_(std::make_shared<ObjectType>()), callable_(callable) {}
+  Value(const std::shared_ptr<CallableType> & callable, uint16_t chain_depth = 0)
+      : object_(std::make_shared<ObjectType>()), callable_(callable), call_chain_depth_(chain_depth) {}
 
   /* Python-style string repr */
   static void dump_string(const json & primitive, std::ostringstream & out, char string_quote = '\'') {
@@ -84,8 +86,12 @@ private:
     // Reuse json dump, just changing string quotes
     out << string_quote;
     for (size_t i = 1, n = s.size() - 1; i < n; ++i) {
-      if (s[i] == '\\' && s[i + 1] == '"') {
-        out << '"';
+      if (s[i] == '\\' && i + 1 < n) {
+        if (s[i + 1] == '"') {
+          out << '"';
+        } else {
+          out << s[i] << s[i + 1];
+        }
         i++;
       } else if (s[i] == string_quote) {
         out << '\\' << string_quote;
@@ -95,11 +101,23 @@ private:
     }
     out << string_quote;
   }
-  void dump(std::ostringstream & out, int indent = -1, int level = 0, bool to_json = false) const {
-    auto print_indent = [&](int level) {
+  void dump(std::ostringstream & out, int indent, int level, bool to_json, size_t & nodes) const {
+    static constexpr int kMaxDumpDepth = 32;
+    if (level > kMaxDumpDepth) {
+      throw std::runtime_error("Maximum value nesting depth exceeded");
+    }
+    if (++nodes > kMaxTraverseNodes) {
+      throw std::runtime_error("Value serialization exceeds maximum allowed size");
+    }
+    const auto cur_pos = out.tellp();
+    if (cur_pos > 0 && static_cast<size_t>(cur_pos) > kMaxStringBytes) {
+      throw std::runtime_error("Value serialization exceeds maximum allowed size");
+    }
+    if (indent > 64) indent = 64;
+    auto print_indent = [&](int lvl) {
       if (indent > 0) {
           out << "\n";
-          for (int i = 0, n = level * indent; i < n; ++i) out << ' ';
+          for (int i = 0, n = lvl * indent; i < n; ++i) out << ' ';
       }
     };
     auto print_sub_sep = [&]() {
@@ -116,7 +134,7 @@ private:
       print_indent(level + 1);
       for (size_t i = 0; i < array_->size(); ++i) {
         if (i) print_sub_sep();
-        (*array_)[i].dump(out, indent, level + 1, to_json);
+        (*array_)[i].dump(out, indent, level + 1, to_json, nodes);
       }
       print_indent(level);
       out << "]";
@@ -131,7 +149,7 @@ private:
           out << string_quote << it->first.dump() << string_quote;
         }
         out << ": ";
-        it->second.dump(out, indent, level + 1, to_json);
+        it->second.dump(out, indent, level + 1, to_json, nodes);
       }
       print_indent(level);
       out << "}";
@@ -144,10 +162,60 @@ private:
     } else {
       out << primitive_.dump();
     }
+    const auto end_pos = out.tellp();
+    if (end_pos > 0 && static_cast<size_t>(end_pos) > kMaxStringBytes) {
+      throw std::runtime_error("Value serialization exceeds maximum allowed size");
+    }
+  }
+  void dump(std::ostringstream & out, int indent = -1, int level = 0, bool to_json = false) const {
+    size_t nodes = 0;
+    dump(out, indent, level, to_json, nodes);
   }
 
 public:
+  static constexpr size_t kMaxStringBytes = 16u * 1024u * 1024u;
+  static constexpr size_t kMaxArrayItems = 1000000u;
+  static constexpr size_t kMaxTraverseNodes = 262144u;
+  static constexpr uint16_t kMaxCallChainDepth = 32u;
+  static constexpr int kMaxCallDepth = 128;
   Value() {}
+  Value(const Value&) = default;
+  Value(Value&&) noexcept = default;
+  Value& operator=(const Value&) = default;
+  Value& operator=(Value&&) noexcept = default;
+  ~Value() noexcept {
+    if (!array_ && !object_) return;
+    if ((array_ && array_.use_count() > 1) || (object_ && object_.use_count() > 1)) return;
+    try {
+      std::vector<std::shared_ptr<ArrayType>> arr_q;
+      std::vector<std::shared_ptr<ObjectType>> obj_q;
+      if (array_ && array_.use_count() == 1) arr_q.push_back(std::move(array_));
+      if (object_ && object_.use_count() == 1) obj_q.push_back(std::move(object_));
+      auto enqueue_child = [&](Value& child) {
+        if (child.array_) {
+          auto p = std::move(child.array_);
+          if (p.use_count() == 1) arr_q.push_back(std::move(p));
+        }
+        if (child.object_) {
+          auto p = std::move(child.object_);
+          if (p.use_count() == 1) obj_q.push_back(std::move(p));
+        }
+      };
+      while (!arr_q.empty() || !obj_q.empty()) {
+        if (!arr_q.empty()) {
+          auto a = std::move(arr_q.back());
+          arr_q.pop_back();
+          for (auto& el : *a) enqueue_child(el);
+        } else {
+          auto o = std::move(obj_q.back());
+          obj_q.pop_back();
+          for (auto& kv : *o) enqueue_child(kv.second);
+        }
+      }
+    } catch (...) {
+      // Fallback to default member destruction on allocation failure.
+    }
+  }
   Value(const bool& v) : primitive_(v) {}
   Value(const int64_t & v) : primitive_(v) {}
   Value(const double& v) : primitive_(v) {}
@@ -199,18 +267,94 @@ public:
   static Value object(const std::shared_ptr<ObjectType> object = std::make_shared<ObjectType>()) {
     return Value(object);
   }
-  static Value callable(const CallableType & callable) {
-    return Value(std::make_shared<CallableType>(callable));
+  static Value callable(const CallableType & callable, uint16_t chain_depth = 0) {
+    return Value(std::make_shared<CallableType>(callable), chain_depth);
   }
+  Value callable_only() const {
+    Value v;
+    v.callable_ = callable_;
+    v.call_chain_depth_ = call_chain_depth_;
+    return v;
+  }
+  uint16_t call_chain_depth() const noexcept { return call_chain_depth_; }
 
+  size_t resolve_array_index(const Value& index, bool allow_negative, const char* op_name) const {
+    if (!index.is_number_integer()) {
+      throw std::runtime_error(std::string(op_name) + " index must be an integer: " + index.dump());
+    }
+    const size_t sz = array_->size();
+    if (index.is_number_unsigned()) {
+      const uint64_t uraw = index.get<uint64_t>();
+      if (uraw >= sz) {
+        throw std::runtime_error(std::string(op_name) + " index out of range: " + index.dump());
+      }
+      return static_cast<size_t>(uraw);
+    }
+    const int64_t raw = index.get<int64_t>();
+    if (raw < 0) {
+      if (!allow_negative) {
+        throw std::runtime_error(std::string(op_name) + " index out of range: " + index.dump());
+      }
+      const uint64_t mag = static_cast<uint64_t>(-(raw + 1)) + 1ULL;
+      if (mag > sz) {
+        throw std::runtime_error(std::string(op_name) + " index out of range: " + index.dump());
+      }
+      return sz - static_cast<size_t>(mag);
+    }
+    const uint64_t uraw = static_cast<uint64_t>(raw);
+    if (uraw >= sz) {
+      throw std::runtime_error(std::string(op_name) + " index out of range: " + index.dump());
+    }
+    return static_cast<size_t>(uraw);
+  }
   void insert(size_t index, const Value& v) {
     if (!array_)
       throw std::runtime_error("Value is not an array: " + dump());
+    if (index > array_->size())
+      throw std::runtime_error("Index out of range for insert");
+    if (array_->size() >= kMaxArrayItems)
+      throw std::runtime_error("Array size exceeds maximum allowed size");
+    if ((v.array_ || v.object_) && v.contains_container(array_.get()))
+      throw std::runtime_error("Cyclic container reference is not allowed");
     array_->insert(array_->begin() + index, v);
+  }
+  bool contains_container_impl(const void* target, int depth, size_t& visits,
+                               std::unordered_map<const void*, int>& visited) const {
+    if (!target) return false;
+    const void* self = array_ ? static_cast<const void*>(array_.get())
+                              : (object_ ? static_cast<const void*>(object_.get()) : nullptr);
+    if (!self) return false;
+    if (self == target) return true;
+    if (depth >= 32) return true;
+    if (++visits > kMaxTraverseNodes) {
+      throw std::runtime_error("Maximum value traversal budget exceeded");
+    }
+    auto it = visited.find(self);
+    if (it != visited.end() && it->second >= depth) return false;
+    visited[self] = depth;
+    if (array_) {
+      for (const auto& item : *array_) {
+        if ((item.array_ || item.object_) && item.contains_container_impl(target, depth + 1, visits, visited)) return true;
+      }
+    } else if (object_) {
+      for (const auto& kv : *object_) {
+        if ((kv.second.array_ || kv.second.object_) && kv.second.contains_container_impl(target, depth + 1, visits, visited)) return true;
+      }
+    }
+    return false;
+  }
+  bool contains_container(const void* target, int depth = 0) const {
+    size_t visits = 0;
+    std::unordered_map<const void*, int> visited;
+    return contains_container_impl(target, depth, visits, visited);
   }
   void push_back(const Value& v) {
     if (!array_)
       throw std::runtime_error("Value is not an array: " + dump());
+    if (array_->size() >= kMaxArrayItems)
+      throw std::runtime_error("Array size exceeds maximum allowed size");
+    if ((v.array_ || v.object_) && v.contains_container(array_.get()))
+      throw std::runtime_error("Cyclic container reference is not allowed");
     array_->push_back(v);
   }
   Value pop(const Value& index) {
@@ -221,13 +365,9 @@ public:
         auto ret = array_->back();
         array_->pop_back();
         return ret;
-      } else if (!index.is_number_integer()) {
-        throw std::runtime_error("pop index must be an integer: " + index.dump());
       } else {
-        auto i = index.get<int>();
-        if (i < 0 || i >= static_cast<int>(array_->size()))
-          throw std::runtime_error("pop index out of range: " + index.dump());
-        auto it = array_->begin() + (i < 0 ? array_->size() + i : i);
+        const size_t idx = resolve_array_index(index, /* allow_negative= */ true, "pop");
+        auto it = array_->begin() + static_cast<std::ptrdiff_t>(idx);
         auto ret = *it;
         array_->erase(it);
         return ret;
@@ -245,13 +385,13 @@ public:
       throw std::runtime_error("Value is not an array or object: " + dump());
     }
   }
-  Value get(const Value& key) {
+  Value get(const Value& key) const {
     if (array_) {
       if (!key.is_number_integer()) {
         return Value();
       }
-      auto index = key.get<int>();
-      return array_->at(index < 0 ? array_->size() + index : index);
+      const size_t idx = resolve_array_index(key, /* allow_negative= */ true, "get");
+      return (*array_)[idx];
     } else if (object_) {
       if (!key.is_hashable()) throw std::runtime_error("Unhashable type: " + dump());
       auto it = object_->find(key.primitive_);
@@ -263,10 +403,23 @@ public:
   void set(const Value& key, const Value& value) {
     if (!object_) throw std::runtime_error("Value is not an object: " + dump());
     if (!key.is_hashable()) throw std::runtime_error("Unhashable type: " + dump());
+    if ((value.array_ || value.object_) && value.contains_container(object_.get()))
+      throw std::runtime_error("Cyclic container reference is not allowed");
     (*object_)[key.primitive_] = value;
   }
   Value call(const std::shared_ptr<Context> & context, ArgumentsValue & args) const {
     if (!callable_) throw std::runtime_error("Value is not callable: " + dump());
+    static thread_local int call_depth = 0;
+    struct CallDepthGuard {
+      int & d;
+      explicit CallDepthGuard(int & v) : d(v) {
+        if (++d > kMaxCallDepth) {
+          --d;
+          throw std::runtime_error("Callable recursion depth exceeded");
+        }
+      }
+      ~CallDepthGuard() { --d; }
+    } cdg(call_depth);
     return (*callable_)(context, args);
   }
 
@@ -276,6 +429,7 @@ public:
   bool is_null() const { return !object_ && !array_ && primitive_.is_null() && !callable_; }
   bool is_boolean() const { return primitive_.is_boolean(); }
   bool is_number_integer() const { return primitive_.is_number_integer(); }
+  bool is_number_unsigned() const { return primitive_.is_number_unsigned(); }
   bool is_number_float() const { return primitive_.is_number_float(); }
   bool is_number() const { return primitive_.is_number(); }
   bool is_string() const { return primitive_.is_string(); }
@@ -284,10 +438,34 @@ public:
   bool is_primitive() const { return !array_ && !object_ && !callable_; }
   bool is_hashable() const { return is_primitive(); }
 
+  bool try_get_i64(int64_t & out) const {
+    if (!is_primitive()) return false;
+    if (primitive_.is_number_unsigned()) {
+      const uint64_t u = primitive_.get<uint64_t>();
+      if (u > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) return false;
+      out = static_cast<int64_t>(u);
+      return true;
+    }
+    if (primitive_.is_number_integer()) {
+      out = primitive_.get<int64_t>();
+      return true;
+    }
+    return false;
+  }
+
+  int64_t require_i64(const char* what) const {
+    int64_t v = 0;
+    if (try_get_i64(v)) return v;
+    if (is_number_integer()) {
+      throw std::runtime_error(std::string(what) + " integer out of int64 range: " + dump());
+    }
+    throw std::runtime_error(std::string(what) + " must be an integer: " + dump());
+  }
+
   bool empty() const {
     if (is_null())
       throw std::runtime_error("Undefined value or reference");
-    if (is_string()) return primitive_.empty();
+    if (is_string()) return primitive_.get<std::string>().empty();
     if (is_array()) return array_->empty();
     if (is_object()) return object_->empty();
     return false;
@@ -297,12 +475,17 @@ public:
     if (is_null())
       throw std::runtime_error("Undefined value or reference");
     if (array_) {
-      for (auto& item : *array_) {
+      auto snapshot = *array_;
+      for (auto& item : snapshot) {
         callback(item);
       }
     } else if (object_) {
-      for (auto & item : *object_) {
-        Value key(item.first);
+      std::vector<Value> key_snapshot;
+      key_snapshot.reserve(object_->size());
+      for (const auto & item : *object_) {
+        key_snapshot.push_back(item.first);
+      }
+      for (auto & key : key_snapshot) {
         callback(key);
       }
     } else if (is_string()) {
@@ -321,16 +504,32 @@ public:
     if (is_number()) return get<double>() != 0;
     if (is_string()) return !get<std::string>().empty();
     if (is_array()) return !empty();
+    if (is_callable()) return true;
+    if (is_object()) return !empty();
     return true;
   }
 
   int64_t to_int() const {
     if (is_null()) return 0;
     if (is_boolean()) return get<bool>() ? 1 : 0;
-    if (is_number()) return static_cast<int64_t>(get<double>());
+    if (is_number_unsigned()) {
+      const uint64_t u = get<uint64_t>();
+      if (u > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+        throw std::runtime_error("Integer out of int64 range: " + dump());
+      }
+      return static_cast<int64_t>(u);
+    }
+    if (is_number_integer()) return get<int64_t>();
+    if (is_number_float()) {
+      const double d = std::trunc(get<double>());
+      if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+        throw std::runtime_error("Float out of int64 range: " + dump());
+      }
+      return static_cast<int64_t>(d);
+    }
     if (is_string()) {
       try {
-        return std::stol(get<std::string>());
+        return std::stoll(get<std::string>());
       } catch (const std::exception &) {
         return 0;
       }
@@ -338,45 +537,153 @@ public:
     return 0;
   }
 
+  static int compare_i64_double(int64_t i, double d) {
+    if (std::isnan(d)) return 2;
+    if (d < -9223372036854775808.0) return 1;
+    if (d >= 9223372036854775808.0) return -1;
+    const double df = std::floor(d);
+    const int64_t di = static_cast<int64_t>(df);
+    if (i < di) return -1;
+    if (i > di) return 1;
+    return (d > df) ? -1 : 0;
+  }
+  static int compare_u64_double(uint64_t u, double d) {
+    if (std::isnan(d)) return 2;
+    if (d < 0.0) return 1;
+    if (d >= 18446744073709551616.0) return -1;
+    const double df = std::floor(d);
+    const uint64_t du = static_cast<uint64_t>(df);
+    if (u < du) return -1;
+    if (u > du) return 1;
+    return (d > df) ? -1 : 0;
+  }
+  static int compare_numbers(const Value & a, const Value & b) {
+    if (a.is_number_float() || b.is_number_float()) {
+      if (a.is_number_float() && b.is_number_float()) {
+        const double da = a.get<double>(), db = b.get<double>();
+        if (std::isnan(da) || std::isnan(db)) return 2;
+        return (da < db) ? -1 : (da > db ? 1 : 0);
+      }
+      if (a.is_number_unsigned()) return compare_u64_double(a.get<uint64_t>(), b.get<double>());
+      if (b.is_number_unsigned()) {
+        const int c = compare_u64_double(b.get<uint64_t>(), a.get<double>());
+        return c == 2 ? 2 : -c;
+      }
+      if (a.is_number_integer()) return compare_i64_double(a.get<int64_t>(), b.get<double>());
+      const int c = compare_i64_double(b.get<int64_t>(), a.get<double>());
+      return c == 2 ? 2 : -c;
+    }
+    if (a.is_number_unsigned() && b.is_number_unsigned()) {
+      const uint64_t ua = a.get<uint64_t>(), ub = b.get<uint64_t>();
+      return (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+    }
+    if (a.is_number_unsigned()) {
+      const int64_t ib = b.get<int64_t>();
+      if (ib < 0) return 1;
+      const uint64_t ua = a.get<uint64_t>(), ub = static_cast<uint64_t>(ib);
+      return (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+    }
+    if (b.is_number_unsigned()) {
+      const int64_t ia = a.get<int64_t>();
+      if (ia < 0) return -1;
+      const uint64_t ua = static_cast<uint64_t>(ia), ub = b.get<uint64_t>();
+      return (ua < ub) ? -1 : (ua > ub ? 1 : 0);
+    }
+    const int64_t ia = a.get<int64_t>(), ib = b.get<int64_t>();
+    return (ia < ib) ? -1 : (ia > ib ? 1 : 0);
+  }
+
   bool operator<(const Value & other) const {
-    if (is_null())
+    if (is_null() || other.is_null())
       throw std::runtime_error("Undefined value or reference");
-    if (is_number() && other.is_number()) return get<double>() < other.get<double>();
+    if (is_number() && other.is_number()) return compare_numbers(*this, other) == -1;
     if (is_string() && other.is_string()) return get<std::string>() < other.get<std::string>();
     throw std::runtime_error("Cannot compare values: " + dump() + " < " + other.dump());
   }
-  bool operator>=(const Value & other) const { return !(*this < other); }
+  bool operator>=(const Value & other) const {
+    if (is_null() || other.is_null())
+      throw std::runtime_error("Undefined value or reference");
+    if (is_number() && other.is_number()) {
+      const int c = compare_numbers(*this, other);
+      return c == 0 || c == 1;
+    }
+    if (is_string() && other.is_string()) return get<std::string>() >= other.get<std::string>();
+    throw std::runtime_error("Cannot compare values: " + dump() + " >= " + other.dump());
+  }
 
   bool operator>(const Value & other) const {
-    if (is_null())
+    if (is_null() || other.is_null())
       throw std::runtime_error("Undefined value or reference");
-    if (is_number() && other.is_number()) return get<double>() > other.get<double>();
+    if (is_number() && other.is_number()) return compare_numbers(*this, other) == 1;
     if (is_string() && other.is_string()) return get<std::string>() > other.get<std::string>();
     throw std::runtime_error("Cannot compare values: " + dump() + " > " + other.dump());
   }
-  bool operator<=(const Value & other) const { return !(*this > other); }
+  bool operator<=(const Value & other) const {
+    if (is_null() || other.is_null())
+      throw std::runtime_error("Undefined value or reference");
+    if (is_number() && other.is_number()) {
+      const int c = compare_numbers(*this, other);
+      return c == -1 || c == 0;
+    }
+    if (is_string() && other.is_string()) return get<std::string>() <= other.get<std::string>();
+    throw std::runtime_error("Cannot compare values: " + dump() + " <= " + other.dump());
+  }
 
-  bool operator==(const Value & other) const {
+  struct PtrPairHash {
+    size_t operator()(const std::pair<const void*, const void*>& p) const noexcept {
+      const size_t h1 = std::hash<const void*>{}(p.first);
+      const size_t h2 = std::hash<const void*>{}(p.second);
+      return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+  };
+  bool equals_depth_impl(const Value & other, int depth, size_t & visits,
+                         std::unordered_set<std::pair<const void*, const void*>, PtrPairHash> & eq_pairs) const {
+    constexpr int kMaxCompareDepth = 32;
+    if (depth > kMaxCompareDepth) {
+      throw std::runtime_error("Maximum value nesting depth exceeded");
+    }
+    if (++visits > kMaxTraverseNodes) {
+      throw std::runtime_error("Maximum value traversal budget exceeded");
+    }
     if (callable_ || other.callable_) {
       if (callable_.get() != other.callable_.get()) return false;
     }
     if (array_) {
       if (!other.array_) return false;
+      if (array_.get() == other.array_.get()) return true;
       if (array_->size() != other.array_->size()) return false;
+      const std::pair<const void*, const void*> key{array_.get(), other.array_.get()};
+      if (eq_pairs.find(key) != eq_pairs.end()) return true;
       for (size_t i = 0; i < array_->size(); ++i) {
-        if (!(*array_)[i].to_bool() || !(*other.array_)[i].to_bool() || (*array_)[i] != (*other.array_)[i]) return false;
+        if (!(*array_)[i].equals_depth_impl((*other.array_)[i], depth + 1, visits, eq_pairs)) return false;
       }
+      eq_pairs.insert(key);
       return true;
     } else if (object_) {
       if (!other.object_) return false;
+      if (object_.get() == other.object_.get()) return true;
       if (object_->size() != other.object_->size()) return false;
+      const std::pair<const void*, const void*> key{object_.get(), other.object_.get()};
+      if (eq_pairs.find(key) != eq_pairs.end()) return true;
       for (const auto& item : *object_) {
-        if (!item.second.to_bool() || !other.object_->count(item.first) || item.second != other.object_->at(item.first)) return false;
+        auto it = other.object_->find(item.first);
+        if (it == other.object_->end() || !item.second.equals_depth_impl(it->second, depth + 1, visits, eq_pairs)) return false;
       }
+      eq_pairs.insert(key);
       return true;
     } else {
+      if (other.array_ || other.object_) return false;
+      if (is_number() && other.is_number()) return compare_numbers(*this, other) == 0;
       return primitive_ == other.primitive_;
     }
+  }
+  bool equals_depth(const Value & other, int depth) const {
+    size_t visits = 0;
+    std::unordered_set<std::pair<const void*, const void*>, PtrPairHash> eq_pairs;
+    return equals_depth_impl(other, depth, visits, eq_pairs);
+  }
+  bool operator==(const Value & other) const {
+    return equals_depth(other, 0);
   }
   bool operator!=(const Value & other) const { return !(*this == other); }
 
@@ -394,8 +701,10 @@ public:
     if (is_null())
       throw std::runtime_error("Undefined value or reference");
     if (array_) {
+      size_t visits = 0;
+      std::unordered_set<std::pair<const void*, const void*>, PtrPairHash> eq_pairs;
       for (const auto& item : *array_) {
-        if (item.to_bool() && item == value) return true;
+        if (item.equals_depth_impl(value, 0, visits, eq_pairs)) return true;
       }
       return false;
     } else if (object_) {
@@ -418,7 +727,10 @@ public:
   }
   Value& at(const Value & index) {
     if (!index.is_hashable()) throw std::runtime_error("Unhashable type: " + dump());
-    if (is_array()) return array_->at(index.get<int>());
+    if (is_array()) {
+      const size_t idx = resolve_array_index(index, /* allow_negative= */ false, "at");
+      return (*array_)[idx];
+    }
     if (is_object()) return object_->at(index.primitive_);
     throw std::runtime_error("Value is not an array or object: " + dump());
   }
@@ -452,13 +764,23 @@ public:
   }
 
   Value operator-() const {
-      if (is_number_integer())
-        return -get<int64_t>();
-      else
-        return -get<double>();
+      if (is_number_unsigned()) {
+        const uint64_t u = get<uint64_t>();
+        constexpr uint64_t kNegMinMag = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) + 1ULL;
+        if (u == kNegMinMag) return (std::numeric_limits<int64_t>::min)();
+        if (u > kNegMinMag) throw std::runtime_error("Integer negation overflow: " + dump());
+        return -static_cast<int64_t>(u);
+      }
+      if (is_number_integer()) {
+        const int64_t a = get<int64_t>();
+        if (a == (std::numeric_limits<int64_t>::min)()) throw std::runtime_error("Integer negation overflow: " + dump());
+        return -a;
+      }
+      return -get<double>();
   }
   std::string to_str() const {
     if (is_string()) return get<std::string>();
+    if (is_number_unsigned()) return std::to_string(get<uint64_t>());
     if (is_number_integer()) return std::to_string(get<int64_t>());
     if (is_number_float()) return std::to_string(get<double>());
     if (is_boolean()) return get<bool>() ? "True" : "False";
@@ -467,45 +789,167 @@ public:
   }
   Value operator+(const Value& rhs) const {
       if (is_string() || rhs.is_string()) {
-        return to_str() + rhs.to_str();
-      } else if (is_number_integer() && rhs.is_number_integer()) {
-        return get<int64_t>() + rhs.get<int64_t>();
+        const std::string ls = to_str();
+        const std::string rs = rhs.to_str();
+        if (ls.size() > kMaxStringBytes || rs.size() > kMaxStringBytes - ls.size()) {
+          throw std::runtime_error("String concatenation exceeds maximum allowed size");
+        }
+        return ls + rs;
       } else if (is_array() && rhs.is_array()) {
+        if (array_->size() > kMaxArrayItems || rhs.array_->size() > kMaxArrayItems - array_->size()) {
+          throw std::runtime_error("Array concatenation exceeds maximum allowed size");
+        }
         auto res = Value::array();
-        for (const auto& item : *array_) res.push_back(item);
-        for (const auto& item : *rhs.array_) res.push_back(item);
+        res.array_->reserve(array_->size() + rhs.array_->size());
+        for (const auto& item : *array_) res.array_->push_back(item);
+        for (const auto& item : *rhs.array_) res.array_->push_back(item);
         return res;
       } else {
+        int64_t a = 0, b = 0;
+        if (try_get_i64(a) && rhs.try_get_i64(b)) {
+          if ((b > 0 && a > (std::numeric_limits<int64_t>::max)() - b) ||
+              (b < 0 && a < (std::numeric_limits<int64_t>::min)() - b)) {
+            return static_cast<double>(a) + static_cast<double>(b);
+          }
+          return a + b;
+        }
         return get<double>() + rhs.get<double>();
       }
   }
   Value operator-(const Value& rhs) const {
-      if (is_number_integer() && rhs.is_number_integer())
-        return get<int64_t>() - rhs.get<int64_t>();
-      else
-        return get<double>() - rhs.get<double>();
+      int64_t a = 0, b = 0;
+      if (try_get_i64(a) && rhs.try_get_i64(b)) {
+        if ((b < 0 && a > (std::numeric_limits<int64_t>::max)() + b) ||
+            (b > 0 && a < (std::numeric_limits<int64_t>::min)() + b)) {
+          return static_cast<double>(a) - static_cast<double>(b);
+        }
+        return a - b;
+      }
+      return get<double>() - rhs.get<double>();
   }
   Value operator*(const Value& rhs) const {
       if (is_string() && rhs.is_number_integer()) {
-        std::ostringstream out;
-        for (int64_t i = 0, n = rhs.get<int64_t>(); i < n; ++i) {
-          out << to_str();
+        const std::string s = to_str();
+        uint64_t un = 0;
+        if (rhs.is_number_unsigned()) {
+          un = rhs.get<uint64_t>();
+          if (un == 0 || s.empty()) return std::string();
+        } else {
+          const int64_t n = rhs.get<int64_t>();
+          if (n <= 0 || s.empty()) return std::string();
+          un = static_cast<uint64_t>(n);
         }
-        return out.str();
-      }
-      else if (is_number_integer() && rhs.is_number_integer())
-        return get<int64_t>() * rhs.get<int64_t>();
-      else
+        constexpr size_t kMaxRepeatBytes = 16u * 1024u * 1024u;
+        if (un > kMaxRepeatBytes / s.size()) {
+          throw std::runtime_error("String repetition exceeds maximum allowed size");
+        }
+        std::string out;
+        out.reserve(s.size() * static_cast<size_t>(un));
+        for (uint64_t i = 0; i < un; ++i) {
+          out += s;
+        }
+        return out;
+      } else {
+        int64_t a = 0, b = 0;
+        if (try_get_i64(a) && rhs.try_get_i64(b)) {
+          if (a != 0 && b != 0) {
+            const bool same_sign = (a > 0) == (b > 0);
+            const uint64_t ua = a < 0 ? (static_cast<uint64_t>(-(a + 1)) + 1ULL) : static_cast<uint64_t>(a);
+            const uint64_t ub = b < 0 ? (static_cast<uint64_t>(-(b + 1)) + 1ULL) : static_cast<uint64_t>(b);
+            const uint64_t lim = same_sign
+                                     ? static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())
+                                     : (static_cast<uint64_t>((std::numeric_limits<int64_t>::max)()) + 1ULL);
+            if (ua > lim / ub) {
+              return static_cast<double>(a) * static_cast<double>(b);
+            }
+            if (!same_sign && ua * ub == lim) return (std::numeric_limits<int64_t>::min)();
+          }
+          return a * b;
+        }
         return get<double>() * rhs.get<double>();
+      }
   }
   Value operator/(const Value& rhs) const {
-      if (is_number_integer() && rhs.is_number_integer())
-        return get<int64_t>() / rhs.get<int64_t>();
-      else
-        return get<double>() / rhs.get<double>();
+      int64_t a = 0, b = 0;
+      if (try_get_i64(a) && rhs.try_get_i64(b)) {
+        if (b == 0) throw std::runtime_error("Division by zero");
+        if (a == (std::numeric_limits<int64_t>::min)() && b == -1) throw std::runtime_error("Integer division overflow");
+        return a / b;
+      } else {
+        const double db = rhs.get<double>();
+        if (db == 0.0) throw std::runtime_error("Division by zero");
+        return get<double>() / db;
+      }
   }
   Value operator%(const Value& rhs) const {
-    return get<int64_t>() % rhs.get<int64_t>();
+    const int64_t a = require_i64("Modulo operand");
+    const int64_t b = rhs.require_i64("Modulo operand");
+    if (b == 0) throw std::runtime_error("Modulo by zero");
+    if (a == (std::numeric_limits<int64_t>::min)() && b == -1) return int64_t{0};
+    return a % b;
+  }
+  json to_json_depth_impl(int depth, size_t & nodes, size_t & bytes) const {
+    constexpr int kMaxJsonDepth = 32;
+    if (depth > kMaxJsonDepth) {
+      throw std::runtime_error("Maximum value nesting depth exceeded");
+    }
+    if (++nodes > kMaxTraverseNodes) {
+      throw std::runtime_error("Value serialization exceeds maximum allowed size");
+    }
+    if (is_primitive()) {
+      if (primitive_.is_string()) {
+        const size_t n = primitive_.get_ref<const std::string&>().size();
+        if (n > kMaxStringBytes || bytes > kMaxStringBytes - n) {
+          throw std::runtime_error("Value serialization exceeds maximum allowed size");
+        }
+        bytes += n;
+      }
+      return primitive_;
+    }
+    if (is_null()) return json();
+    if (array_) {
+      if (array_->size() > kMaxTraverseNodes - nodes) {
+        throw std::runtime_error("Value serialization exceeds maximum allowed size");
+      }
+      std::vector<json> res;
+      res.reserve(array_->size());
+      for (const auto& item : *array_) {
+        res.push_back(item.to_json_depth_impl(depth + 1, nodes, bytes));
+      }
+      return res;
+    }
+    if (object_) {
+      json res = json::object();
+      for (const auto& [key, value] : *object_) {
+        if (key.is_string()) {
+          const auto& ks = key.get_ref<const std::string&>();
+          if (ks.size() > kMaxStringBytes || bytes > kMaxStringBytes - ks.size()) {
+            throw std::runtime_error("Value serialization exceeds maximum allowed size");
+          }
+          bytes += ks.size();
+          res[ks] = value.to_json_depth_impl(depth + 1, nodes, bytes);
+        } else if (key.is_primitive()) {
+          const std::string kd = key.dump();
+          if (kd.size() > kMaxStringBytes || bytes > kMaxStringBytes - kd.size()) {
+            throw std::runtime_error("Value serialization exceeds maximum allowed size");
+          }
+          bytes += kd.size();
+          res[kd] = value.to_json_depth_impl(depth + 1, nodes, bytes);
+        } else {
+          throw std::runtime_error("Invalid key type for conversion to JSON: " + key.dump());
+        }
+      }
+      if (is_callable()) {
+        res["__callable__"] = true;
+      }
+      return res;
+    }
+    throw std::runtime_error("get<json> not defined for this value type: " + dump());
+  }
+  json to_json_depth(int depth) const {
+    size_t nodes = 0;
+    size_t bytes = 0;
+    return to_json_depth_impl(depth, nodes, bytes);
   }
 };
 
@@ -542,32 +986,7 @@ struct ArgumentsValue {
 
 template <>
 inline json Value::get<json>() const {
-  if (is_primitive()) return primitive_;
-  if (is_null()) return json();
-  if (array_) {
-    std::vector<json> res;
-    for (const auto& item : *array_) {
-      res.push_back(item.get<json>());
-    }
-    return res;
-  }
-  if (object_) {
-    json res = json::object();
-    for (const auto& [key, value] : *object_) {
-      if (key.is_string()) {
-        res[key.get<std::string>()] = value.get<json>();
-      } else if (key.is_primitive()) {
-        res[key.dump()] = value.get<json>();
-      } else {
-        throw std::runtime_error("Invalid key type for conversion to JSON: " + key.dump());
-      }
-    }
-    if (is_callable()) {
-      res["__callable__"] = true;
-    }
-    return res;
-  }
-  throw std::runtime_error("get<json> not defined for this value type: " + dump());
+  return to_json_depth(0);
 }
 
 } // namespace minja
@@ -578,6 +997,27 @@ namespace std {
     size_t operator()(const minja::Value & v) const {
       if (!v.is_hashable())
         throw std::runtime_error("Unsupported type for hashing: " + v.dump());
+      if (v.is_number()) {
+        if (v.is_number_unsigned()) {
+          return std::hash<uint64_t>()(v.get<uint64_t>()) ^ static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+        }
+        if (v.is_number_integer()) {
+          const int64_t i = v.get<int64_t>();
+          if (i >= 0) return std::hash<uint64_t>()(static_cast<uint64_t>(i)) ^ static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+          return std::hash<int64_t>()(i) ^ static_cast<size_t>(0xbf58476d1ce4e5b9ULL);
+        }
+        const double d = v.get<double>();
+        if (std::isfinite(d) && std::trunc(d) == d) {
+          if (d == 0.0) return std::hash<uint64_t>()(0ULL) ^ static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+          if (d > 0.0 && d < 18446744073709551616.0) {
+            return std::hash<uint64_t>()(static_cast<uint64_t>(d)) ^ static_cast<size_t>(0x9e3779b97f4a7c15ULL);
+          }
+          if (d < 0.0 && d >= -9223372036854775808.0) {
+            return std::hash<int64_t>()(static_cast<int64_t>(d)) ^ static_cast<size_t>(0xbf58476d1ce4e5b9ULL);
+          }
+        }
+        return std::hash<double>()(d) ^ static_cast<size_t>(0x94d049bb133111ebULL);
+      }
       return std::hash<json>()(v.get<json>());
     }
   };
@@ -586,27 +1026,41 @@ namespace std {
 namespace minja {
 
 static std::string error_location_suffix(const std::string & source, size_t pos) {
-  auto get_line = [&](size_t line) {
-    auto start = source.begin();
-    for (size_t i = 1; i < line; ++i) {
-      start = std::find(start, source.end(), '\n') + 1;
-    }
-    auto end = std::find(start, source.end(), '\n');
-    return std::string(start, end);
-  };
-  auto start = source.begin();
-  auto end = source.end();
-  auto it = start + pos;
-  auto line = std::count(start, it, '\n') + 1;
-  auto max_line = std::count(start, end, '\n') + 1;
-  auto col = pos - std::string(start, it).rfind('\n');
+  static constexpr size_t kMaxLineSnippet = 256u;
+  if (pos > source.size()) pos = source.size();
+  const size_t prev_nl = pos > 0 ? source.rfind('\n', pos - 1) : std::string::npos;
+  const size_t line_start = (prev_nl == std::string::npos) ? 0u : (prev_nl + 1u);
+  size_t line_end = source.find('\n', line_start);
+  if (line_end == std::string::npos) line_end = source.size();
+  const size_t line = static_cast<size_t>(std::count(source.begin(), source.begin() + static_cast<std::ptrdiff_t>(pos), '\n')) + 1u;
+  const size_t col = (pos - line_start) + 1u;
+
+  const size_t focus = pos - line_start;
+  size_t win_start = 0u;
+  if (focus > kMaxLineSnippet / 2u) {
+    win_start = focus - kMaxLineSnippet / 2u;
+  }
+  const size_t line_len = line_end - line_start;
+  const size_t win_len = (std::min)(kMaxLineSnippet, line_len > win_start ? (line_len - win_start) : 0u);
+  const size_t caret_col = focus >= win_start ? (std::min)(focus - win_start, kMaxLineSnippet) : 0u;
+
   std::ostringstream out;
   out << " at row " << line << ", column " << col << ":\n";
-  if (line > 1) out << get_line(line - 1) << "\n";
-  out << get_line(line) << "\n";
-  out << std::string(col - 1, ' ') << "^\n";
-  if (line < max_line) out << get_line(line + 1) << "\n";
-
+  if (line > 1 && prev_nl != std::string::npos) {
+    const size_t prev2_nl = prev_nl > 0 ? source.rfind('\n', prev_nl - 1) : std::string::npos;
+    const size_t p_start = (prev2_nl == std::string::npos) ? 0u : (prev2_nl + 1u);
+    const size_t p_len = (std::min)(kMaxLineSnippet, prev_nl - p_start);
+    out << source.substr(p_start, p_len) << "\n";
+  }
+  out << source.substr(line_start + win_start, win_len) << "\n";
+  out << std::string(caret_col, ' ') << "^\n";
+  if (line_end < source.size()) {
+    const size_t n_start = line_end + 1u;
+    size_t n_end = source.find('\n', n_start);
+    if (n_end == std::string::npos) n_end = source.size();
+    const size_t n_len = (std::min)(kMaxLineSnippet, n_end - n_start);
+    out << source.substr(n_start, n_len) << "\n";
+  }
   return out.str();
 }
 
@@ -659,15 +1113,42 @@ public:
 
     Location location;
 
-    Expression(const Location & location) : location(location) {}
+    static constexpr int kMaxAstDepth = 48;
+    static constexpr int kMaxEvalDepth = 128;
+    int ast_depth = 1;
+
+    static int depth_of(const std::shared_ptr<Expression> & e) noexcept {
+        return e ? e->ast_depth : 0;
+    }
+    static int check_ast_depth(int d) {
+        if (d > kMaxAstDepth) {
+            throw std::runtime_error("Template nesting depth exceeded");
+        }
+        return d;
+    }
+
+    Expression(const Location & location, int depth = 1) : location(location), ast_depth(check_ast_depth(depth)) {}
     virtual ~Expression() = default;
 
     Value evaluate(const std::shared_ptr<Context> & context) const {
+        static thread_local int eval_depth = 0;
+        struct EvalDepthGuard {
+            int & d;
+            explicit EvalDepthGuard(int & v) : d(v) {
+                if (++d > kMaxEvalDepth) {
+                    --d;
+                    throw std::runtime_error("Template evaluation depth exceeded");
+                }
+            }
+            ~EvalDepthGuard() { --d; }
+        } edg(eval_depth);
         try {
             return do_evaluate(context);
         } catch (const std::exception & e) {
+            std::string msg(e.what());
+            if (msg.size() >= 8192u) throw;
             std::ostringstream out;
-            out << e.what();
+            out << msg;
             if (location.source) out << error_location_suffix(*location.source, location.pos);
             throw std::runtime_error(out.str());
         }
@@ -852,22 +1333,41 @@ protected:
     virtual void do_render(std::ostringstream & out, const std::shared_ptr<Context> & context) const = 0;
 
 public:
+    static constexpr int kMaxRenderDepth = 128;
     TemplateNode(const Location & location) : location_(location) {}
     void render(std::ostringstream & out, const std::shared_ptr<Context> & context) const {
+        static thread_local int render_depth = 0;
+        struct RenderDepthGuard {
+            int & d;
+            explicit RenderDepthGuard(int & v) : d(v) {
+                if (++d > kMaxRenderDepth) {
+                    --d;
+                    throw std::runtime_error("Template render depth exceeded");
+                }
+            }
+            ~RenderDepthGuard() { --d; }
+        } rdg(render_depth);
         try {
             do_render(out, context);
-        } catch (const LoopControlException & e) {
-            // TODO: make stack creation lazy. Only needed if it was thrown outside of a loop.
-            std::ostringstream err;
-            err << e.what();
-            if (location_.source) err << error_location_suffix(*location_.source, location_.pos);
-            throw LoopControlException(err.str(), e.control_type);
+        } catch (const LoopControlException &) {
+            throw;
         } catch (const std::exception & e) {
+            std::string msg(e.what());
+            if (msg.size() >= 8192u) throw;
             std::ostringstream err;
-            err << e.what();
+            err << msg;
             if (location_.source) err << error_location_suffix(*location_.source, location_.pos);
             throw std::runtime_error(err.str());
         }
+    }
+    static constexpr size_t kMaxRenderBytes = 32u * 1024u * 1024u;
+    static void append_bounded(std::ostringstream & out, const std::string & chunk) {
+      const auto pos = out.tellp();
+      const size_t cur = (pos > 0) ? static_cast<size_t>(pos) : 0u;
+      if (chunk.size() > kMaxRenderBytes || cur > kMaxRenderBytes - chunk.size()) {
+        throw std::runtime_error("Template rendered output exceeds maximum allowed size");
+      }
+      out << chunk;
     }
     const Location & location() const { return location_; }
     virtual ~TemplateNode() = default;
@@ -893,7 +1393,7 @@ class TextNode : public TemplateNode {
 public:
     TextNode(const Location & loc, const std::string& t) : TemplateNode(loc), text(t) {}
     void do_render(std::ostringstream & out, const std::shared_ptr<Context> &) const override {
-      out << text;
+      append_bounded(out, text);
     }
 };
 
@@ -905,11 +1405,11 @@ public:
       if (!expr) throw std::runtime_error("ExpressionNode.expr is null");
       auto result = expr->evaluate(context);
       if (result.is_string()) {
-          out << result.get<std::string>();
+          append_bounded(out, result.get<std::string>());
       } else if (result.is_boolean()) {
-          out << (result.get<bool>() ? "True" : "False");
+          append_bounded(out, result.get<bool>() ? "True" : "False");
       } else if (!result.is_null()) {
-          out << result.dump();
+          append_bounded(out, result.dump());
       }
   }
 };
@@ -963,13 +1463,26 @@ public:
       auto iterable_value = iterable->evaluate(context);
       Value::CallableType loop_function;
 
+      auto alive = std::make_shared<bool>(true);
+      struct AliveGuard {
+        std::shared_ptr<bool> flag;
+        ~AliveGuard() { *flag = false; }
+      } alive_guard{alive};
+
+      static thread_local int loop_depth = 0;
+      static constexpr int kMaxLoopDepth = 32;
       std::function<void(Value&)> visit = [&](Value& iter) {
+          if (++loop_depth > kMaxLoopDepth) {
+            --loop_depth;
+            throw std::runtime_error("For loop recursion depth exceeded");
+          }
+          struct DepthPop { int & d; ~DepthPop() { --d; } } dp{loop_depth};
           auto filtered_items = Value::array();
           if (!iter.is_null()) {
-            if (!iterable_value.is_iterable()) {
-              throw std::runtime_error("For loop iterable must be iterable: " + iterable_value.dump());
+            if (!iter.is_iterable()) {
+              throw std::runtime_error("For loop iterable must be iterable: " + iter.dump());
             }
-            iterable_value.for_each([&](Value & item) {
+            iter.for_each([&](Value & item) {
                 destructuring_assign(var_names, context, item);
                 if (!condition || condition->evaluate(context).to_bool()) {
                   filtered_items.push_back(item);
@@ -984,13 +1497,14 @@ public:
               auto loop = recursive ? Value::callable(loop_function) : Value::object();
               loop.set("length", (int64_t) filtered_items.size());
 
-              size_t cycle_index = 0;
-              loop.set("cycle", Value::callable([&](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+              auto cycle_index = std::make_shared<size_t>(0);
+              loop.set("cycle", Value::callable([cycle_index](const std::shared_ptr<Context> &, ArgumentsValue & args) {
                   if (args.args.empty() || !args.kwargs.empty()) {
                       throw std::runtime_error("cycle() expects at least 1 positional argument and no named arg");
                   }
-                  auto item = args.args[cycle_index];
-                  cycle_index = (cycle_index + 1) % args.args.size();
+                  const size_t idx = *cycle_index % args.args.size();
+                  auto item = args.args[idx];
+                  *cycle_index = (idx + 1) % args.args.size();
                   return item;
               }));
               auto loop_context = Context::make(Value::object(), context);
@@ -1018,7 +1532,10 @@ public:
       };
 
       if (recursive) {
-        loop_function = [&](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+        loop_function = [alive, &visit](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+            if (!*alive) {
+                throw std::runtime_error("loop() cannot be called after its for loop has ended");
+            }
             if (args.args.size() != 1 || !args.kwargs.empty() || !args.args[0].is_array()) {
                 throw std::runtime_error("loop() expects exactly 1 positional iterable argument");
             }
@@ -1050,8 +1567,17 @@ public:
     void do_render(std::ostringstream &, const std::shared_ptr<Context> & macro_context) const override {
         if (!name) throw std::runtime_error("MacroNode.name is null");
         if (!body) throw std::runtime_error("MacroNode.body is null");
-        auto callable = Value::callable([&](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
-            auto call_context = macro_context;
+        std::weak_ptr<Context> weak_macro_ctx = macro_context;
+        auto callable = Value::callable([this, weak_macro_ctx](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
+            static thread_local int macro_depth = 0;
+            static constexpr int kMaxMacroDepth = 24;
+            if (++macro_depth > kMaxMacroDepth) {
+                --macro_depth;
+                throw std::runtime_error("Macro recursion depth exceeded");
+            }
+            struct DepthPop { int & d; ~DepthPop() { --d; } } dp{macro_depth};
+            auto parent_ctx = weak_macro_ctx.lock();
+            auto call_context = Context::make(Value::object(), parent_ctx ? parent_ctx : context);
             std::vector<bool> param_set(params.size(), false);
             for (size_t i = 0, n = args.args.size(); i < n; i++) {
                 auto & arg = args.args[i];
@@ -1074,7 +1600,11 @@ public:
                     call_context->set(params[i].first, val);
                 }
             }
-            return body->render(call_context);
+            std::string rendered = body->render(call_context);
+            if (rendered.size() > Value::kMaxStringBytes) {
+                throw std::runtime_error("Macro rendered output exceeds maximum allowed size");
+            }
+            return rendered;
         });
         macro_context->set(name->get_name(), callable);
     }
@@ -1096,10 +1626,13 @@ public:
             throw std::runtime_error("Filter must be a callable: " + filter_value.dump());
         }
         std::string rendered_body = body->render(context);
+        if (rendered_body.size() > Value::kMaxStringBytes) {
+            throw std::runtime_error("Filter block body exceeds maximum allowed size");
+        }
 
-        ArgumentsValue filter_args = {{Value(rendered_body)}, {}};
+        ArgumentsValue filter_args = {{Value(std::move(rendered_body))}, {}};
         auto result = filter_value.call(context, filter_args);
-        out << result.to_str();
+        append_bounded(out, result.to_str());
     }
 };
 
@@ -1135,7 +1668,11 @@ public:
         : TemplateNode(loc), name(name), template_value(std::move(tv)) {}
     void do_render(std::ostringstream &, const std::shared_ptr<Context> & context) const override {
       if (!template_value) throw std::runtime_error("SetTemplateNode.template_value is null");
-      Value value { template_value->render(context) };
+      std::string rendered = template_value->render(context);
+      if (rendered.size() > Value::kMaxStringBytes) {
+        throw std::runtime_error("Set block output exceeds maximum allowed size");
+      }
+      Value value { std::move(rendered) };
       context->set(name, value);
     }
 };
@@ -1146,7 +1683,8 @@ class IfExpr : public Expression {
     std::shared_ptr<Expression> else_expr;
 public:
     IfExpr(const Location & loc, std::shared_ptr<Expression> && c, std::shared_ptr<Expression> && t, std::shared_ptr<Expression> && e)
-        : Expression(loc), condition(std::move(c)), then_expr(std::move(t)), else_expr(std::move(e)) {}
+        : Expression(loc, 1 + (std::max)({depth_of(c), depth_of(t), depth_of(e)})),
+          condition(std::move(c)), then_expr(std::move(t)), else_expr(std::move(e)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
       if (!condition) throw std::runtime_error("IfExpr.condition is null");
       if (!then_expr) throw std::runtime_error("IfExpr.then_expr is null");
@@ -1170,9 +1708,14 @@ public:
 
 class ArrayExpr : public Expression {
     std::vector<std::shared_ptr<Expression>> elements;
+    static int max_elem_depth(const std::vector<std::shared_ptr<Expression>> & es) noexcept {
+        int d = 0;
+        for (const auto & e : es) d = (std::max)(d, depth_of(e));
+        return d;
+    }
 public:
     ArrayExpr(const Location & loc, std::vector<std::shared_ptr<Expression>> && e)
-      : Expression(loc), elements(std::move(e)) {}
+      : Expression(loc, 1 + max_elem_depth(e)), elements(std::move(e)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         auto result = Value::array();
         for (const auto& e : elements) {
@@ -1185,9 +1728,14 @@ public:
 
 class DictExpr : public Expression {
     std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> elements;
+    static int max_kv_depth(const std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> & es) noexcept {
+        int d = 0;
+        for (const auto & kv : es) d = (std::max)({d, depth_of(kv.first), depth_of(kv.second)});
+        return d;
+    }
 public:
     DictExpr(const Location & loc, std::vector<std::pair<std::shared_ptr<Expression>, std::shared_ptr<Expression>>> && e)
-      : Expression(loc), elements(std::move(e)) {}
+      : Expression(loc, 1 + max_kv_depth(e)), elements(std::move(e)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         auto result = Value::object();
         for (const auto& [key, value] : elements) {
@@ -1203,7 +1751,8 @@ class SliceExpr : public Expression {
 public:
     std::shared_ptr<Expression> start, end, step;
     SliceExpr(const Location & loc, std::shared_ptr<Expression> && s, std::shared_ptr<Expression> && e, std::shared_ptr<Expression> && st = nullptr)
-      : Expression(loc), start(std::move(s)), end(std::move(e)), step(std::move(st)) {}
+      : Expression(loc, 1 + (std::max)({depth_of(s), depth_of(e), depth_of(st)})),
+        start(std::move(s)), end(std::move(e)), step(std::move(st)) {}
     Value do_evaluate(const std::shared_ptr<Context> &) const override {
         throw std::runtime_error("SliceExpr not implemented");
     }
@@ -1214,42 +1763,72 @@ class SubscriptExpr : public Expression {
     std::shared_ptr<Expression> index;
 public:
     SubscriptExpr(const Location & loc, std::shared_ptr<Expression> && b, std::shared_ptr<Expression> && i)
-        : Expression(loc), base(std::move(b)), index(std::move(i)) {}
+        : Expression(loc, 1 + (std::max)(depth_of(b), depth_of(i))), base(std::move(b)), index(std::move(i)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         if (!base) throw std::runtime_error("SubscriptExpr.base is null");
         if (!index) throw std::runtime_error("SubscriptExpr.index is null");
         auto target_value = base->evaluate(context);
         if (auto slice = dynamic_cast<SliceExpr*>(index.get())) {
-          auto len = target_value.size();
-          auto wrap = [len](int64_t i) -> int64_t {
-            if (i < 0) {
-              return i + len;
+          const int64_t ilen = static_cast<int64_t>(target_value.size());
+          auto read_slice_i64 = [](const Value& v, const char* what) -> int64_t {
+            if (!v.is_number_integer()) {
+              throw std::runtime_error(std::string("slice ") + what + " must be an integer: " + v.dump());
             }
-            return i;
+            if (v.is_number_unsigned()) {
+              const uint64_t u = v.get<uint64_t>();
+              const uint64_t kMax = static_cast<uint64_t>((std::numeric_limits<int64_t>::max)());
+              return u > kMax ? (std::numeric_limits<int64_t>::max)() : static_cast<int64_t>(u);
+            }
+            return v.get<int64_t>();
           };
-          int64_t step = slice->step ? slice->step->evaluate(context).get<int64_t>() : 1;
+          int64_t step = slice->step ? read_slice_i64(slice->step->evaluate(context), "step") : 1;
           if (!step) {
             throw std::runtime_error("slice step cannot be zero");
           }
-          int64_t start = slice->start ? wrap(slice->start->evaluate(context).get<int64_t>()) : (step < 0 ? len - 1 : 0);
-          int64_t end = slice->end ? wrap(slice->end->evaluate(context).get<int64_t>()) : (step < 0 ? -1 : len);
+          auto clamp_bound = [ilen, step](int64_t i) -> int64_t {
+            if (i < 0) i += ilen;
+            if (step > 0) {
+              if (i < 0) i = 0;
+              if (i > ilen) i = ilen;
+            } else {
+              if (i < -1) i = -1;
+              if (i >= ilen) i = ilen - 1;
+            }
+            return i;
+          };
+          int64_t start = slice->start ? clamp_bound(read_slice_i64(slice->start->evaluate(context), "start")) : (step < 0 ? ilen - 1 : 0);
+          int64_t end = slice->end ? clamp_bound(read_slice_i64(slice->end->evaluate(context), "end")) : (step < 0 ? -1 : ilen);
           if (target_value.is_string()) {
             std::string s = target_value.get<std::string>();
 
             std::string result;
-            if (start < end && step == 1) {
-              result = s.substr(start, end - start);
+            if (step == 1 && start < end) {
+              result = s.substr(static_cast<size_t>(start), static_cast<size_t>(end - start));
             } else {
-              for (int64_t i = start; step > 0 ? i < end : i > end; i += step) {
-                result += s[i];
+              for (int64_t i = start; step > 0 ? i < end : i > end; ) {
+                result += s[static_cast<size_t>(i)];
+                if (step > 0) {
+                  if (static_cast<uint64_t>(end - i) <= static_cast<uint64_t>(step)) break;
+                  i += step;
+                } else {
+                  if (static_cast<uint64_t>(i - end) <= (uint64_t{0} - static_cast<uint64_t>(step))) break;
+                  i += step;
+                }
               }
             }
             return result;
 
           } else if (target_value.is_array()) {
             auto result = Value::array();
-            for (int64_t i = start; step > 0 ? i < end : i > end; i += step) {
-              result.push_back(target_value.at(i));
+            for (int64_t i = start; step > 0 ? i < end : i > end; ) {
+              result.push_back(target_value.at(static_cast<size_t>(i)));
+              if (step > 0) {
+                if (static_cast<uint64_t>(end - i) <= static_cast<uint64_t>(step)) break;
+                i += step;
+              } else {
+                if (static_cast<uint64_t>(i - end) <= (uint64_t{0} - static_cast<uint64_t>(step))) break;
+                i += step;
+              }
             }
             return result;
           } else {
@@ -1274,7 +1853,7 @@ public:
     std::shared_ptr<Expression> expr;
     Op op;
     UnaryOpExpr(const Location & loc, std::shared_ptr<Expression> && e, Op o)
-      : Expression(loc), expr(std::move(e)), op(o) {}
+      : Expression(loc, 1 + depth_of(e)), expr(std::move(e)), op(o) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         if (!expr) throw std::runtime_error("UnaryOpExpr.expr is null");
         auto e = expr->evaluate(context);
@@ -1306,32 +1885,32 @@ private:
     Op op;
 public:
     BinaryOpExpr(const Location & loc, std::shared_ptr<Expression> && l, std::shared_ptr<Expression> && r, Op o)
-        : Expression(loc), left(std::move(l)), right(std::move(r)), op(o) {}
+        : Expression(loc, 1 + (std::max)(depth_of(l), depth_of(r))), left(std::move(l)), right(std::move(r)), op(o) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         if (!left) throw std::runtime_error("BinaryOpExpr.left is null");
         if (!right) throw std::runtime_error("BinaryOpExpr.right is null");
         auto l = left->evaluate(context);
 
-        auto do_eval = [&](const Value & l) -> Value {
+        auto do_eval = [this](const std::shared_ptr<Context> & ctx, const Value & lv) -> Value {
           if (op == Op::Is || op == Op::IsNot) {
             auto t = dynamic_cast<VariableExpr*>(right.get());
             if (!t) throw std::runtime_error("Right side of 'is' operator must be a variable");
 
             auto eval = [&]() {
               const auto & name = t->get_name();
-              if (name == "none") return l.is_null();
-              if (name == "boolean") return l.is_boolean();
-              if (name == "integer") return l.is_number_integer();
-              if (name == "float") return l.is_number_float();
-              if (name == "number") return l.is_number();
-              if (name == "string") return l.is_string();
-              if (name == "mapping") return l.is_object();
-              if (name == "iterable") return l.is_iterable();
-              if (name == "sequence") return l.is_array();
-              if (name == "defined") return !l.is_null();
-              if (name == "undefined") return l.is_null();  // VoltaXceed: Qwen3.8 template uses "is undefined" (third_party/minja/SOURCE.txt)
-              if (name == "true") return l.to_bool();
-              if (name == "false") return !l.to_bool();
+              if (name == "none") return lv.is_null();
+              if (name == "boolean") return lv.is_boolean();
+              if (name == "integer") return lv.is_number_integer();
+              if (name == "float") return lv.is_number_float();
+              if (name == "number") return lv.is_number();
+              if (name == "string") return lv.is_string();
+              if (name == "mapping") return lv.is_object();
+              if (name == "iterable") return lv.is_iterable();
+              if (name == "sequence") return lv.is_array();
+              if (name == "defined") return !lv.is_null();
+              if (name == "undefined") return lv.is_null();  // VoltaXceed: Qwen3.8 template uses "is undefined" (third_party/minja/SOURCE.txt)
+              if (name == "true") return lv.to_bool();
+              if (name == "false") return !lv.to_bool();
               throw std::runtime_error("Unknown type for 'is' operator: " + name);
             };
             auto value = eval();
@@ -1339,43 +1918,66 @@ public:
           }
 
           if (op == Op::And) {
-            if (!l.to_bool()) return Value(false);
-            return right->evaluate(context).to_bool();
+            if (!lv.to_bool()) return Value(false);
+            return right->evaluate(ctx).to_bool();
           } else if (op == Op::Or) {
-            if (l.to_bool()) return l;
-            return right->evaluate(context);
+            if (lv.to_bool()) return lv;
+            return right->evaluate(ctx);
           }
 
-          auto r = right->evaluate(context);
+          auto r = right->evaluate(ctx);
           switch (op) {
-              case Op::StrConcat: return l.to_str() + r.to_str();
-              case Op::Add:       return l + r;
-              case Op::Sub:       return l - r;
-              case Op::Mul:       return l * r;
-              case Op::Div:       return l / r;
-              case Op::MulMul:    return std::pow(l.get<double>(), r.get<double>());
-              case Op::DivDiv:    return l.get<int64_t>() / r.get<int64_t>();
-              case Op::Mod:       return l.get<int64_t>() % r.get<int64_t>();
-              case Op::Eq:        return l == r;
-              case Op::Ne:        return l != r;
-              case Op::Lt:        return l < r;
-              case Op::Gt:        return l > r;
-              case Op::Le:        return l <= r;
-              case Op::Ge:        return l >= r;
-              case Op::In:        return in(l, r);
-              case Op::NotIn:     return !in(l, r);
+              case Op::StrConcat: {
+                const std::string ls = lv.to_str();
+                const std::string rs = r.to_str();
+                if (ls.size() > Value::kMaxStringBytes || rs.size() > Value::kMaxStringBytes - ls.size()) {
+                  throw std::runtime_error("String concatenation exceeds maximum allowed size");
+                }
+                return ls + rs;
+              }
+              case Op::Add:       return lv + r;
+              case Op::Sub:       return lv - r;
+              case Op::Mul:       return lv * r;
+              case Op::Div:       return lv / r;
+              case Op::MulMul:    return std::pow(lv.get<double>(), r.get<double>());
+              case Op::DivDiv: {
+                const int64_t a = lv.require_i64("Integer division operand");
+                const int64_t b = r.require_i64("Integer division operand");
+                if (b == 0) throw std::runtime_error("Division by zero");
+                if (a == (std::numeric_limits<int64_t>::min)() && b == -1) throw std::runtime_error("Integer division overflow");
+                return a / b;
+              }
+              case Op::Mod: {
+                const int64_t a = lv.require_i64("Modulo operand");
+                const int64_t b = r.require_i64("Modulo operand");
+                if (b == 0) throw std::runtime_error("Modulo by zero");
+                if (a == (std::numeric_limits<int64_t>::min)() && b == -1) return int64_t{0};
+                return a % b;
+              }
+              case Op::Eq:        return lv == r;
+              case Op::Ne:        return lv != r;
+              case Op::Lt:        return lv < r;
+              case Op::Gt:        return lv > r;
+              case Op::Le:        return lv <= r;
+              case Op::Ge:        return lv >= r;
+              case Op::In:        return in(lv, r);
+              case Op::NotIn:     return !in(lv, r);
               default:            break;
           }
           throw std::runtime_error("Unknown binary operator");
         };
 
         if (l.is_callable()) {
-          return Value::callable([l, do_eval](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
-            auto ll = l.call(context, args);
-            return do_eval(ll); //args[0].second);
-          });
+          if (l.call_chain_depth() >= Value::kMaxCallChainDepth) {
+            throw std::runtime_error("Callable chain depth exceeded");
+          }
+          auto l_fn = l.callable_only();
+          return Value::callable([l_fn, do_eval](const std::shared_ptr<Context> & call_ctx, ArgumentsValue & args) {
+            auto ll = l_fn.call(call_ctx, args);
+            return do_eval(call_ctx, ll);
+          }, static_cast<uint16_t>(l.call_chain_depth() + 1));
         } else {
-          return do_eval(l);
+          return do_eval(context, l);
         }
     }
 };
@@ -1383,6 +1985,13 @@ public:
 struct ArgumentsExpression {
     std::vector<std::shared_ptr<Expression>> args;
     std::vector<std::pair<std::string, std::shared_ptr<Expression>>> kwargs;
+
+    int max_depth() const noexcept {
+        int d = 0;
+        for (const auto& arg : args) d = (std::max)(d, Expression::depth_of(arg));
+        for (const auto& kv : kwargs) d = (std::max)(d, Expression::depth_of(kv.second));
+        return d;
+    }
 
     ArgumentsValue evaluate(const std::shared_ptr<Context> & context) const {
         ArgumentsValue vargs;
@@ -1394,6 +2003,9 @@ struct ArgumentsExpression {
                         throw std::runtime_error("Expansion operator only supported on arrays");
                     }
                     array.for_each([&](Value & value) {
+                        if (vargs.args.size() >= Value::kMaxArrayItems) {
+                            throw std::runtime_error("Argument list exceeds maximum allowed size");
+                        }
                         vargs.args.push_back(value);
                     });
                     continue;
@@ -1403,14 +2015,23 @@ struct ArgumentsExpression {
                         throw std::runtime_error("ExpansionDict operator only supported on objects");
                     }
                     dict.for_each([&](const Value & key) {
+                        if (vargs.kwargs.size() >= Value::kMaxArrayItems) {
+                            throw std::runtime_error("Keyword argument list exceeds maximum allowed size");
+                        }
                         vargs.kwargs.push_back({key.get<std::string>(), dict.at(key)});
                     });
                     continue;
                 }
             }
+            if (vargs.args.size() >= Value::kMaxArrayItems) {
+                throw std::runtime_error("Argument list exceeds maximum allowed size");
+            }
             vargs.args.push_back(arg->evaluate(context));
         }
         for (const auto& [name, value] : this->kwargs) {
+            if (vargs.kwargs.size() >= Value::kMaxArrayItems) {
+                throw std::runtime_error("Keyword argument list exceeds maximum allowed size");
+            }
             vargs.kwargs.push_back({name, value->evaluate(context)});
         }
         return vargs;
@@ -1426,13 +2047,20 @@ static std::string strip(const std::string & s, const std::string & chars = "", 
 }
 
 static std::vector<std::string> split(const std::string & s, const std::string & sep) {
+  if (sep.empty()) throw std::runtime_error("empty separator");
   std::vector<std::string> result;
   size_t start = 0;
   size_t end = s.find(sep);
   while (end != std::string::npos) {
+    if (result.size() >= Value::kMaxArrayItems) {
+      throw std::runtime_error("Array size exceeds maximum allowed size");
+    }
     result.push_back(s.substr(start, end - start));
     start = end + sep.length();
     end = s.find(sep, start);
+  }
+  if (result.size() >= Value::kMaxArrayItems) {
+    throw std::runtime_error("Array size exceeds maximum allowed size");
   }
   result.push_back(s.substr(start));
   return result;
@@ -1441,21 +2069,35 @@ static std::vector<std::string> split(const std::string & s, const std::string &
 static std::string capitalize(const std::string & s) {
   if (s.empty()) return s;
   auto result = s;
-  result[0] = std::toupper(result[0]);
+  result[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(result[0])));
   return result;
 }
 
 static std::string html_escape(const std::string & s) {
+  if (s.size() > Value::kMaxStringBytes) {
+    throw std::runtime_error("HTML escape input exceeds maximum allowed size");
+  }
   std::string result;
   result.reserve(s.size());
+  auto append_lit = [&](const char* lit, size_t n) {
+    if (n > Value::kMaxStringBytes - result.size()) {
+      throw std::runtime_error("HTML escape output exceeds maximum allowed size");
+    }
+    result.append(lit, n);
+  };
   for (const auto & c : s) {
     switch (c) {
-      case '&': result += "&amp;"; break;
-      case '<': result += "&lt;"; break;
-      case '>': result += "&gt;"; break;
-      case '"': result += "&#34;"; break;
-      case '\'': result += "&apos;"; break;
-      default: result += c; break;
+      case '&': append_lit("&amp;", 5); break;
+      case '<': append_lit("&lt;", 4); break;
+      case '>': append_lit("&gt;", 4); break;
+      case '"': append_lit("&#34;", 5); break;
+      case '\'': append_lit("&apos;", 6); break;
+      default:
+        if (result.size() >= Value::kMaxStringBytes) {
+          throw std::runtime_error("HTML escape output exceeds maximum allowed size");
+        }
+        result += c;
+        break;
     }
   }
   return result;
@@ -1467,7 +2109,7 @@ class MethodCallExpr : public Expression {
     ArgumentsExpression args;
 public:
     MethodCallExpr(const Location & loc, std::shared_ptr<Expression> && obj, std::shared_ptr<VariableExpr> && m, ArgumentsExpression && a)
-        : Expression(loc), object(std::move(obj)), method(std::move(m)), args(std::move(a)) {}
+        : Expression(loc, 1 + (std::max)(depth_of(obj), a.max_depth())), object(std::move(obj)), method(std::move(m)), args(std::move(a)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         if (!object) throw std::runtime_error("MethodCallExpr.object is null");
         if (!method) throw std::runtime_error("MethodCallExpr.method is null");
@@ -1486,9 +2128,23 @@ public:
               return obj.pop(vargs.args.empty() ? Value() : vargs.args[0]);
           } else if (method->get_name() == "insert") {
               vargs.expectArgs("insert method", {2, 2}, {0, 0});
-              auto index = vargs.args[0].get<int64_t>();
-              if (index < 0 || index > (int64_t) obj.size()) throw std::runtime_error("Index out of range for insert method");
-              obj.insert(index, vargs.args[1]);
+              const auto & idx_arg = vargs.args[0];
+              if (!idx_arg.is_number_integer()) {
+                throw std::runtime_error("insert index must be an integer: " + idx_arg.dump());
+              }
+              size_t uindex = 0;
+              if (idx_arg.is_number_unsigned()) {
+                const uint64_t u = idx_arg.get<uint64_t>();
+                if (u > obj.size()) throw std::runtime_error("Index out of range for insert method");
+                uindex = static_cast<size_t>(u);
+              } else {
+                const int64_t index = idx_arg.get<int64_t>();
+                if (index < 0 || static_cast<uint64_t>(index) > obj.size()) {
+                  throw std::runtime_error("Index out of range for insert method");
+                }
+                uindex = static_cast<size_t>(index);
+              }
+              obj.insert(uindex, vargs.args[1]);
               return Value();
           }
         } else if (obj.is_object()) {
@@ -1553,12 +2209,14 @@ public:
           } else if (method->get_name() == "upper") {
             vargs.expectArgs("upper method", {0, 0}, {0, 0});
             auto result = str;
-            std::transform(result.begin(), result.end(), result.begin(), ::toupper);
+            std::transform(result.begin(), result.end(), result.begin(),
+                           [](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); });
             return Value(result);
           } else if (method->get_name() == "lower") {
             vargs.expectArgs("lower method", {0, 0}, {0, 0});
             auto result = str;
-            std::transform(result.begin(), result.end(), result.begin(), ::tolower);
+            std::transform(result.begin(), result.end(), result.begin(),
+                           [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
             return Value(result);
           } else if (method->get_name() == "endswith") {
             vargs.expectArgs("endswith method", {1, 1}, {0, 0});
@@ -1572,23 +2230,72 @@ public:
             vargs.expectArgs("title method", {0, 0}, {0, 0});
             auto res = str;
             for (size_t i = 0, n = res.size(); i < n; ++i) {
-              if (i == 0 || std::isspace(res[i - 1])) res[i] = std::toupper(res[i]);
-              else res[i] = std::tolower(res[i]);
+              if (i == 0 || std::isspace(static_cast<unsigned char>(res[i - 1])))
+                res[i] = static_cast<char>(std::toupper(static_cast<unsigned char>(res[i])));
+              else
+                res[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(res[i])));
             }
             return res;
           } else if (method->get_name() == "replace") {
             vargs.expectArgs("replace method", {2, 3}, {0, 0});
             auto before = vargs.args[0].get<std::string>();
             auto after = vargs.args[1].get<std::string>();
-            auto count = vargs.args.size() == 3 ? vargs.args[2].get<int64_t>()
-                                                : str.length();
-            size_t start_pos = 0;
-            while ((start_pos = str.find(before, start_pos)) != std::string::npos &&
-                  count-- > 0) {
-              str.replace(start_pos, before.length(), after);
-              start_pos += after.length();
+            int64_t count = static_cast<int64_t>(str.length() + 1);
+            if (vargs.args.size() == 3) {
+              const auto & cnt_arg = vargs.args[2];
+              if (!cnt_arg.is_number_integer()) {
+                throw std::runtime_error("replace count must be an integer: " + cnt_arg.dump());
+              }
+              if (cnt_arg.is_number_unsigned()) {
+                const uint64_t u = cnt_arg.get<uint64_t>();
+                const uint64_t cap = static_cast<uint64_t>(str.length() + 1);
+                count = static_cast<int64_t>(u > cap ? cap : u);
+              } else {
+                count = cnt_arg.get<int64_t>();
+              }
             }
-            return str;
+            if (count < 0) count = static_cast<int64_t>(str.length() + 1);
+            constexpr size_t kMaxStringBytes = 16u * 1024u * 1024u;
+            if (before.empty()) {
+              const size_t n_ins = std::min<size_t>(static_cast<size_t>(count), str.size() + 1);
+              if (str.size() > kMaxStringBytes ||
+                  (after.size() > 0 && n_ins > (kMaxStringBytes - str.size()) / after.size())) {
+                throw std::runtime_error("String replace exceeds maximum allowed size");
+              }
+              std::string out_s;
+              out_s.reserve(str.size() + after.size() * n_ins);
+              size_t rem = n_ins;
+              for (size_t i = 0; i < str.size(); ++i) {
+                if (rem > 0) { out_s += after; --rem; }
+                out_s += str[i];
+              }
+              if (rem > 0) out_s += after;
+              return out_s;
+            }
+            if (str.size() > kMaxStringBytes) {
+              throw std::runtime_error("String replace exceeds maximum allowed size");
+            }
+            std::string out_s;
+            size_t pos = 0;
+            while (count > 0) {
+              const size_t found = str.find(before, pos);
+              if (found == std::string::npos) break;
+              const size_t seg = found - pos;
+              if (seg > kMaxStringBytes - out_s.size() ||
+                  after.size() > kMaxStringBytes - out_s.size() - seg) {
+                throw std::runtime_error("String replace exceeds maximum allowed size");
+              }
+              out_s.append(str, pos, seg);
+              out_s.append(after);
+              pos = found + before.size();
+              --count;
+            }
+            const size_t tail = str.size() - pos;
+            if (tail > kMaxStringBytes - out_s.size()) {
+              throw std::runtime_error("String replace exceeds maximum allowed size");
+            }
+            out_s.append(str, pos, tail);
+            return out_s;
           }
         }
         throw std::runtime_error("Unknown method: " + method->get_name());
@@ -1600,7 +2307,7 @@ public:
     std::shared_ptr<Expression> object;
     ArgumentsExpression args;
     CallExpr(const Location & loc, std::shared_ptr<Expression> && obj, ArgumentsExpression && a)
-        : Expression(loc), object(std::move(obj)), args(std::move(a)) {}
+        : Expression(loc, 1 + (std::max)(depth_of(obj), a.max_depth())), object(std::move(obj)), args(std::move(a)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         if (!object) throw std::runtime_error("CallExpr.object is null");
         auto obj = object->evaluate(context);
@@ -1614,9 +2321,14 @@ public:
 
 class FilterExpr : public Expression {
     std::vector<std::shared_ptr<Expression>> parts;
+    static int max_part_depth(const std::vector<std::shared_ptr<Expression>> & ps) noexcept {
+        int d = 0;
+        for (const auto & p : ps) d = (std::max)(d, depth_of(p));
+        return d;
+    }
 public:
     FilterExpr(const Location & loc, std::vector<std::shared_ptr<Expression>> && p)
-      : Expression(loc), parts(std::move(p)) {}
+      : Expression(loc, 1 + max_part_depth(p)), parts(std::move(p)) {}
     Value do_evaluate(const std::shared_ptr<Context> & context) const override {
         Value result;
         bool first = true;
@@ -1643,6 +2355,7 @@ public:
     }
 
     void prepend(std::shared_ptr<Expression> && e) {
+        ast_depth = check_ast_depth((std::max)(ast_depth, 1 + depth_of(e)));
         parts.insert(parts.begin(), std::move(e));
     }
 };
@@ -1654,6 +2367,32 @@ private:
     std::shared_ptr<std::string> template_str;
     CharIterator start, end, it;
     Options options;
+    mutable int parse_depth = 0;
+    static constexpr int kMaxParseDepth = 48;
+
+    struct ParseDepthGuard {
+      int & d;
+      explicit ParseDepthGuard(int & v) : d(v) {
+        if (++d > kMaxParseDepth) {
+          --d;
+          throw std::runtime_error("Template nesting depth exceeded");
+        }
+      }
+      ~ParseDepthGuard() { --d; }
+    };
+    struct ChainDepthGuard {
+      int & d;
+      int added = 0;
+      explicit ChainDepthGuard(int & v) : d(v) {}
+      void step() {
+        if (++d > kMaxParseDepth) {
+          --d;
+          throw std::runtime_error("Template nesting depth exceeded");
+        }
+        ++added;
+      }
+      ~ChainDepthGuard() { d -= added; }
+    };
 
     Parser(const std::shared_ptr<std::string>& template_str, const Options & options) : template_str(template_str), options(options) {
       if (!template_str) throw std::runtime_error("Template string is null");
@@ -1663,7 +2402,7 @@ private:
 
     bool consumeSpaces(SpaceHandling space_handling = SpaceHandling::Strip) {
       if (space_handling == SpaceHandling::Strip) {
-        while (it != end && std::isspace(*it)) ++it;
+        while (it != end && std::isspace(static_cast<unsigned char>(*it))) ++it;
       }
       return true;
     }
@@ -1720,7 +2459,7 @@ private:
         if (it != end && (*it == '-' || *it == '+')) ++it;
 
         while (it != end) {
-          if (std::isdigit(*it)) {
+          if (std::isdigit(static_cast<unsigned char>(*it))) {
             ++it;
           } else if (*it == '.') {
             if (hasDecimal) throw std::runtime_error("Multiple decimal points");
@@ -1730,6 +2469,7 @@ private:
             if (hasExponent) throw std::runtime_error("Multiple exponents");
             hasExponent = true;
             ++it;
+            if (it != end && (*it == '-' || *it == '+')) ++it;
           } else {
             break;
           }
@@ -1796,7 +2536,7 @@ private:
         auto start = it;
         consumeSpaces(space_handling);
         std::smatch match;
-        if (std::regex_search(it, end, match, regex) && match.position() == 0) {
+        if (std::regex_search(it, end, match, regex, std::regex_constants::match_continuous) && match.position() == 0) {
             it += match[0].length();
             std::vector<std::string> ret;
             for (size_t i = 0, n = match.size(); i < n; ++i) {
@@ -1811,7 +2551,7 @@ private:
         auto start = it;
         consumeSpaces(space_handling);
         std::smatch match;
-        if (std::regex_search(it, end, match, regex) && match.position() == 0) {
+        if (std::regex_search(it, end, match, regex, std::regex_constants::match_continuous) && match.position() == 0) {
             it += match[0].length();
             return match[0].str();
         }
@@ -1831,6 +2571,7 @@ private:
     }
 
     std::shared_ptr<Expression> parseExpression(bool allow_if_expr = true) {
+        ParseDepthGuard pdg(parse_depth);
         auto left = parseLogicalOr();
         if (it == end) return left;
 
@@ -1869,7 +2610,9 @@ private:
 
         static std::regex or_tok(R"(or\b)");
         auto location = get_location();
+        ChainDepthGuard cdg(parse_depth);
         while (!consumeToken(or_tok).empty()) {
+            cdg.step();
             auto right = parseLogicalAnd();
             if (!right) throw std::runtime_error("Expected right side of 'or' expression");
             left = std::make_shared<BinaryOpExpr>(location, std::move(left), std::move(right), BinaryOpExpr::Op::Or);
@@ -1882,6 +2625,7 @@ private:
         auto location = get_location();
 
         if (!consumeToken(not_tok).empty()) {
+          ParseDepthGuard pdg(parse_depth);
           auto sub = parseLogicalNot();
           if (!sub) throw std::runtime_error("Expected expression after 'not' keyword");
           return std::make_shared<UnaryOpExpr>(location, std::move(sub), UnaryOpExpr::Op::LogicalNot);
@@ -1895,7 +2639,9 @@ private:
 
         static std::regex and_tok(R"(and\b)");
         auto location = get_location();
+        ChainDepthGuard cdg(parse_depth);
         while (!consumeToken(and_tok).empty()) {
+            cdg.step();
             auto right = parseLogicalNot();
             if (!right) throw std::runtime_error("Expected right side of 'and' expression");
             left = std::make_shared<BinaryOpExpr>(location, std::move(left), std::move(right), BinaryOpExpr::Op::And);
@@ -1907,10 +2653,23 @@ private:
         auto left = parseStringConcat();
         if (!left) throw std::runtime_error("Expected left side of 'logical compare' expression");
 
-        static std::regex compare_tok(R"(==|!=|<=?|>=?|in\b|is\b|not\s+in\b)");
+        static std::regex compare_tok(R"(==|!=|<=?|>=?|in\b|is\b|not\b)");
         static std::regex not_tok(R"(not\b)");
+        static std::regex in_tok(R"(in\b)");
         std::string op_str;
-        while (!(op_str = consumeToken(compare_tok)).empty()) {
+        ChainDepthGuard cdg(parse_depth);
+        for (;;) {
+            auto saved_it = it;
+            op_str = consumeToken(compare_tok);
+            if (op_str.empty()) break;
+            if (op_str == "not") {
+              if (consumeToken(in_tok).empty()) {
+                it = saved_it;
+                break;
+              }
+              op_str = "not in";
+            }
+            cdg.step();
             auto location = get_location();
             if (op_str == "is") {
               auto negated = !consumeToken(not_tok).empty();
@@ -2009,11 +2768,21 @@ private:
     }
 
     std::shared_ptr<VariableExpr> parseIdentifier() {
-        static std::regex ident_regex(R"((?!(?:not|is|and|or|del)\b)[a-zA-Z_]\w*)");
+        auto saved = it;
+        consumeSpaces();
         auto location = get_location();
-        auto ident = consumeToken(ident_regex);
-        if (ident.empty())
-          return nullptr;
+        if (it == end || !(std::isalpha(static_cast<unsigned char>(*it)) || *it == '_')) {
+            it = saved;
+            return nullptr;
+        }
+        auto ident_start = it;
+        ++it;
+        while (it != end && (std::isalnum(static_cast<unsigned char>(*it)) || *it == '_')) ++it;
+        std::string ident(ident_start, it);
+        if (ident == "not" || ident == "is" || ident == "and" || ident == "or" || ident == "del") {
+            it = saved;
+            return nullptr;
+        }
         return std::make_shared<VariableExpr>(location, ident);
     }
 
@@ -2023,6 +2792,7 @@ private:
 
         static std::regex concat_tok(R"(~(?!\}))");
         if (!consumeToken(concat_tok).empty()) {
+            ParseDepthGuard pdg(parse_depth);
             auto right = parseLogicalAnd();
             if (!right) throw std::runtime_error("Expected right side of 'string concat' expression");
             left = std::make_shared<BinaryOpExpr>(get_location(), std::move(left), std::move(right), BinaryOpExpr::Op::StrConcat);
@@ -2034,7 +2804,9 @@ private:
         auto left = parseMathPlusMinus();
         if (!left) throw std::runtime_error("Expected left side of 'math pow' expression");
 
+        ChainDepthGuard cdg(parse_depth);
         while (!consumeToken("**").empty()) {
+            cdg.step();
             auto right = parseMathPlusMinus();
             if (!right) throw std::runtime_error("Expected right side of 'math pow' expression");
             left = std::make_shared<BinaryOpExpr>(get_location(), std::move(left), std::move(right), BinaryOpExpr::Op::MulMul);
@@ -2048,7 +2820,9 @@ private:
         auto left = parseMathMulDiv();
         if (!left) throw std::runtime_error("Expected left side of 'math plus/minus' expression");
         std::string op_str;
+        ChainDepthGuard cdg(parse_depth);
         while (!(op_str = consumeToken(plus_minus_tok)).empty()) {
+            cdg.step();
             auto right = parseMathMulDiv();
             if (!right) throw std::runtime_error("Expected right side of 'math plus/minus' expression");
             auto op = op_str == "+" ? BinaryOpExpr::Op::Add : BinaryOpExpr::Op::Sub;
@@ -2063,7 +2837,9 @@ private:
 
         static std::regex mul_div_tok(R"(\*\*?|//?|%(?!\}))");
         std::string op_str;
+        ChainDepthGuard cdg(parse_depth);
         while (!(op_str = consumeToken(mul_div_tok)).empty()) {
+            cdg.step();
             auto right = parseMathUnaryPlusMinus();
             if (!right) throw std::runtime_error("Expected right side of 'math mul/div' expression");
             auto op = op_str == "*" ? BinaryOpExpr::Op::Mul
@@ -2075,6 +2851,7 @@ private:
         }
 
         if (!consumeToken("|").empty()) {
+            ParseDepthGuard pdg(parse_depth);
             auto expr = parseMathMulDiv();
             if (auto filter = dynamic_cast<FilterExpr*>(expr.get())) {
                 filter->prepend(std::move(left));
@@ -2141,7 +2918,9 @@ private:
 
       auto value = parseValue();
 
+      ChainDepthGuard cdg(parse_depth);
       while (it != end && consumeSpaces() && peekSymbols({ "[", "." })) {
+        cdg.step();
         if (!consumeToken("[").empty()) {
           std::shared_ptr<Expression> index;
           auto slice_loc = get_location();
@@ -2295,16 +3074,32 @@ private:
     using TemplateTokenIterator = TemplateTokenVector::const_iterator;
 
     std::vector<std::string> parseVarNames() {
-      static std::regex varnames_regex(R"(((?:\w+)(?:\s*,\s*(?:\w+))*)\s*)");
-
-      std::vector<std::string> group;
-      if ((group = consumeTokenGroups(varnames_regex)).empty()) throw std::runtime_error("Expected variable names");
+      auto read_word = [&]() -> std::string {
+        consumeSpaces();
+        auto w_start = it;
+        while (it != end && (std::isalnum(static_cast<unsigned char>(*it)) || *it == '_')) ++it;
+        return std::string(w_start, it);
+      };
       std::vector<std::string> varnames;
-      std::istringstream iss(group[1]);
-      std::string varname;
-      while (std::getline(iss, varname, ',')) {
-        varnames.push_back(strip(varname));
+      std::string first = read_word();
+      if (first.empty()) throw std::runtime_error("Expected variable names");
+      varnames.push_back(std::move(first));
+      for (;;) {
+        auto saved = it;
+        consumeSpaces();
+        if (it == end || *it != ',') {
+          it = saved;
+          break;
+        }
+        ++it;
+        std::string next = read_word();
+        if (next.empty()) {
+          it = saved;
+          break;
+        }
+        varnames.push_back(std::move(next));
       }
+      consumeSpaces();
       return varnames;
     }
 
@@ -2318,13 +3113,12 @@ private:
     }
 
     TemplateTokenVector tokenize() {
-      static std::regex comment_tok(R"(\{#([-~]?)([\s\S]*?)([-~]?)#\})");
       static std::regex expr_open_regex(R"(\{\{([-~])?)");
-      static std::regex block_open_regex(R"(^\{%([-~])?\s*)");
+      static std::regex block_open_regex(R"(^\{%([-~])?)");
       static std::regex block_keyword_tok(R"((if|else|elif|endif|for|endfor|generation|endgeneration|set|endset|block|endblock|macro|endmacro|filter|endfilter|break|continue)\b)");
       static std::regex non_text_open_regex(R"(\{\{|\{%|\{#)");
-      static std::regex expr_close_regex(R"(\s*([-~])?\}\})");
-      static std::regex block_close_regex(R"(\s*([-~])?%\})");
+      static std::regex expr_close_regex(R"(([-~])?\}\})");
+      static std::regex block_close_regex(R"(([-~])?%\})");
 
       TemplateTokenVector tokens;
       std::vector<std::string> group;
@@ -2335,10 +3129,26 @@ private:
         while (it != end) {
           auto location = get_location();
 
-          if (!(group = consumeTokenGroups(comment_tok, SpaceHandling::Keep)).empty()) {
-            auto pre_space = parsePreSpace(group[1]);
-            auto content = group[2];
-            auto post_space = parsePostSpace(group[3]);
+          if (std::distance(it, end) >= 2 && *it == '{' && *(it + 1) == '#') {
+            auto c_it = it + 2;
+            SpaceHandling pre_space = SpaceHandling::Keep;
+            if (c_it != end && (*c_it == '-' || *c_it == '~')) {
+              pre_space = parsePreSpace(std::string(1, *c_it));
+              ++c_it;
+            }
+            const size_t pos_from = static_cast<size_t>(std::distance(start, c_it));
+            const size_t close_pos = template_str->find("#}", pos_from);
+            if (close_pos == std::string::npos) {
+              throw std::runtime_error("Missing end of comment tag");
+            }
+            auto c_end = start + static_cast<std::ptrdiff_t>(close_pos);
+            SpaceHandling post_space = SpaceHandling::Keep;
+            if (c_end > c_it && (*(c_end - 1) == '-' || *(c_end - 1) == '~')) {
+              post_space = parsePostSpace(std::string(1, *(c_end - 1)));
+              --c_end;
+            }
+            std::string content(c_it, c_end);
+            it = start + static_cast<std::ptrdiff_t>(close_pos + 2);
             tokens.push_back(std::make_unique<CommentTemplateToken>(location, pre_space, post_space, content));
           } else if (!(group = consumeTokenGroups(expr_open_regex, SpaceHandling::Keep)).empty()) {
             auto pre_space = parsePreSpace(group[1]);
@@ -2408,15 +3218,28 @@ private:
               auto post_space = parseBlockClose();
               tokens.push_back(std::make_unique<EndGenerationTemplateToken>(location, pre_space, post_space));
             } else if (keyword == "set") {
-              static std::regex namespaced_var_regex(R"((\w+)\s*\.\s*(\w+))");
-
               std::string ns;
               std::vector<std::string> var_names;
               std::shared_ptr<Expression> value;
-              if (!(group = consumeTokenGroups(namespaced_var_regex)).empty()) {
-                ns = group[1];
-                var_names.push_back(group[2]);
-
+              auto try_namespaced_var = [&]() -> bool {
+                auto saved = it;
+                consumeSpaces();
+                auto w1_start = it;
+                while (it != end && (std::isalnum(static_cast<unsigned char>(*it)) || *it == '_')) ++it;
+                if (it == w1_start) { it = saved; return false; }
+                std::string w1(w1_start, it);
+                consumeSpaces();
+                if (it == end || *it != '.') { it = saved; return false; }
+                ++it;
+                consumeSpaces();
+                auto w2_start = it;
+                while (it != end && (std::isalnum(static_cast<unsigned char>(*it)) || *it == '_')) ++it;
+                if (it == w2_start) { it = saved; return false; }
+                ns = std::move(w1);
+                var_names.push_back(std::string(w2_start, it));
+                return true;
+              };
+              if (try_namespaced_var()) {
                 if (consumeToken("=").empty()) throw std::runtime_error("Expected equals sign in set block");
 
                 value = parseExpression();
@@ -2486,6 +3309,7 @@ private:
           TemplateTokenIterator & it,
           const TemplateTokenIterator & end,
           bool fully = false) const {
+        ParseDepthGuard pdg(parse_depth);
         std::vector<std::shared_ptr<TemplateNode>> children;
         while (it != end) {
           const auto start = it;
@@ -2529,8 +3353,9 @@ private:
 
               auto text = text_token->text;
               if (post_space == SpaceHandling::Strip) {
-                static std::regex trailing_space_regex(R"(\s+$)");
-                text = std::regex_replace(text, trailing_space_regex, "");
+                while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+                  text.pop_back();
+                }
               } else if (options.lstrip_blocks && it != end) {
                 auto i = text.size();
                 while (i > 0 && (text[i - 1] == ' ' || text[i - 1] == '\t')) i--;
@@ -2539,8 +3364,9 @@ private:
                 }
               }
               if (pre_space == SpaceHandling::Strip) {
-                static std::regex leading_space_regex(R"(^\s+)");
-                text = std::regex_replace(text, leading_space_regex, "");
+                size_t lead = 0;
+                while (lead < text.size() && std::isspace(static_cast<unsigned char>(text[lead]))) ++lead;
+                text.erase(0, lead);
               } else if (options.trim_blocks && (it - 1) != begin && !dynamic_cast<ExpressionTemplateToken*>((*(it - 2)).get())) {
                 if (!text.empty() && text[0] == '\n') {
                   text.erase(0, 1);
@@ -2659,7 +3485,13 @@ inline std::shared_ptr<Context> Context::builtins() {
     throw std::runtime_error(args.at("message").get<std::string>());
   }));
   globals.set("tojson", simple_function("tojson", { "value", "indent" }, [](const std::shared_ptr<Context> &, Value & args) {
-    return Value(args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true));
+    int64_t raw_indent = -1;
+    if (args.contains("indent") && !args.at("indent").is_null()) {
+      raw_indent = args.at("indent").require_i64("tojson() indent");
+    }
+    if (raw_indent < -1) raw_indent = -1;
+    if (raw_indent > 64) throw std::runtime_error("tojson() indent exceeds maximum allowed limit");
+    return Value(args.at("value").dump(static_cast<int>(raw_indent), /* to_json= */ true));
   }));
   globals.set("items", simple_function("items", { "object" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto items = Value::array();
@@ -2694,8 +3526,8 @@ inline std::shared_ptr<Context> Context::builtins() {
       return Value(res);
     });
   };
-  globals.set("lower", char_transform_function("lower", ::tolower));
-  globals.set("upper", char_transform_function("upper", ::toupper));
+  globals.set("lower", char_transform_function("lower", [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }));
+  globals.set("upper", char_transform_function("upper", [](char c) { return static_cast<char>(std::toupper(static_cast<unsigned char>(c))); }));
   globals.set("default", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
     args.expectArgs("default", {2, 3}, {0, 1});
     auto & value = args.args[0];
@@ -2735,6 +3567,11 @@ inline std::shared_ptr<Context> Context::builtins() {
     if (args.size() != 1) throw std::runtime_error("dictsort expects exactly 1 argument (TODO: fix implementation)");
     auto & value = args.at("value");
     auto keys = value.keys();
+    for (const auto & k : keys) {
+      if (k.is_number_float() && std::isnan(k.get<double>())) {
+        throw std::runtime_error("Cannot sort NaN keys in dictsort");
+      }
+    }
     std::sort(keys.begin(), keys.end());
     auto res = Value::array();
     for (auto & key : keys) {
@@ -2746,11 +3583,24 @@ inline std::shared_ptr<Context> Context::builtins() {
     auto do_join = [](Value & items, const std::string & sep) {
       if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());
       std::ostringstream oss;
+      size_t total = 0;
       auto first = true;
       for (size_t i = 0, n = items.size(); i < n; ++i) {
-        if (first) first = false;
-        else oss << sep;
-        oss << items.at(i).to_str();
+        if (first) {
+          first = false;
+        } else {
+          if (sep.size() > Value::kMaxStringBytes || total > Value::kMaxStringBytes - sep.size()) {
+            throw std::runtime_error("String join exceeds maximum allowed size");
+          }
+          total += sep.size();
+          oss << sep;
+        }
+        const std::string item_s = items.at(i).to_str();
+        if (item_s.size() > Value::kMaxStringBytes || total > Value::kMaxStringBytes - item_s.size()) {
+          throw std::runtime_error("String join exceeds maximum allowed size");
+        }
+        total += item_s.size();
+        oss << item_s;
       }
       return Value(oss.str());
     };
@@ -2761,7 +3611,7 @@ inline std::shared_ptr<Context> Context::builtins() {
     } else {
       return simple_function("", {"items"}, [sep, do_join](const std::shared_ptr<Context> &, Value & args) {
         auto & items = args.at("items");
-        if (!items.to_bool() || !items.is_array()) throw std::runtime_error("join expects an array for items, got: " + items.dump());
+        if (!items.is_array()) throw std::runtime_error("join expects an array for items, got: " + items.dump());
         return do_join(items, sep);
       });
     }
@@ -2847,8 +3697,12 @@ inline std::shared_ptr<Context> Context::builtins() {
       auto filter = make_filter(filter_fn, filter_args);
 
       auto res = Value::array();
+      std::vector<Value> snap;
+      snap.reserve(items.size());
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto & item = items.at(i);
+        snap.push_back(items.at(i));
+      }
+      for (const auto & item : snap) {
         ArgumentsValue filter_args;
         filter_args.args.emplace_back(item);
         auto pred_res = filter.call(context, filter_args);
@@ -2863,9 +3717,11 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("reject", select_or_reject(/* is_select= */ false));
   globals.set("map", Value::callable([=](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
     auto res = Value::array();
-    if (args.args.size() == 1 &&
-      ((args.has_named("attribute") && args.kwargs.size() == 1) || (args.has_named("default") && args.kwargs.size() == 2))) {
+    if (args.args.size() == 1 && args.has_named("attribute") &&
+        (args.kwargs.size() == 1 || (args.has_named("default") && args.kwargs.size() == 2))) {
       auto & items = args.args[0];
+      if (items.is_null()) return res;
+      if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());
       auto attr_name = args.get_named("attribute");
       auto default_value = args.get_named("default");
       for (size_t i = 0, n = items.size(); i < n; i++) {
@@ -2874,14 +3730,21 @@ inline std::shared_ptr<Context> Context::builtins() {
         res.push_back(attr.is_null() ? default_value : attr);
       }
     } else if (args.kwargs.empty() && args.args.size() >= 2) {
+      auto & items = args.args[0];
+      if (items.is_null()) return res;
+      if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());
       auto fn = context->get(args.args[1]);
       if (fn.is_null()) throw std::runtime_error("Undefined filter: " + args.args[1].dump());
       ArgumentsValue filter_args { {Value()}, {} };
       for (size_t i = 2, n = args.args.size(); i < n; i++) {
         filter_args.args.emplace_back(args.args[i]);
       }
-      for (size_t i = 0, n = args.args[0].size(); i < n; i++) {
-        auto & item = args.args[0].at(i);
+      std::vector<Value> snap;
+      snap.reserve(items.size());
+      for (size_t i = 0, n = items.size(); i < n; i++) {
+        snap.push_back(items.at(i));
+      }
+      for (const auto & item : snap) {
         filter_args.args[0] = item;
         res.push_back(fn.call(context, filter_args));
       }
@@ -2893,19 +3756,34 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("indent", simple_function("indent", { "text", "indent", "first" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto text = args.at("text").get<std::string>();
     auto first = args.get<bool>("first", false);
+    constexpr size_t kMaxStringBytes = 16u * 1024u * 1024u;
+    if (text.size() > kMaxStringBytes) throw std::runtime_error("indent exceeds maximum allowed size");
     std::string out;
-    std::string indent(args.get<int64_t>("indent", 0), ' ');
+    int64_t n_indent = 0;
+    if (args.contains("indent") && !args.at("indent").is_null()) {
+      n_indent = args.at("indent").require_i64("indent() width");
+    }
+    if (n_indent < 0) n_indent = 0;
+    if (n_indent > 1024) throw std::runtime_error("indent exceeds maximum allowed limit");
+    std::string indent(static_cast<size_t>(n_indent), ' ');
     std::istringstream iss(text);
     std::string line;
     auto is_first = true;
     while (std::getline(iss, line, '\n')) {
       auto needs_indent = !is_first || first;
+      const size_t add_len = (is_first ? 0u : 1u) + (needs_indent ? indent.size() : 0u) + line.size();
+      if (add_len > kMaxStringBytes - out.size()) {
+        throw std::runtime_error("indent exceeds maximum allowed size");
+      }
       if (is_first) is_first = false;
       else out += "\n";
       if (needs_indent) out += indent;
       out += line;
     }
-    if (!text.empty() && text.back() == '\n') out += "\n";
+    if (!text.empty() && text.back() == '\n') {
+      if (out.size() >= kMaxStringBytes) throw std::runtime_error("indent exceeds maximum allowed size");
+      out += "\n";
+    }
     return out;
   }));
   auto select_or_reject_attr = [](bool is_select) {
@@ -2931,8 +3809,12 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
 
       auto res = Value::array();
+      std::vector<Value> snap;
+      snap.reserve(items.size());
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto & item = items.at(i);
+        snap.push_back(items.at(i));
+      }
+      for (const auto & item : snap) {
         auto attr = item.get(attr_name);
         if (has_test) {
           test_args.args[0] = attr;
@@ -2940,7 +3822,9 @@ inline std::shared_ptr<Context> Context::builtins() {
             res.push_back(item);
           }
         } else {
-          res.push_back(attr);
+          if (attr.to_bool() == is_select) {
+            res.push_back(item);
+          }
         }
       }
       return res;
@@ -2949,15 +3833,18 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("selectattr", select_or_reject_attr(/* is_select= */ true));
   globals.set("rejectattr", select_or_reject_attr(/* is_select= */ false));
   globals.set("range", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+    if (args.args.size() > 3) {
+      throw std::runtime_error("Too many positional arguments for function range");
+    }
     std::vector<int64_t> startEndStep(3);
     std::vector<bool> param_set(3);
     if (args.args.size() == 1) {
-      startEndStep[1] = args.args[0].get<int64_t>();
+      startEndStep[1] = args.args[0].require_i64("range() argument");
       param_set[1] = true;
     } else {
       for (size_t i = 0; i < args.args.size(); i++) {
         auto & arg = args.args[i];
-        auto v = arg.get<int64_t>();
+        auto v = arg.require_i64("range() argument");
         startEndStep[i] = v;
         param_set[i] = true;
       }
@@ -2977,7 +3864,7 @@ inline std::shared_ptr<Context> Context::builtins() {
       if (param_set[i]) {
         throw std::runtime_error("Duplicate argument " + name + " for function range");
       }
-      startEndStep[i] = value.get<int64_t>();
+      startEndStep[i] = value.require_i64("range() argument");
       param_set[i] = true;
     }
     if (!param_set[1]) {
@@ -2986,16 +3873,30 @@ inline std::shared_ptr<Context> Context::builtins() {
     int64_t start = param_set[0] ? startEndStep[0] : 0;
     int64_t end = startEndStep[1];
     int64_t step = param_set[2] ? startEndStep[2] : 1;
+    if (step == 0) {
+      throw std::runtime_error("range() step argument must not be zero");
+    }
 
     auto res = Value::array();
-    if (step > 0) {
-      for (int64_t i = start; i < end; i += step) {
-        res.push_back(Value(i));
-      }
-    } else {
-      for (int64_t i = start; i > end; i += step) {
-        res.push_back(Value(i));
-      }
+    if ((step > 0 && start >= end) || (step < 0 && start <= end)) {
+      return res;
+    }
+    const uint64_t delta = step > 0
+        ? (static_cast<uint64_t>(end) - static_cast<uint64_t>(start))
+        : (static_cast<uint64_t>(start) - static_cast<uint64_t>(end));
+    const uint64_t ustep = step > 0
+        ? static_cast<uint64_t>(step)
+        : (uint64_t{0} - static_cast<uint64_t>(step));
+    const uint64_t count = (delta - 1u) / ustep + 1u;
+    constexpr uint64_t kMaxRangeSize = 1000000u;
+    if (count > kMaxRangeSize) {
+      throw std::runtime_error("range() size exceeds maximum allowed limit");
+    }
+    for (uint64_t k = 0; k < count; ++k) {
+      const uint64_t val = step > 0
+          ? (static_cast<uint64_t>(start) + k * ustep)
+          : (static_cast<uint64_t>(start) - k * ustep);
+      res.push_back(Value(static_cast<int64_t>(val)));
     }
     return res;
   }));

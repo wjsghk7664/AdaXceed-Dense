@@ -20,6 +20,8 @@
 // never evicted in S3 - the SSD tier that would make them evictable is S5. Items with a RAM copy (the dynamic zone)
 // move freely.
 // Threads: owned serially by the scheduler thread.
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <string>
@@ -119,7 +121,9 @@ class MovingMarket final : public mem::Market {
 
   // ---- window protocol (scheduler thread) ----------------------------------------------------------------------------
   // Values per window, from the scheduler: p_use (EWMA of use), link us of a blob, exposure ratio of the layer.
-  void set_value(int layer, int expert, double value_us) { val_[idx(layer, expert)] = value_us; }
+  void set_value(int layer, int expert, double value_us) {
+    val_[idx(layer, expert)] = (std::isfinite(value_us) && value_us >= 0.0) ? value_us : 0.0;
+  }
   double value(int layer, int expert) const { return val_[idx(layer, expert)]; }
   // Start of window `epoch`: choose up to want[c] victims per class (lowest value per byte among unleased, unpinned
   // Ready items whose value is below `max_value_per_byte` x hysteresis), take them out of the device table. Returns

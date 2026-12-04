@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstdlib>
 
@@ -35,14 +36,14 @@ namespace {
 int pf_device_cc() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 70;
-  static int cc_cache[64] = {};
-  int cc = cc_cache[dev];
+  static std::atomic<int> cc_cache[64]{};
+  int cc = cc_cache[dev].load(std::memory_order_relaxed);
   if (cc == 0) {
     int maj = 7, minr = 0;
     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&minr, cudaDevAttrComputeCapabilityMinor, dev);
     cc = maj * 10 + minr;
-    cc_cache[dev] = cc;
+    cc_cache[dev].store(cc, std::memory_order_relaxed);
   }
   return cc;
 }
@@ -326,14 +327,17 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
     if (a.tiles || a.mode != PF_OUT_STORE || !a.raw_x || !a.w || !a.y || a.n_tok < 16 ||
         (a.K & 31) != 0 || (a.raw_ldx & 3) != 0)
       return false;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
-    if (!pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(hilo)) return false;
+    if (pf_tpep_device_shared(dev) || !pf_tpep_cublas_is_tpep_active(dev) || !pf_tpep_cublas_enabled(hilo)) return false;
     const size_t w_e = static_cast<size_t>(a.M) * static_cast<size_t>(a.K);
     const size_t x_e = static_cast<size_t>(a.n_tok) * static_cast<size_t>(a.K);
     const bool direct_f16 = (T == T_F16) && (a.row_bytes == static_cast<int64_t>(a.K) * 2);
-    if (!pf_tpep_cublas_ensure_ready(dev, direct_f16 ? 0 : w_e, x_e, hilo, s)) return false;
     auto& D = pf_tpep_cublas_dev(dev);
+    std::lock_guard<std::mutex> op_lk(D.op_mu);
+    if (!pf_tpep_cublas_ensure_ready_locked(dev, direct_f16 ? 0 : w_e, x_e, hilo, s)) return false;
     const __half* wf16 = nullptr;
     float alpha = 1.0f / 64.0f;
     if constexpr (T == T_F16) {
@@ -377,7 +381,7 @@ bool pf_try_tpep_cublas_dense(const PfGemmArgs& a, bool hilo, cudaStream_t s) {
       pf_deq_ggml_to_f16_kernel<T><<<gd, 256, 0, s>>>(a.w, a.row_bytes, a.M, a.K, D.w_f16);
       wf16 = D.w_f16;
     }
-    pf_tpep_cublas_prepare_x_and_gemm(D, a, wf16, hilo, s, alpha);
+    pf_tpep_cublas_prepare_x_and_gemm_locked(D, a, wf16, hilo, s, alpha);
     return true;
   }
   return false;
@@ -474,36 +478,63 @@ void pf_init_gemm_tables() {
   VX_CK(cudaMemcpyToSymbol(d_kvalues_iq4nl, quant::kvalues_iq4nl, sizeof quant::kvalues_iq4nl));
 }
 
-template <int T>
-void pf_prep_smem_one(int cc) {
+template <int T, bool HILO>
+void pf_prep_smem_h(int cc) {
   const size_t stage2_cap =
-      (cc == 80 || cc == 87 || cc == 90 || cc == 100) ? static_cast<size_t>(48 * 1024) : static_cast<size_t>(32 * 1024);
+      (HILO || cc == 80 || cc == 87 || cc == 90 || cc == 100) ? static_cast<size_t>(48 * 1024) : static_cast<size_t>(32 * 1024);
   if constexpr (!PfFmt<T>::has_min) {
     const bool use_stage2 = (cc >= 80) && (PfStage<T>::SMEM_2STAGE <= stage2_cap);
     const size_t smem_sk = use_stage2 ? std::max(PfStage<T>::SMEM_2STAGE, kPfSkRedBytes)
                                       : std::max(PfStage<T>::SMEM, kPfSkRedBytes);
     if (smem_sk > 48 * 1024)
-      VX_CK(cudaFuncSetAttribute(pf_gemm_kernel<T, true, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_sk)));
+      VX_CK(cudaFuncSetAttribute(pf_gemm_kernel<T, HILO, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_sk)));
   }
   const bool use_stage2 = (cc >= 80) && !PfFmt<T>::has_min && (PfStage<T>::SMEM_2STAGE <= stage2_cap);
   const size_t smem = use_stage2 ? PfStage<T>::SMEM_2STAGE : PfStage<T>::SMEM;
   if (smem > 48 * 1024)
-    VX_CK(cudaFuncSetAttribute(pf_gemm_kernel<T, true, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+    VX_CK(cudaFuncSetAttribute(pf_gemm_kernel<T, HILO, false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem)));
+}
+
+template <int T>
+void pf_prep_smem_one(int cc) {
+  pf_prep_smem_h<T, true>(cc);
+  pf_prep_smem_h<T, false>(cc);
 }
 
 void pf_prepare_smem_for_capture() {
   const int cc = pf_device_cc();
+  pf_prep_smem_one<T_F32>(cc);
   pf_prep_smem_one<T_F16>(cc);
   pf_prep_smem_one<T_BF16>(cc);
-  pf_prep_smem_one<T_Q8_0>(cc);
-  pf_prep_smem_one<T_Q6_K>(cc);
-  pf_prep_smem_one<T_Q5_K>(cc);
-  pf_prep_smem_one<T_Q4_K>(cc);
-  pf_prep_smem_one<T_IQ4_NL>(cc);
-  pf_prep_smem_one<T_IQ4_XS>(cc);
-  pf_prep_smem_one<T_Q2_0>(cc);
   pf_prep_smem_one<T_Q4_0>(cc);
+  pf_prep_smem_one<T_Q4_1>(cc);
   pf_prep_smem_one<T_Q5_0>(cc);
+  pf_prep_smem_one<T_Q5_1>(cc);
+  pf_prep_smem_one<T_Q8_0>(cc);
+  pf_prep_smem_one<T_Q8_1>(cc);
+  pf_prep_smem_one<T_IQ4_NL>(cc);
+  pf_prep_smem_one<T_Q2_0>(cc);
+  pf_prep_smem_one<T_GGML_NVFP4>(cc);
+  pf_prep_smem_one<T_Q1_0>(cc);
+  pf_prep_smem_one<T_Q2_K>(cc);
+  pf_prep_smem_one<T_Q3_K>(cc);
+  pf_prep_smem_one<T_Q4_K>(cc);
+  pf_prep_smem_one<T_Q5_K>(cc);
+  pf_prep_smem_one<T_Q6_K>(cc);
+  pf_prep_smem_one<T_Q8_K>(cc);
+  pf_prep_smem_one<T_IQ1_S>(cc);
+  pf_prep_smem_one<T_IQ1_M>(cc);
+  pf_prep_smem_one<T_IQ2_XXS>(cc);
+  pf_prep_smem_one<T_IQ2_XS>(cc);
+  pf_prep_smem_one<T_IQ2_S>(cc);
+  pf_prep_smem_one<T_IQ3_XXS>(cc);
+  pf_prep_smem_one<T_IQ3_S>(cc);
+  pf_prep_smem_one<T_IQ4_XS>(cc);
+  pf_prep_smem_one<T_TQ1_0>(cc);
+  pf_prep_smem_one<T_TQ2_0>(cc);
+  pf_prep_smem_one<T_MXFP4>(cc);
+  pf_prep_smem_one<T_NVFP4>(cc);
+  pf_prep_smem_one<T_NVFP3>(cc);
 }
 
 void pf_preload_gemm_kernels() {
@@ -531,6 +562,7 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     if (type == lane::kIQ3_XXS_L4) pf_launch_t<T_IQ3_XXS, true>(a, grid, s);
     else if (type == lane::kIQ3_S_L4) pf_launch_t<T_IQ3_S, true>(a, grid, s);
     else if (type == lane::kIQ2_S_L4) pf_launch_t<T_IQ2_S, true>(a, grid, s);
+    else fail("prefill: unsupported lane format {}", ggml_type_name(type));
     VX_CK(cudaGetLastError());
     return;
   }
@@ -541,7 +573,8 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
     else if (type == lane::kNL3_16) pf_launch_nl3<lane::kNL3_16>(a, grid, s);
     else if (type == lane::kNL3_8) pf_launch_nl3<lane::kNL3_8>(a, grid, s);
     else if (type == lane::kNL4_32) pf_launch_nl3<lane::kNL4_32>(a, grid, s);
-    else pf_launch_nl3<lane::kNL4_16>(a, grid, s);
+    else if (type == lane::kNL4_16) pf_launch_nl3<lane::kNL4_16>(a, grid, s);
+    else fail("prefill: unsupported nl format {}", ggml_type_name(type));
     VX_CK(cudaGetLastError());
     return;
   }
@@ -573,7 +606,11 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
       fail("prefill: F32 fallback requires valid matrix/input dimensions");
     PfGemmArgs a32 = a;
     dim3 g32 = grid;
-    if (a32.tiles && a32.n_tiles && pf_tpep_is_t64_ntiles(a32.n_tiles)) pf_tpep_split_t64_to_t32(a32, g32, s);
+    if (a32.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+      if (a32.n_tiles && pf_tpep_is_t64_ntiles(a32.n_tiles)) pf_tpep_split_t64_to_t32(a32, g32, s);
+    }
     pf_gemm_deq_rt_kernel<<<g32, kPfThreads, 0, s>>>(T_F32, a32);
     VX_CK(cudaGetLastError());
     return;
@@ -595,7 +632,11 @@ void pf_launch(uint32_t type, const PfGemmArgs& a, dim3 grid, cudaStream_t s) {
   if (deq32_rt_supported(static_cast<int>(type)) && a.K > 0 && a.K % 32 == 0) {
     PfGemmArgs a32 = a;
     dim3 g32 = grid;
-    if (a32.tiles && a32.n_tiles && pf_tpep_is_t64_ntiles(a32.n_tiles)) pf_tpep_split_t64_to_t32(a32, g32, s);
+    if (a32.tiles) {
+      int dev = 0;
+      if (cudaGetDevice(&dev) == cudaSuccess) pf_tpep_cublas_invalidate_x(dev);
+      if (a32.n_tiles && pf_tpep_is_t64_ntiles(a32.n_tiles)) pf_tpep_split_t64_to_t32(a32, g32, s);
+    }
     pf_gemm_deq_rt_kernel<<<g32, kPfThreads, 0, s>>>(static_cast<int>(type), a32);
     VX_CK(cudaGetLastError());
     return;

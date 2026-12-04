@@ -86,15 +86,12 @@ struct TpCublasApi {
       return lib != nullptr;
     };
     if (!try_open(std::getenv("VX_CUBLAS_LIB"))) {
-      static constexpr const char* kNames[] = {
+      static constexpr const char* kSonames[] = {
           "libcublas.so.12",
           "libcublas.so.13",
           "libcublas.so",
-          "/usr/local/cuda/lib64/libcublas.so.12",
-          "/usr/local/cuda/lib64/libcublas.so.13",
-          "/usr/local/cuda/lib64/libcublas.so",
       };
-      for (const char* path : kNames) {
+      for (const char* path : kSonames) {
         if (try_open(path)) break;
       }
       if (!lib) {
@@ -107,6 +104,16 @@ struct TpCublasApi {
             if (try_open((std::string(base) + sub).c_str())) break;
           }
           if (lib) break;
+        }
+      }
+      if (!lib) {
+        static constexpr const char* kFallbackPaths[] = {
+            "/usr/local/cuda/lib64/libcublas.so.12",
+            "/usr/local/cuda/lib64/libcublas.so.13",
+            "/usr/local/cuda/lib64/libcublas.so",
+        };
+        for (const char* path : kFallbackPaths) {
+          if (try_open(path)) break;
         }
       }
 #if defined(__linux__)
@@ -138,13 +145,22 @@ struct TpCublasApi {
     set_ws_fn = reinterpret_cast<decltype(set_ws_fn)>(sym("cublasSetWorkspace_v2"));
     gemm_ex_fn = reinterpret_cast<decltype(gemm_ex_fn)>(sym("cublasGemmEx"));
     ok = (create_fn && destroy_fn && set_stream_fn && gemm_ex_fn);
+    if (!ok && lib) {
+#if defined(_WIN32)
+      FreeLibrary(static_cast<HMODULE>(lib));
+#else
+      dlclose(lib);
+#endif
+      lib = nullptr;
+    }
     return ok;
   }
 };
 
 struct TpCublasDev {
   std::mutex init_mu;
-  bool init_done = false;
+  std::mutex op_mu;
+  std::atomic<bool> init_done{false};
   bool usable = false;
   void* handle = nullptr;
   void* ws = nullptr;
@@ -172,8 +188,14 @@ void pf_tpep_cublas_mark_tpep_active(int dev);
 void pf_tpep_cublas_set_active(int dev, bool active);
 bool pf_tpep_cublas_is_tpep_active(int dev);
 void pf_tpep_clear_moe_ntiles(int dev);
+void pf_tpep_shared_device_enter(int dev);
+void pf_tpep_shared_device_leave(int dev);
+bool pf_tpep_device_shared(int dev);
 bool pf_tpep_cublas_ensure_ready(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
+bool pf_tpep_cublas_ensure_ready_locked(int dev, size_t w_elems, size_t x_elems, bool need_lo, cudaStream_t s);
 void pf_tpep_cublas_prepare_x_and_gemm(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
                                        bool hilo, cudaStream_t s, float alpha = 1.0f);
+void pf_tpep_cublas_prepare_x_and_gemm_locked(TpCublasDev& D, const kern::PfGemmArgs& a, const __half* w_f16,
+                                              bool hilo, cudaStream_t s, float alpha = 1.0f);
 
 }  // namespace vx::gpu

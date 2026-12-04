@@ -12,6 +12,7 @@
 // keep their slot parked live. Incoming requests match the longest cached token prefix and prefill only the remaining
 // suffix. Snapshots are managed through the backend and memory tier.
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -31,6 +32,7 @@ enum class Finish : uint8_t { None = 0, Stop, Length, Cancel, Error, ContextFull
 const char* finish_name(Finish f);  // OpenAI finish_reason ("stop", "length", ...)
 
 struct Usage {
+  uint64_t request_id = 0; // scheduler-assigned request id
   int prompt = 0;          // prompt tokens
   int reused = 0;          // prompt tokens taken from a snapshot / parked slot (not prefilled)
   int completion = 0;      // generated tokens (the end token included)
@@ -75,7 +77,7 @@ struct CostConfig {
 
 struct SchedConfig {
   int max_active = 0;                  // concurrent requests; 0 = the backend's slots
-  int max_queue = 0;                   // max queued requests waiting for a slot (0 = unlimited; >0 rejects with HTTP 429)
+  int max_queue = 0;                   // max queued requests waiting for a slot (0 = unlimited; >0 rejects with HTTP 503)
   double queue_timeout_s = 0;          // max seconds a request may wait in queue before Finish::Error (0 = unlimited)
   double ram_guard_gb = 0;             // min available host RAM in GB before trimming cache / stopping newest request (0 = off)
   int repeat_stop_tokens = 0;          // auto-stop runaway single-token repetition loops with Finish::Length (0 = off)
@@ -140,9 +142,11 @@ class Scheduler {
   void request_wake();
   void stop();                         // finish the loop (queued and active requests end with Finish::Cancel)
   SchedStats stats() const;
+  BackendStats aggregate_backend_stats() const;
   std::string status_json() const;
   bool backend_faulted() const;
   std::string backend_fault_message() const;
+  bool all_sleeping() const;
   bool reproducible() const { return c_.reproducible; }
   const Backend& backend() const { return b_; }
 
@@ -172,16 +176,18 @@ class Scheduler {
   RadixNode* radix_match(const std::vector<int32_t>& prompt, PrefillPath path, size_t* matched_tokens) const;
   bool radix_has_exact(const std::vector<int32_t>& tokens, PrefillPath path) const;
   void drop_radix_prefix(PrefixId id);
-  int evict_radix_leaves(int need_pages);
+  int evict_radix_leaves(int need_pages, int max_nodes = 0);
   void trim_radix_cache();
   void clear_radix_cache();
   int radix_checkpoint_count() const;
   // Async lanes
   struct LaneRun;
+  bool any_lane_busy() const;
   bool use_lanes(int n_decoding);
   void launch_lane(int lane, int n_decoding);
   void finish_lane(int lane);
   void drain_lanes();
+  void drain_lanes_quietly();
   void decode_window_sync();
   void stagger_note_windows(int n, bool dual);
   DecodeItem item_for(Req& r, int need) const;
@@ -195,6 +201,7 @@ class Scheduler {
   std::deque<std::unique_ptr<Req>> inbox_;
   std::vector<uint64_t> cancel_ids_;
   bool stop_ = false, want_sleep_ = false, want_wake_ = false;
+  bool sleep_pending_ = false;
   bool backend_faulted_ = false;
   std::string backend_fault_msg_;
   std::thread th_;
@@ -208,6 +215,7 @@ class Scheduler {
   bool radix_on_ = false;
   bool ws_lent_idle_ = true;
   uint64_t next_id_ = 1, clock_ = 0;
+  uint64_t replica_tag_ = 0;
   uint64_t tick_prefill_id_ = 0;
   std::vector<int> decode_window_slots_;
   int short_pf_streak_ = 0;
@@ -227,6 +235,7 @@ class Scheduler {
   std::atomic<int> queued_count_{0};
   std::atomic<uint64_t> rr_seq_{0};
   std::chrono::steady_clock::time_point last_ram_check_{};
+  bool admit_blocked_ = false;
   std::vector<std::unique_ptr<Scheduler>> peer_replicas_;
 };
 

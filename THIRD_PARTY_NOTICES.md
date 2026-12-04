@@ -1,6 +1,6 @@
 # Third-party notices
 
-CUDAXceed (and its architecture forks such as VoltaXceed) is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
+CUDAXceed is MIT-licensed (see `LICENSE`). It includes or adapts the following third-party material.
 
 ## ggml & llama.cpp
 
@@ -38,7 +38,7 @@ SOFTWARE.
 Some kernels and functions are adapted from Strata (https://github.com/Niko1221/Strata; commit `8183c6b67162340c09b67360860177c577a65f2e`). Each adapted piece is marked at its definition with its Strata source file and function, including:
 
 - `src/kern/kv_q8.cuh`: INT8 KV cache group-64 `fp16` scale and symmetric `[-127, 127]` code layout adapted from `include/strata/kernels/kv_q8.hpp` and `src/kernels/cuda/kv_q8.cu` (`commit 8183c6b6`).
-- `src/platform/platform.h` and `src/platform/platform_common.cpp`: `ensure_cuda_runtime_env` (`CUDA_MODULE_LOADING=EAGER` startup guard, with an added host `CUDA_LAUNCH_BLOCKING` diagnostic check) adapted from `src/apps/generate.cpp` (`commit 8183c6b6`).
+- `src/platform/platform.h` and `src/platform/platform_common.cpp`: `ensure_cuda_runtime_env` (opt-in `CUDA_MODULE_LOADING=EAGER` when `VX_CUDA_EAGER_LOAD=1` and `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning) adapted from `src/apps/generate.cpp` (`commit 8183c6b6`).
 - `src/offload/sched.h`, `src/offload/sched.cpp`, `src/offload/moe_stage.h`, `src/offload/moe_stage_host.cuh`, `src/offload/engine_track.cuh`, and `src/offload/s3_registry.cpp`: `SplitPolicy::Strata` PCIe/CPU miss-share rule adapted from `src/program/generate.cpp` (`PcieAuto` / `expert_source.cpp`) and cold-expert rank `>= 7` tail-skip rule (`STRATA_ROUTE_TAIL_SKIP` / `s3_tail_skip`, `commit 8183c6b6`).
 - `src/gpu/engine.cu`, `src/kern/ops.cuh`, `src/spec/spec_engine.h`, `src/spec/spec_drafter_kernels.cuh`, and `src/spec/tree_ops.cuh`: kernel shapes and GDN stream fork layout for `gdn_conv`, `gdn_step`, `moe_plan`, `argmax`, `stamp`, `tree_gdn_conv`, `tree_gdn_step`, `tree_moe_plan`, and `commit_gdn` adapted from `verify_kernels.cu` (`gdn_conv_l2_multi`, `gdn_step_split`, `resident_plan_par`, `argmax_rows_kernel`, `gpu_stamp_kernel`, `commit 8183c6b6`).
 - `src/kern/gemv.cuh`, `src/kern/dense_gemv.cuh`, `src/kern/dense_gdn_input.cuh`, `src/kern/dense_register.h`, `src/kern/dense_tc2.cuh`, `src/kern/dense_tc2_16816.cuh`, `src/kern/dense_tc2_dispatch.cuh`, and `src/kern/hc3_expert.cuh`: warp-per-row GEMV shape (`native_q6_k_mmvq_kernel`), s-ordered split tail and power-of-two activation scale, and `q8_1_finite` / `iq_kernels` / `swiglu_q8_1_entries_kernel` expert helpers (`commit 8183c6b6`).
@@ -79,26 +79,29 @@ code. Vendored copies live in `third_party/` with their `LICENSE` file and a `SO
 - **nlohmann/json 3.12.0** (`third_party/nlohmann/`), Copyright (c) 2013-2025 Niels Lohmann, MIT (`third_party/nlohmann/LICENSE`).
   From llama.cpp's `vendor/nlohmann` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
 - **minja** (`third_party/minja/`), Copyright 2024 Google LLC, MIT (`third_party/minja/LICENSE`). From llama.cpp's `vendor/minja`
-  (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`). One change: the `is undefined` test (used by the Qwen3.8 chat template).
+  (via `lshAlgorithm/MoE-SpAc` `77bb9cf1`). Changes: added the `is undefined` test (used by the Qwen3.8 chat template) plus memory-safety and hardening fixes listed in `third_party/minja/SOURCE.txt`.
 - **cpp-httplib 0.51.0** (`third_party/httplib/`), Copyright (c) 2017 yhirose, MIT (`third_party/httplib/LICENSE`).
-  From llama.cpp's `vendor/cpp-httplib` (`anyei/llamacpp-v100` `d6c02899`). Unchanged.
+  From llama.cpp's `vendor/cpp-httplib` (`anyei/llamacpp-v100` `d6c02899`). Changes (detailed in `third_party/httplib/SOURCE.txt`): bounded `<= 64 KiB` / 50 ms unread-body draining on closing and keep-alive paths (via `Stream::set_max_read_timeout`); per-connection `SocketStream` reuse for HTTP/1.1 pipelining and shutdown-safe `keep_alive()` / `process_server_socket()`; malformed `Content-Length`, ambiguous/stacked/non-chunked `Transfer-Encoding`, and non-zero `Content-Length` combined with `Transfer-Encoding` rejection (closing keep-alive when `Content-Length: 0` accompanies chunked `Transfer-Encoding`); omission of `Content-Length: 0` on 1xx/204 responses, 400 on failed lengthless body reads, and overflow-safe `Range` parsing; case-insensitive HTTP/1.1+ `Expect: 100-continue` via `write_data()` (`length <= 0` guard) without 417 fallthrough or sending 100 to HTTP/1.0; case-insensitive multi-header `Connection` token handling and single-invocation WebSocket `pre_routing_handler_`; strict CRLF/chunk-ext/trailer validation in chunked decoding; hardened WebSocket partial read/write loops, pre-append continuation size check, and race-free pong-timeout teardown; atomic `svr_sock_` close in `Server::stop()` / `listen_internal()`; and `_WIN32` (including `_WIN64`) `INT_MAX` write clamping in `SocketStream::write()`.
 - **llama.cpp** (`third_party/llama/`), Copyright (c) 2023-2026 The ggml authors, MIT (`third_party/llama/LICENSE`),
   `anyei/llamacpp-v100` `d6c02899`: `unicode-data.cpp/.h` (unchanged); `vx_gbnf.cpp/.h` adapted from `src/llama-grammar.cpp`
   (GBNF parser and stack matcher, without vocabulary/sampler coupling; changes listed in `vx_gbnf.h`);
-  `vx_json_schema_to_grammar.cpp/.h` adapted from `common/json-schema-to-grammar.cpp`. Pristine copies of the two
+  `vx_json_schema_to_grammar.cpp/.h` adapted from `common/json-schema-to-grammar.cpp` (changes listed in `vx_json_schema_to_grammar.cpp`). Pristine copies of the two
   originals are kept next to them for comparison. `src/serve/tokenizer.cpp` follows `src/unicode.cpp`'s `qwen35`
   pre-tokenizer.
 - **Strata** (see the Strata section above for the license text): `src/serve/tokenizer.cpp` follows
   `tools/strata_tokenizer.py` (BPE order, special-token rules, byte mapping) and was checked against it (0 mismatches);
-  `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`) adapts `src/apps/generate.cpp` (`CUDA_MODULE_LOADING=EAGER`,
-  with an added host `CUDA_LAUNCH_BLOCKING` diagnostic check); `src/tier/pinned.cpp` (`should_use_madv_hugepage`, adapted from
+  `src/platform/platform_common.cpp` (`ensure_cuda_runtime_env`) adapts `src/apps/generate.cpp` (sets `CUDA_MODULE_LOADING=EAGER` on opt-in `VX_CUDA_EAGER_LOAD=1` when `CUDA_MODULE_LOADING` is unset, plus an always-on host `CUDA_LAUNCH_BLOCKING=1` diagnostic warning); `src/tier/pinned.cpp` (`should_use_madv_hugepage`, adapted from
   `src/core/pinned.cu`) advises `MADV_HUGEPAGE` by default (`VX_THP=1` or unset), performs Linux
   `/sys/kernel/mm/transparent_hugepage/enabled` and `/proc/buddyinfo` contiguous-2-MiB block checking under `VX_THP=auto`,
   and disables `MADV_HUGEPAGE` via `VX_THP=0`.
 
+## DFlash2 Architectural Reference
+
+- `src/spec/dflash2_engine.cuh` and `src/spec/dflash2_cuda.cu` are clean-room C++/CUDA implementations following the public 5-layer block-diffusion drafter architecture specification (`z-lab/dflash/dflash/model.py`; multi-layer hidden-state fusion `fc` + `hidden_norm`, bidirectional cross-attention KV conditioning, and parallel block-16 drafting). No upstream source code is copied.
+
 ## cpp-httplib
 
-`third_party/httplib/httplib.h` (`cpp-httplib` 0.51.0, https://github.com/yhirose/cpp-httplib) is included under the MIT License:
+`third_party/httplib/httplib.h` and `third_party/httplib/httplib.cpp` (`cpp-httplib` 0.51.0, https://github.com/yhirose/cpp-httplib) are included under the MIT License:
 
 ```text
 The MIT License (MIT)
@@ -126,7 +129,7 @@ SOFTWARE.
 
 ## BASALT
 
-Deployment safety and serving admission ideas in `src/serve/sched.cpp`, `src/serve/openai.cpp`, `src/serve/ollama.cpp`,
+Deployment safety and serving admission ideas in `src/serve/sched.cpp`, `src/serve/openai.cpp`,
 `src/serve/cli.cpp`, and `src/spec/sampler.cpp` (`--max-queue`, `--queue-timeout-s`, `--ram-guard-gb`, `--max-think-tokens` /
 `reasoning_budget_tokens`, `--repeat-stop`, and optional `VX_STRICT_GRAMMAR_MASK=0` fallback) are adapted from BASALT
 (https://github.com/jesdga95/basalt; commit `588a4776ed4816aad7f825b754065e045c033b0f`), used under the MIT License:

@@ -2,6 +2,7 @@
 // Exact enumeration of a randomised procedure (speculative distribution tests): the procedure draws through a
 // Decider; ScriptDecider replays a script of choices and throws Branch at the first choice past the script, so
 // enumerate() can run every complete script once and weight it by the product of its choices' probabilities.
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <vector>

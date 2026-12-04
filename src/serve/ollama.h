@@ -25,5 +25,6 @@ OllamaResult ollama_generate(Api& api, const std::string& body, const std::strin
 HttpReply ollama_tags(const std::string& model_id);
 HttpReply ollama_version();
 HttpReply ollama_show(const std::string& model_id);
+HttpReply ollama_ps(const std::string& model_id, bool sleeping);
 
 }  // namespace vx::serve

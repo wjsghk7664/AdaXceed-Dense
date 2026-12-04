@@ -59,12 +59,15 @@ bool run_window(Engine::Impl& e, const WindowIn& w, StepOut& out) {
   std::vector<PfDecodeRow> dec;
   std::vector<int> dec_row;
   for (const auto& g : groups) {
+    if (g.first < 0 || g.count < 0 || g.first + g.count > n)
+      fail("prefill track: group [{}, +{}) out of bounds ({} rows)", g.first, g.count, n);
     for (int i = g.first; i < g.first + g.count; ++i) {
       const exec::Row& r = w.rows[static_cast<size_t>(i)];
       if (!(r.flags & exec::kRowCommit)) fail("prefill track: row {} is not a committed row (speculative rows are S2's)", i);
       if (r.req != g.req) fail("prefill track: row {} outside its group's request", i);
     }
     if (g.kind == exec::GroupKind::Prefill) {
+      if (g.count == 0) continue;
       PfRequest q;
       q.req = g.req;
       for (int i = g.first; i < g.first + g.count; ++i) {
@@ -89,10 +92,11 @@ bool run_window(Engine::Impl& e, const WindowIn& w, StepOut& out) {
   out.logits.assign(static_cast<size_t>(n), {});
   out.hyper.assign(static_cast<size_t>(n), {});
   for (size_t k = 0; k < reqs.size(); ++k) {
+    if (req_count[k] <= 0) continue;
     const int last = req_first[k] + req_count[k] - 1;
     out.next[static_cast<size_t>(last)] = reqs[k].next;
     if (reqs[k].all_logits) {  // one logits row per position, in order
-      for (int i = 0; i < req_count[k]; ++i)
+      for (int i = 0; i < req_count[k] && static_cast<size_t>(i) < reqs[k].logits.size(); ++i)
         if (w.rows[static_cast<size_t>(req_first[k] + i)].flags & exec::kRowLogits)
           out.logits[static_cast<size_t>(req_first[k] + i)] = std::move(reqs[k].logits[static_cast<size_t>(i)]);
     } else if ((w.rows[static_cast<size_t>(last)].flags & exec::kRowLogits) && !reqs[k].logits.empty()) {
@@ -127,10 +131,31 @@ void run_hch_prefill(gpu::Engine::Impl& e, std::vector<gpu::PfRequest>& requests
     drained = true;  // run_finish joined cs, ks and actual HCH reader events
   } catch (...) {
     pf.run_cancel();  // if this throws, drained deliberately remains false
-    drained = true;
+    drained = !pf.close_failed && !pf.hjob_close_failed.load(std::memory_order_acquire);
     throw;
   }
 }
+struct ScopedSharedDevices {
+  std::vector<int> devs;
+  explicit ScopedSharedDevices(const std::vector<gpu::Engine::Impl*>& stages) {
+    int counts[64] = {};
+    for (auto* st : stages) {
+      if (!st) continue;
+      const int d = st->cfg.device;
+      if (d >= 0 && d < 64) ++counts[d];
+    }
+    for (int d = 0; d < 64; ++d) {
+      if (counts[d] >= 2) {
+        gpu::pf_tpep_shared_device_enter(d);
+        devs.push_back(d);
+      }
+    }
+  }
+  ~ScopedSharedDevices() {
+    for (int d : devs) gpu::pf_tpep_shared_device_leave(d);
+  }
+};
+
 // Pipelined prefill (VX_PF_PP=1): one executor per stage engine (its layers [lb, le)), each driven by its own host
 // thread - one issuing thread per card - and the passes flowing stage to stage (PfPipe, pf_engine.cuh).
 // requests[k]: stage k's requests (same slots and tokens; the last stage's carry the HCH consumer and get the logits).
@@ -140,10 +165,15 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
                         bool& drained) {
   const int n = static_cast<int>(stages.size());
   if (n < 2 || requests.size() != stages.size()) fail("prefill pipeline: {} stages, {} request lists", n, requests.size());
+  ScopedSharedDevices shared_devs(stages);
   drained = true;
   int prev_dev = 0;
   VX_CK(cudaGetDevice(&prev_dev));
-  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n));
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { (void)cudaSetDevice(dev); }
+  } dev_restore{prev_dev};
+  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n), nullptr);
   int chunk = INT_MAX;
   int stream_stages = 0;
   int ram_stream_stages = 0;
@@ -180,6 +210,10 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
   for (int k = 0; k + 1 < n && !pp_host_link; ++k) {
     const int da = stages[static_cast<size_t>(k)]->cfg.device;
     const int db = stages[static_cast<size_t>(k + 1)]->cfg.device;
+    if (auto* s7 = gpu::s7track::stage_of(*stages[static_cast<size_t>(k + 1)]); s7 && (s7->host_link || s7->pp_in_host_link)) {
+      pp_host_link = true;
+      break;
+    }
     if (da == db) continue;
     auto it = stages[static_cast<size_t>(k + 1)]->cfg.track_opts.find("s7");
     if (it != stages[static_cast<size_t>(k + 1)]->cfg.track_opts.end() &&
@@ -187,8 +221,9 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
       pp_host_link = true;
       break;
     }
-    int ok = 0, native_atomic = 0;
-    if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
+    int ok_ab = 0, ok_ba = 0, native_atomic = 0;
+    if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+        cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba ||
         cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
         !native_atomic) {
       (void)cudaGetLastError();
@@ -275,6 +310,7 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
     });
   for (auto& t : th) t.join();
   const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  setup_guard.active = false;
   bool clean = true;  // after a failure: drain without throwing, so the stage's own error is the one reported
   for (int k = 0; k < n; ++k) {
     auto& s = pipe.st[static_cast<size_t>(k)];
@@ -287,18 +323,28 @@ void run_hch_prefill_pp(const std::vector<gpu::Engine::Impl*>& stages, std::vect
         clean = false;
       }
     }
+    if (s.ex->close_failed || s.ex->hjob_close_failed.load(std::memory_order_acquire)) clean = false;
     clean = cudaDeviceSynchronize() == cudaSuccess && clean;
-    for (auto ev : s.out_ready) cudaEventDestroy(ev);
-    for (auto& evs : s.in_done_ranks)
-      for (auto ev : evs) cudaEventDestroy(ev);
     s.ex->pp = nullptr, s.ex->pp_k = -1, s.ex->pp_rank = 0, s.ex->pp_is_sender = true;
   }
   for (int k = 0; k < n; ++k) {
-    (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[0]);
-    (void)gpu::s7track::numa_pinned_free_t(pipe.st[static_cast<size_t>(k)].h_stage[1]);
+    auto& s = pipe.st[static_cast<size_t>(k)];
+    if (clean) {
+      (void)cudaSetDevice(s.device);
+      for (auto ev : s.out_ready) if (ev) (void)cudaEventDestroy(ev);
+      for (auto& evs : s.in_done_ranks) {
+        for (auto ev : evs) if (ev) (void)cudaEventDestroy(ev);
+      }
+      (void)gpu::s7track::numa_pinned_free_t(s.h_stage[0]);
+      (void)gpu::s7track::numa_pinned_free_t(s.h_stage[1]);
+    } else {
+      s.h_stage[0] = nullptr;
+      s.h_stage[1] = nullptr;
+    }
+    s.out_ready.clear();
+    for (auto& evs : s.in_done_ranks) evs.clear();
   }
-  setup_guard.active = false;
-  cudaSetDevice(prev_dev);
+  (void)cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
   if (!clean) fail("prefill pipeline: a stage did not drain");
@@ -314,10 +360,26 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
   const int n = static_cast<int>(stages.size());
   if (n < 2 || n > gpu::kPfTpMaxWorld || requests.size() != stages.size())
     fail("prefill tp_ep: {} ranks, {} request lists", n, requests.size());
+  ScopedSharedDevices shared_devs(stages);
   drained = true;
   int prev_dev = 0;
   VX_CK(cudaGetDevice(&prev_dev));
-  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n));
+  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n), nullptr);
+  struct TpEpSetupGuard {
+    std::vector<gpu::Prefiller::Impl*>& ex;
+    int prev_dev;
+    bool attached = false;
+    ~TpEpSetupGuard() {
+      if (attached) {
+        for (auto* ek : ex) {
+          if (!ek) continue;
+          ek->tpep = nullptr;
+          ek->tpep_view = {};
+        }
+      }
+      (void)cudaSetDevice(prev_dev);
+    }
+  } tpep_guard{ex, prev_dev, false};
   int chunk = INT_MAX, sub = INT_MAX, lrows = INT_MAX;
   for (int k = 0; k < n; ++k) {
     VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->cfg.device));
@@ -376,6 +438,18 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
       }
       (void)gpu::s7track::numa_pinned_free_t(hyper);
       (void)gpu::s7track::numa_pinned_free_t(term_logits);
+    }
+    void detach() {
+      for (int k = 0; k < gpu::kPfTpMaxWorld; ++k)
+        for (int s = 0; s < 2; ++s) ybuf[k][s] = nullptr;
+      for (int s = 0; s < 2; ++s) {
+        red[s] = nullptr;
+        meta_ch[s] = nullptr;
+        meta_wt[s] = nullptr;
+        meta_sg[s] = nullptr;
+      }
+      hyper = nullptr;
+      term_logits = nullptr;
     }
     ~HostStaging() { cleanup(); }
   } hs;
@@ -445,6 +519,7 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
     ek->tpep = &coord;
     ek->tpep_view = v;
   }
+  tpep_guard.attached = true;
   drained = false;
   const auto t0 = std::chrono::steady_clock::now();
   std::vector<std::exception_ptr> err(static_cast<size_t>(n));
@@ -491,11 +566,13 @@ void run_hch_prefill_tpep(const std::vector<gpu::Engine::Impl*>& stages, std::ve
         clean = false;
       }
     }
+    if (ek->close_failed || ek->hjob_close_failed.load(std::memory_order_acquire)) clean = false;
     clean = cudaDeviceSynchronize() == cudaSuccess && clean;
     ek->tpep = nullptr;
     ek->tpep_view = {};
   }
-  hs.cleanup();
+  if (clean) hs.cleanup();
+  else hs.detach();
   cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
@@ -525,10 +602,15 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
   }
   if (expect_k != stages.size()) fail("prefill hybrid: groups cover {} of {} stages", expect_k, stages.size());
 
+  ScopedSharedDevices shared_devs(stages);
   drained = true;
   int prev_dev = 0;
   VX_CK(cudaGetDevice(&prev_dev));
-  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n));
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { (void)cudaSetDevice(dev); }
+  } dev_restore{prev_dev};
+  std::vector<gpu::Prefiller::Impl*> ex(static_cast<size_t>(n), nullptr);
   int chunk = INT_MAX;
   int ram_stream_stages = 0;
   for (int k = 0; k < n; ++k) {
@@ -597,13 +679,25 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
       (void)gpu::s7track::numa_pinned_free_t(hyper);
       (void)gpu::s7track::numa_pinned_free_t(term_logits);
     }
+    void detach() {
+      for (int k = 0; k < gpu::kPfTpMaxWorld; ++k)
+        for (int s = 0; s < 2; ++s) ybuf[k][s] = nullptr;
+      for (int s = 0; s < 2; ++s) {
+        red[s] = nullptr;
+        meta_ch[s] = nullptr;
+        meta_wt[s] = nullptr;
+        meta_sg[s] = nullptr;
+      }
+      hyper = nullptr;
+      term_logits = nullptr;
+    }
     ~HybridHostStaging() { cleanup(); }
   };
 
   gpu::PfPipe pipe;
   pipe.passes = static_cast<int>((tokens + static_cast<size_t>(chunk) - 1) / static_cast<size_t>(chunk));
   pipe.host_link = true;
-  pipe.balanced_passes = true;
+  pipe.balanced_passes = !ex[0]->pf_repro_or_exact();
   pipe.st.resize(static_cast<size_t>(G));
   std::vector<std::unique_ptr<gpu::PfTpEp>> coords(static_cast<size_t>(G));
   std::vector<std::unique_ptr<HybridHostStaging>> hs_list(static_cast<size_t>(G));
@@ -814,6 +908,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
   }
   for (auto& t : th) t.join();
   const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+  setup_guard.active = false;
   bool clean = true;
   for (int k = 0; k < n; ++k) {
     auto* ek = ex[static_cast<size_t>(k)];
@@ -826,6 +921,7 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
         clean = false;
       }
     }
+    if (ek->close_failed || ek->hjob_close_failed.load(std::memory_order_acquire)) clean = false;
     clean = cudaDeviceSynchronize() == cudaSuccess && clean;
     ek->pp = nullptr;
     ek->pp_k = -1;
@@ -836,23 +932,30 @@ void run_hch_prefill_hybrid(const std::vector<gpu::Engine::Impl*>& stages,
   }
   for (int g = 0; g < G; ++g) {
     auto& ps = pipe.st[static_cast<size_t>(g)];
-    if (!ps.out_ready.empty()) {
-      (void)cudaSetDevice(ps.device);
-      for (auto ev : ps.out_ready) cudaEventDestroy(ev);
-    }
-    const auto& grp = groups[static_cast<size_t>(g)];
-    for (size_t r = 0; r < ps.in_done_ranks.size(); ++r) {
-      if (!ps.in_done_ranks[r].empty()) {
-        (void)cudaSetDevice(stages[grp.stage_begin + r]->cfg.device);
-        for (auto ev : ps.in_done_ranks[r]) cudaEventDestroy(ev);
+    if (clean) {
+      if (!ps.out_ready.empty()) {
+        (void)cudaSetDevice(ps.device);
+        for (auto ev : ps.out_ready) if (ev) (void)cudaEventDestroy(ev);
       }
+      const auto& grp = groups[static_cast<size_t>(g)];
+      for (size_t r = 0; r < ps.in_done_ranks.size(); ++r) {
+        if (!ps.in_done_ranks[r].empty()) {
+          (void)cudaSetDevice(stages[grp.stage_begin + r]->cfg.device);
+          for (auto ev : ps.in_done_ranks[r]) if (ev) (void)cudaEventDestroy(ev);
+        }
+      }
+      (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[0]);
+      (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[1]);
+      if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->cleanup();
+    } else {
+      ps.h_stage[0] = nullptr;
+      ps.h_stage[1] = nullptr;
+      if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->detach();
     }
-    (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[0]);
-    (void)gpu::s7track::numa_pinned_free_t(ps.h_stage[1]);
-    if (hs_list[static_cast<size_t>(g)]) hs_list[static_cast<size_t>(g)]->cleanup();
+    ps.out_ready.clear();
+    for (auto& evs : ps.in_done_ranks) evs.clear();
   }
-  setup_guard.active = false;
-  cudaSetDevice(prev_dev);
+  (void)cudaSetDevice(prev_dev);
   drained = clean;
   if (first >= 0) std::rethrow_exception(err[static_cast<size_t>(first)]);
   if (!clean) fail("prefill hybrid: a stage did not drain");

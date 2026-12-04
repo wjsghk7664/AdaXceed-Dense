@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <iterator>
+#include <limits>
 
 namespace vx::tier {
 
@@ -25,7 +27,17 @@ struct PowLut {
 
 // ---- UseModel ---------------------------------------------------------------------------------------------------------
 UseModel::UseModel(size_t n_items, const UseParams& p)
-    : p_(p), ds_(std::exp2(-1.0 / p.h_short)), dl_(std::exp2(-1.0 / p.h_long)), alpha_(p.alpha0) {
+    : p_(p),
+      ds_(0.5),
+      dl_(0.5),
+      alpha_(0.5) {
+  p_.h_short = (std::isfinite(p.h_short) && p.h_short > 0.0) ? std::clamp(p.h_short, 0.05, 1e9) : 1.0;
+  p_.h_long = (std::isfinite(p.h_long) && p.h_long > 0.0) ? std::clamp(p.h_long, 0.05, 1e9) : 1.0;
+  p_.conv_tau = (std::isfinite(p.conv_tau) && p.conv_tau > 0.0) ? std::clamp(p.conv_tau, 0.05, 1e9) : 1.0;
+  p_.alpha0 = std::isfinite(p.alpha0) ? std::clamp(p.alpha0, 0.05, 0.95) : 0.5;
+  ds_ = std::exp2(-1.0 / p_.h_short);
+  dl_ = std::exp2(-1.0 / p_.h_long);
+  alpha_ = p_.alpha0;
   long_.assign(n_items, {});
   long_last_.assign(n_items, 0);
   ghost_cap_ = p.ghosts ? p.ghosts : std::max<size_t>(64, n_items / 8);
@@ -45,17 +57,24 @@ void UseModel::bump(Count& c, double d) {
 }
 
 void UseModel::set_prior(size_t item, double p) {
-  long_[item].v = static_cast<float>(std::clamp(p, 0.0, 1.0) * dl_ / (1.0 - dl_));  // rate_long() reads p back
+  if (item >= long_.size()) return;
+  const double cp = std::isfinite(p) ? std::clamp(p, 0.0, 1.0) : 0.0;
+  long_[item].v = static_cast<float>(cp * dl_ / (1.0 - dl_));  // rate_long() reads p back
   long_[item].w = static_cast<uint32_t>(w_);
 }
 
 void UseModel::begin_window() {
   double total = 0;
-  for (auto& [id, c] : conv_) total += c.rows_now;
-  const double a = 1.0 - std::exp(-1.0 / p_.conv_tau);
   for (auto& [id, c] : conv_) {
-    const double s = total > 0 ? c.rows_now / total : 0.0;
+    if (std::isfinite(c.rows_now) && c.rows_now > 0.0) total += c.rows_now;
+  }
+  const double a = 1.0 - std::exp(-1.0 / p_.conv_tau);
+  const bool valid_total = std::isfinite(total) && total > 0.0;
+  for (auto& [id, c] : conv_) {
+    const double rn = (std::isfinite(c.rows_now) && c.rows_now > 0.0) ? c.rows_now : 0.0;
+    const double s = valid_total ? std::clamp(rn / total, 0.0, 1.0) : 0.0;
     c.share = c.share > 0 || s > 0 ? c.share + a * (s - c.share) : 0.0;
+    if (!std::isfinite(c.share)) c.share = s;
     if (c.share <= 0 && s > 0) c.share = s;
     c.rows_now = 0;
   }
@@ -63,6 +82,7 @@ void UseModel::begin_window() {
 }
 
 void UseModel::use(size_t item, int conv) {
+  if (item >= long_.size()) return;
   const uint32_t tag = static_cast<uint32_t>(w_ + 1);
   if (long_last_[item] != tag) {
     bump(long_[item], dl_);
@@ -80,6 +100,7 @@ void UseModel::use(size_t item, int conv) {
 }
 
 void UseModel::activity(int conv, double rows) {
+  if (!std::isfinite(rows) || rows <= 0.0) return;
   Conv& c = conv_[conv];
   if (c.s.empty()) {
     c.s.assign(long_.size(), {});
@@ -95,13 +116,14 @@ void UseModel::end_conversation(int conv) {
 }
 
 double UseModel::rate_short(size_t item) const {
+  if (item >= long_.size()) return 0.0;
   if (conv_.size() == 1) {
     const Conv& c = conv_.begin()->second;
-    return c.share > 0 ? std::min(1.0, decayed(c.s[item], ds_) * (1.0 - ds_) / ds_) : 0.0;
+    return c.share > 0 && item < c.s.size() ? std::min(1.0, decayed(c.s[item], ds_) * (1.0 - ds_) / ds_) : 0.0;
   }
   double num = 0, den = 0;
   for (const auto& [id, c] : conv_) {
-    if (c.share <= 0) continue;
+    if (c.share <= 0 || item >= c.s.size()) continue;
     num += c.share * decayed(c.s[item], ds_);
     den += c.share;
   }
@@ -109,20 +131,28 @@ double UseModel::rate_short(size_t item) const {
   return den > 0 ? std::min(1.0, num / den * (1.0 - ds_) / ds_) : 0.0;
 }
 
-double UseModel::rate_long(size_t item) const { return std::min(1.0, decayed(long_[item], dl_) * (1.0 - dl_) / dl_); }
+double UseModel::rate_long(size_t item) const {
+  if (item >= long_.size()) return 0.0;
+  return std::min(1.0, decayed(long_[item], dl_) * (1.0 - dl_) / dl_);
+}
 
 double UseModel::p_use(size_t item) const {
-  return std::clamp(alpha_ * rate_short(item) + (1.0 - alpha_) * rate_long(item), 0.0, 1.0);
+  if (item >= long_.size()) return 0.0;
+  const double raw = alpha_ * rate_short(item) + (1.0 - alpha_) * rate_long(item);
+  return std::isfinite(raw) ? std::clamp(raw, 0.0, 1.0) : 0.0;
 }
 
 void UseModel::evicted(size_t item) {
+  if (item >= long_.size()) return;
   const uint8_t label = alpha_ * rate_short(item) >= (1.0 - alpha_) * rate_long(item) ? 1 : 2;
-  auto [it, fresh] = ghost_.try_emplace(item, label);
-  if (!fresh) {
-    it->second = label;
+  const auto existing = ghost_.find(item);
+  if (existing != ghost_.end()) {
+    existing->second.label = label;
     return;  // already in the FIFO: keep its place
   }
   ghost_fifo_.push_back(item);
+  auto node = std::prev(ghost_fifo_.end());
+  ghost_.emplace(item, GhostEntry{label, node});
   while (ghost_fifo_.size() > ghost_cap_) {
     ghost_.erase(ghost_fifo_.front());
     ghost_fifo_.pop_front();
@@ -133,16 +163,17 @@ void UseModel::demand_miss(size_t item) {
   const auto it = ghost_.find(item);
   if (it == ghost_.end()) return;
   size_t nr = 0, nf = 0;
-  for (const auto& [k, l] : ghost_) (l == 1 ? nr : nf) += 1;
+  for (const auto& [k, ge] : ghost_) (ge.label == 1 ? nr : nf) += 1;
   const double c = static_cast<double>(ghost_cap_);
-  if (it->second == 1) {
+  if (it->second.label == 1) {
     alpha_ = std::min(0.95, alpha_ + std::max(1.0, static_cast<double>(nf) / std::max<size_t>(1, nr)) / c);
     ++gh_r_;
   } else {
     alpha_ = std::max(0.05, alpha_ - std::max(1.0, static_cast<double>(nr) / std::max<size_t>(1, nf)) / c);
     ++gh_f_;
   }
-  ghost_.erase(it);  // its FIFO entry ages out harmlessly (erase of a missing key)
+  ghost_fifo_.erase(it->second.it);
+  ghost_.erase(it);
 }
 
 // ---- RamMarket ---------------------------------------------------------------------------------------------------------
@@ -176,7 +207,12 @@ RamMarket::RamMarket(std::string name, std::vector<RamClass> classes, size_t n_i
 }
 
 double RamMarket::per_byte(size_t item) const {
-  return val_[item] / static_cast<double>(cls_[static_cast<size_t>(cls_of_(item))].bytes);
+  const uint64_t bytes = cls_[static_cast<size_t>(cls_of_(item))].bytes;
+  if (bytes == 0) return 0.0;
+  const double v = val_[item];
+  if (!std::isfinite(v) || v < 0.0) return 0.0;
+  const double pb = v / static_cast<double>(bytes);
+  return std::isfinite(pb) ? pb : 0.0;
 }
 
 bool RamMarket::take_slot(size_t item, int s) {
@@ -213,10 +249,15 @@ bool RamMarket::bid(const mem::Bid& b) { return bid_keep(b, 0); }
 
 bool RamMarket::bid_keep(const mem::Bid& b, int keep_free) {
   const size_t item = index_of_(b.item);
+  if (item >= slot_.size()) {
+    ++stats_.refused;
+    return false;
+  }
   if (slot_[item] >= 0) return true;
-  val_[item] = b.value;
+  val_[item] = (std::isfinite(b.value) && b.value >= 0.0) ? b.value : 0.0;
   const size_t c = static_cast<size_t>(cls_of_(item));
-  if (static_cast<int>(free_[c].size()) > keep_free) {
+  const int kf = std::max(0, keep_free);
+  if (!free_[c].empty() && static_cast<int>(free_[c].size()) > kf) {
     const int s = free_[c].back();
     free_[c].pop_back();
     ++stats_.admitted;
@@ -233,7 +274,7 @@ bool RamMarket::bid_keep(const mem::Bid& b, int keep_free) {
         guarded(static_cast<size_t>(o))) continue;
     const double base_q = per_byte(static_cast<size_t>(o));
     const double q = s3_fifo_on_ ? s3_fifo_.effective_price(static_cast<size_t>(o), base_q) : base_q;
-    if (q < best_pb) best_pb = q, best = static_cast<int>(s);
+    if (std::isfinite(q) && q < best_pb) best_pb = q, best = static_cast<int>(s);
   }
   if (best < 0) {
     ++stats_.refused;
@@ -248,13 +289,17 @@ bool RamMarket::bid_keep(const mem::Bid& b, int keep_free) {
 }
 
 bool RamMarket::bid_demand(size_t item, double value_us) {
+  if (item >= slot_.size()) {
+    ++stats_.demand_no_room;
+    return false;
+  }
   if (slot_[item] >= 0) return true;
   const size_t c = static_cast<size_t>(cls_of_(item));
   if (free_[c].empty()) {
     ++stats_.demand_no_room;
     return false;
   }
-  val_[item] = value_us;
+  val_[item] = (std::isfinite(value_us) && value_us >= 0.0) ? value_us : 0.0;
   const int s = free_[c].back();
   free_[c].pop_back();
   ++stats_.demand;
@@ -267,30 +312,33 @@ double RamMarket::class_rent(int c) const {
 }
 
 double RamMarket::cheapest_resident(int c) const {
-  double r = -1;
+  bool have = false;
+  double r = -1.0;
   for (const int o : owner_[static_cast<size_t>(c)]) {
     if (o < 0 || leases_[static_cast<size_t>(o)] || st_[static_cast<size_t>(o)] != mem::State::Ready) continue;
     const double base_q = per_byte(static_cast<size_t>(o));
     const double q = s3_fifo_on_ ? s3_fifo_.effective_price(static_cast<size_t>(o), base_q) : base_q;
-    if (r < 0 || q < r) r = q;
+    if (!std::isfinite(q)) continue;
+    if (!have || q < r) { r = q; have = true; }
   }
   return r;
 }
 
 double RamMarket::rent() const {
-  double r = -1;
+  bool have = false;
+  double r = 0.0;
   for (int c = 0; c < n_classes(); ++c) {
     const double q = class_rent(c);
-    if (q >= 0 && (r < 0 || q < r)) r = q;
+    if (std::isfinite(q) && q >= 0.0 && (!have || q < r)) { r = q; have = true; }
   }
-  return r < 0 ? 0.0 : r;
+  return have ? r : 0.0;
 }
 
 void RamMarket::make_free(const std::vector<int>& want, std::vector<size_t>* out,
                           const std::vector<uint8_t>* zero_core, CoreZeroStats* core_stats) {
   for (size_t c = 0; c < cls_.size() && c < want.size(); ++c) {
-    const int need = want[c] - static_cast<int>(free_[c].size());
-    if (need <= 0) continue;
+    if (want[c] <= 0 || static_cast<size_t>(want[c]) <= free_[c].size()) continue;
+    const size_t need = static_cast<size_t>(want[c]) - free_[c].size();
     if (s3_fifo_on_) s3_fifo_.sweep_small(c);
     std::vector<std::pair<double, size_t>> cand, held;  // held: guarded residents, taken only if cand runs short
     for (const int o : owner_[c]) {
@@ -319,6 +367,11 @@ void RamMarket::make_free(const std::vector<int>& want, std::vector<size_t>* out
         if (core_stats) ++core_stats->classes;
       } else if (core_stats) ++core_stats->nonfinite;
     }
+    auto sanitize_pb = [](double& v) {
+      if (!std::isfinite(v)) v = (std::isinf(v) && v > 0.0) ? std::numeric_limits<double>::max() : 0.0;
+    };
+    for (auto& x : cand) sanitize_pb(x.first);
+    for (auto& x : held) sanitize_pb(x.first);
     std::vector<std::pair<double, size_t>> pinned;
     if (recency_pin_ > 0) {
       std::vector<std::pair<double, size_t>> unpinned;
@@ -366,11 +419,13 @@ size_t RamMarket::residents() const {
 
 mem::State RamMarket::state(const mem::Item& it) const {
   const size_t i = index_of_(it);
+  if (i >= slot_.size()) return mem::State::Absent;
   return leases_[i] && st_[i] == mem::State::Ready ? mem::State::Leased : st_[i];
 }
 
 mem::Acquire RamMarket::acquire(const mem::Item& it, uint32_t epoch, mem::Lease* out) {
   const size_t i = index_of_(it);
+  if (i >= slot_.size()) return mem::Acquire::Absent;
   switch (st_[i]) {
     case mem::State::Absent: return mem::Acquire::Absent;
     case mem::State::Reserved:
@@ -388,28 +443,27 @@ mem::Acquire RamMarket::acquire(const mem::Item& it, uint32_t epoch, mem::Lease*
 }
 
 void RamMarket::release(const mem::Lease& l) {
+  if (l.tier != mem::Tier::Ram) return;
   const size_t i = index_of_(l.item);
-  if (leases_[i] == 0 || slot_[i] < 0) return;
+  if (i >= leases_.size() || leases_[i] == 0 || slot_[i] < 0) return;
+  if (static_cast<uint64_t>(slot_[i]) != l.slot) return;
   const size_t c = static_cast<size_t>(cls_of_(i));
   if (gen_[c][static_cast<size_t>(slot_[i])] != l.gen) return;
-  --leases_[i];
   auto e = epoch_leases_.find(l.epoch);
   if (e == epoch_leases_.end()) return;
   auto& v = e->second;
+  bool found = false;
   for (size_t k = 0; k < v.size(); ++k)
     if (v[k].first == i && v[k].second == l.gen) {
       v.erase(v.begin() + static_cast<std::ptrdiff_t>(k));
+      --leases_[i];
+      found = true;
       break;
     }
-  if (v.empty()) epoch_leases_.erase(e);
+  if (found && v.empty()) epoch_leases_.erase(e);
 }
 
 void RamMarket::release_epoch(uint32_t epoch) {
-  if (epoch == 0xffffffffu) {
-    std::fill(admit_.begin(), admit_.end(), 0u);
-    std::fill(last_use_.begin(), last_use_.end(), 0u);
-    return;
-  }
   const auto e = epoch_leases_.find(epoch);
   if (e == epoch_leases_.end()) return;
   for (const auto& [i, g] : e->second) {
@@ -422,11 +476,13 @@ void RamMarket::release_epoch(uint32_t epoch) {
 
 void RamMarket::moving(const mem::Item& it) {
   const size_t i = index_of_(it);
+  if (i >= slot_.size()) return;
   if (st_[i] == mem::State::Reserved) st_[i] = mem::State::Moving;
 }
 
 void RamMarket::ready(const mem::Item& it, bool ok) {
   const size_t i = index_of_(it);
+  if (i >= slot_.size()) return;
   if (st_[i] != mem::State::Moving && st_[i] != mem::State::Reserved) return;
   if (ok) {
     st_[i] = mem::State::Ready;
@@ -439,10 +495,12 @@ void RamMarket::ready(const mem::Item& it, bool ok) {
   used_ -= cls_[c].bytes;
   slot_[i] = -1;
   st_[i] = mem::State::Absent;
+  if (s3_fifo_on_) s3_fifo_.on_evict_external(i, false);
 }
 
 bool RamMarket::evict(const mem::Item& it, mem::Tier) {
   const size_t i = index_of_(it);
+  if (i >= slot_.size()) return false;
   if (leases_[i] || st_[i] != mem::State::Ready) return false;
   drop(i);
   return true;

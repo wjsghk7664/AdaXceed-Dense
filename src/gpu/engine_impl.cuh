@@ -181,6 +181,8 @@ struct Engine::Impl {
   uint64_t prefill_reserve_bytes = 0;  // deferred, consumed once by the chosen placement owner
   bool loss_parent_required = false, load_ready = false, placement_planned = false;
   bool dense_payload_loaded = false, finalize_started = false;
+  bool hot_dense_uploaded = false, cold_dense_uploaded = false;
+  kern::lane::CanonBuf canon_buf[2];  // per-engine (main + pull_async) scratch for L4 gate/up fallback (freed via dev_allocs)
   bool s3_tier_ssd = false, s3_ram_capped = false;
   const Track* placement_track = nullptr;
   offload::loss::PlanIdentity loss_identity_seed;
@@ -356,10 +358,15 @@ struct Engine::Impl {
     void* p = nullptr;
     const size_t bytes = static_cast<size_t>(round_up(static_cast<int64_t>(n * sizeof(T)) + 16, 256));
     VX_CK_ALLOC(cudaMalloc(&p, bytes));
-    VX_CK(cudaMemset(p, 0, bytes));
-    dev_allocs.push_back(p);
+    try {
+      dev_allocs.push_back(p);
+    } catch (...) {
+      (void)cudaFree(p);
+      throw;
+    }
     dev_bytes += bytes;
     *tally += bytes;
+    VX_CK(cudaMemset(p, 0, bytes));
     return static_cast<T*>(p);
   }
 
@@ -438,27 +445,56 @@ struct Engine::Impl {
       const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
       return hcq8 && hc_du && t->type == T_BF16 && (nc % 32 == 0) && (ne % 32 == 0);
     };
-    auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh) {
-      if (!hcq8s || !to_q8(t, sh)) return false;
-      const std::string& tn = t->name;
-      auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
-      (void)rb; (void)raw_b;
-      const bool is_dn = tn.ends_with("_down.weight") || tn.ends_with("_down");
-      const bool is_up = tn.ends_with("_up.weight") || tn.ends_with("_up");
-      return (is_dn && nc == 10240 && nr == 320) || (is_up && nc == 320 && nr == 10240);
+    std::set<const W*> q8s_allowed, q8s_inj_allowed;
+    if (hcq8s) {
+      std::map<const W*, size_t> w_idx;
+      for (size_t idx = 0; idx < dense_list.size(); ++idx) w_idx[dense_list[idx].second] = idx;
+      auto check_hc_triple = [&](const HcW& h) {
+        auto idn = w_idx.find(&h.down);
+        auto iup = w_idx.find(&h.up);
+        if (idn == w_idx.end() || iup == w_idx.end()) return;
+        const auto* tdn = dense_list[idn->second].first;
+        const auto* tup = dense_list[iup->second].first;
+        const ShardSpec sh_dn = dense_shards[idn->second];
+        const ShardSpec sh_up = dense_shards[iup->second];
+        if (!to_q8(tdn, sh_dn) || !to_q8(tup, sh_up)) return;
+        auto [dn_nc, dn_nr, dn_rb, dn_raw] = mat_shape(tdn, sh_dn);
+        auto [up_nc, up_nr, up_rb, up_raw] = mat_shape(tup, sh_up);
+        (void)dn_rb; (void)dn_raw; (void)up_rb; (void)up_raw;
+        if (dn_nc != 10240 || dn_nr != 320 || up_nc != 320 || up_nr != 10240) return;
+        if (h.has_inject) {
+          auto iinj = w_idx.find(&h.inject);
+          if (iinj == w_idx.end()) return;
+          const auto* tinj = dense_list[iinj->second].first;
+          const ShardSpec sh_inj = dense_shards[iinj->second];
+          auto [in_nc, in_nr, in_rb, in_raw] = mat_shape(tinj, sh_inj);
+          (void)in_rb; (void)in_raw;
+          const bool inj_t_ok = (tinj->type == T_BF16 || tinj->type == T_F16 || tinj->type == T_F32);
+          if (!inj_t_ok || in_nc != 10240 || in_nr != 4) return;
+          if (tinj->type == T_BF16) q8s_inj_allowed.insert(&h.inject);
+        }
+        q8s_allowed.insert(&h.down);
+        q8s_allowed.insert(&h.up);
+      };
+      for (const auto& lw : L) {
+        check_hc_triple(lw.hc_attn);
+        check_hc_triple(lw.hc_ffn);
+      }
+      check_hc_triple(hc_out);
+    }
+    auto to_q8s = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
+      return hcq8s && w && q8s_allowed.count(w) > 0 && to_q8(t, sh);
     };
     const bool rtf16_legacy = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                                dense::hc_tc::router_f16_tc_on());
     const bool rtf16_p15 = (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
                             dense::p15::rtf16_on());
-    auto to_f16 = [&](const gguf::TensorInfo* t, ShardSpec sh) {
+    auto to_f16 = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
       if (t->type != T_BF16) return false;
       const std::string& tn = t->name;
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
       (void)rb; (void)raw_b;
-      const bool hc_inj = hcq8s && tn.find("hc_") != std::string::npos &&
-                          (tn.ends_with("_inject.weight") || tn.ends_with("_inject")) && nc == 10240 && nr == 4;
-      if (hc_inj) return true;
+      if (hcq8s && w && q8s_inj_allowed.count(w) > 0) return true;
       const bool rt_only = rtf16_p15 && tn.find("ffn_gate_inp") != std::string::npos && nc == 2560;
       if (rt_only) return true;
       if (!rtf16_legacy) return false;
@@ -467,18 +503,18 @@ struct Engine::Impl {
                          tn.find("indexer.k_proj") != std::string::npos;
       return match && (nc % 32 == 0);
     };
-    auto stored_type = [&](const gguf::TensorInfo* t, ShardSpec sh) -> int {
-      if (to_q8s(t, sh)) return 1000 + static_cast<int>(T_Q8_0);
+    auto stored_type = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) -> int {
+      if (to_q8s(t, sh, w)) return 1000 + static_cast<int>(T_Q8_0);
       if (to_q8(t, sh)) return static_cast<int>(T_Q8_0);
-      if (to_f16(t, sh)) return static_cast<int>(T_F16);
+      if (to_f16(t, sh, w)) return static_cast<int>(T_F16);
       return static_cast<int>(t->type);
     };
-    auto stored = [&](const gguf::TensorInfo* t, ShardSpec sh) {
+    auto stored = [&](const gguf::TensorInfo* t, ShardSpec sh, const W* w) {
       auto [nc, nr, rb, raw_b] = mat_shape(t, sh);
       (void)rb;
       const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
       int64_t b = static_cast<int64_t>(raw_b);
-      if (to_q8s(t, sh)) {
+      if (to_q8s(t, sh, w)) {
         const bool is_up = t->name.ends_with("_up.weight") || t->name.ends_with("_up");
         b = is_up ? (static_cast<int64_t>(nr) * dense::p15::kQ8sUpRowBytes) : static_cast<int64_t>(ne / 32 * 34);
       } else if (to_q8(t, sh)) {
@@ -496,9 +532,10 @@ struct Engine::Impl {
     uint64_t hot_mat_b = 0, cold_mat_b = 0, vtotal = 0;
     for (size_t idx = 0; idx < dense_list.size(); ++idx) {
       const auto* t = dense_list[idx].first;
+      const W* w = dense_list[idx].second;
       const ShardSpec sh = dense_shards[idx];
-      if (hot_tier(t) > 0) hot_mat_b += stored(t, sh);
-      else cold_mat_b += stored(t, sh);
+      if (hot_tier(t) > 0) hot_mat_b += stored(t, sh, w);
+      else cold_mat_b += stored(t, sh, w);
     }
     for (size_t idx = 0; idx < vec_list.size(); ++idx) {
       const uint64_t ve = vec_elems(vec_list[idx].first, vec_shards[idx]);
@@ -522,22 +559,25 @@ struct Engine::Impl {
       for (int tier : {1, 2})
         for (size_t idx = 0; idx < dense_list.size(); ++idx) {
           const auto* t = dense_list[idx].first;
+          const W* w = dense_list[idx].second;
           const ShardSpec sh = dense_shards[idx];
           if (hot_tier(t) == tier)
-            lay_hot += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh),
+            lay_hot += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh, w),
                                    static_cast<int>(sh.kind), sh.a, sh.b, static_cast<const void*>(mf.tensor_data(*t)));
         }
       for (size_t idx = 0; idx < dense_list.size(); ++idx) {
         const auto* t = dense_list[idx].first;
+        const W* w = dense_list[idx].second;
         const ShardSpec sh = dense_shards[idx];
         if (hot_tier(t) == 0)
-          lay_cold += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh),
+          lay_cold += std::format("{}|{}|{}:{}:{}|{};", t->name, stored_type(t, sh, w),
                                   static_cast<int>(sh.kind), sh.a, sh.b, static_cast<const void*>(mf.tensor_data(*t)));
       }
       if (hot_need > 0) {
         hot_cache_key = std::format("dense_hot:{:016x}:{}", weight_key_hash(lay_hot), hot_need);
         hot_dense_arena = static_cast<uint8_t*>(weight_cache_take(hot_cache_key, hot_need, &dense_hc_up_positive));
         hot_from_cache = hot_dense_arena != nullptr;
+        hot_dense_uploaded = hot_from_cache;
         if (!hot_from_cache) {
           VX_CK_ALLOC(cudaMalloc(reinterpret_cast<void**>(&hot_dense_arena), hot_need));
           VX_CK(cudaMemset(hot_dense_arena, 0, hot_need));
@@ -549,6 +589,7 @@ struct Engine::Impl {
         dense_cache_key = std::format("dense_cold:{:016x}:{}", weight_key_hash(lay_cold), cold_need);
         dense_arena = static_cast<uint8_t*>(weight_cache_take(dense_cache_key, cold_need, nullptr));
         cold_from_cache = dense_arena != nullptr;
+        cold_dense_uploaded = cold_from_cache;
         if (!cold_from_cache) {
           VX_CK_ALLOC(cudaMalloc(reinterpret_cast<void**>(&dense_arena), cold_need));
           VX_CK(cudaMemset(dense_arena, 0, cold_need));
@@ -692,7 +733,7 @@ struct Engine::Impl {
         const auto* t = dense_list[idx].first;
         if (hot_tier(t) == tier) {
           mat_off[idx] = hot_off;
-          hot_off += stored(t, dense_shards[idx]);
+          hot_off += stored(t, dense_shards[idx], dense_list[idx].second);
         }
       }
     }
@@ -700,7 +741,7 @@ struct Engine::Impl {
       const auto* t = dense_list[idx].first;
       if (hot_tier(t) == 0) {
         mat_off[idx] = cold_off;
-        cold_off += stored(t, dense_shards[idx]);
+        cold_off += stored(t, dense_shards[idx], dense_list[idx].second);
       }
     }
     size_t dense_index = 0;
@@ -717,7 +758,7 @@ struct Engine::Impl {
       w->hc_up_positive = false;
       w->hc_q8s = false;
       if (to_q8(t, sh)) {
-        const bool q8s_flag = to_q8s(t, sh);
+        const bool q8s_flag = to_q8s(t, sh, w);
         const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
         const size_t q8bytes = static_cast<size_t>(ne / 32 * 34);
         const size_t out_bytes = (q8s_flag && hc_up) ? (static_cast<size_t>(nr) * dense::p15::kQ8sUpRowBytes) : q8bytes;
@@ -746,7 +787,7 @@ struct Engine::Impl {
         hcq8_saved += static_cast<int64_t>(raw_b) - static_cast<int64_t>(out_bytes);
         continue;
       }
-      if (to_f16(t, sh)) {
+      if (to_f16(t, sh, w)) {
         const uint64_t ne = static_cast<uint64_t>(nc) * static_cast<uint64_t>(nr);
         if (copy) {
           const uint8_t* src_ptr = gather_mat(t, sh, nc, nr, rb, raw_b);
@@ -783,6 +824,8 @@ struct Engine::Impl {
       hcq8_note = std::format("HC int8 (hc_q8, lossy, default-on): {} HC down / up matrices re-quantized BF16 -> Q8_0, {:.3f} GB less dense",
                               hcq8_n, hcq8_saved / 1e9);
     if (copy_payload) {
+      if (hot_dense_arena) hot_dense_uploaded = true;
+      if (dense_arena) cold_dense_uploaded = true;
       dense_payload_loaded = true;
       for (const auto& sh : mf.shards()) sh.map.drop_cache(false);
     }
@@ -1008,6 +1051,7 @@ struct Engine::Impl {
     D.k_heads = hp.ssm_group;
     D.v_heads = hp.ssm_dt_rank;
     D.kd = hp.ssm_state;
+    if (D.v_heads <= 0) fail("gpu: invalid ssm_dt_rank {}", D.v_heads);
     D.vd = hp.ssm_inner / D.v_heads;
     D.conv_dim = 2 * D.k_heads * D.kd + D.v_heads * D.vd;
     D.q_heads = hp.n_head;
@@ -1017,6 +1061,7 @@ struct Engine::Impl {
     D.ix_dim = hp.indexer_key_length;
     for (int r : hp.compress_ratios)
       if (r > 0) D.ix_ratio = r;
+    if (D.ix_ratio <= 0) fail("gpu: invalid indexer compress ratio {}", D.ix_ratio);
     D.ix_top_blocks = hp.indexer_top_k / D.ix_ratio;
     D.n_expert = hp.n_expert;
     D.n_used = hp.n_expert_used;
@@ -1092,7 +1137,8 @@ struct Engine::Impl {
                  : "");
       }
     }
-    inv_freq.resize(D.rot / 2);
+    if (D.rot <= 0 || (D.rot % 2) != 0) fail("gpu: invalid RoPE dimension {}", D.rot);
+    inv_freq.resize(static_cast<size_t>(D.rot / 2));
     const double theta = hp.rope_base > 0 ? hp.rope_base : 1e7;
     for (int i = 0; i < D.rot / 2; ++i) inv_freq[i] = static_cast<float>(1.0 / std::pow(theta, (2.0 * i) / D.rot));
 
@@ -1121,6 +1167,7 @@ struct Engine::Impl {
       if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
         if (dense::tc2x::tx_on() || dense::tc2x::l2_txq_on()) dense::tc2x::tx_init_device();
         dense::p15::init_device();
+        dense::hc_tc::init_device();
       }
       load_ready = true;
       t_load = now_s() - t0;
@@ -1146,7 +1193,10 @@ struct Engine::Impl {
       const bool shc_want = (lb == 0 && has_model_head) && env_shc && *env_shc && std::atoi(env_shc) != 0;
       if (tpd_want && tp_world > 1 && tp_rank >= 0 && tp_rank < tp_world &&
           D_full.k_heads % tp_world == 0 && D_full.v_heads % tp_world == 0 &&
-          D_full.q_heads % tp_world == 0 && (!shc_want || D_full.HC % tp_world == 0) &&
+          D_full.q_heads % tp_world == 0 &&
+          (D_full.kv_heads % tp_world == 0 || tp_world % D_full.kv_heads == 0) &&
+          (!shc_want || (D_full.HC % tp_world == 0 && (D_full.HC % 4) == 0 &&
+                         (hp.hc_low_rank % 4) == 0 && (hp.hc_low_rank + D_full.HC) <= D_full.H)) &&
           (!has_model_head || (full_vocab % tp_world == 0 && (full_vocab / tp_world) % 4 == 0)) &&
           ((D_full.k_heads / tp_world) * D_full.vd) % 256 == 0 &&
           ((D_full.q_heads / tp_world) * D_full.hd) % 256 == 0) {
@@ -1347,7 +1397,16 @@ struct Engine::Impl {
       ple_heads_per = hp.ple_heads_per_ngram;
       if (const auto* v = mf.kv(a + "conv_kernel")) ple_kernel = static_cast<int>(v->as_int());
       if (const auto* v = mf.kv(a + "eos_token_id")) eos = v->as_int();
+      if (ple_ngram < 2 || ple_heads_per < 1)
+        fail("gpu: invalid PLE ngram={} heads_per={}", ple_ngram, ple_heads_per);
       ple_rows = (ple_ngram - 1) * ple_heads_per;
+      if (static_cast<int>(ple_mult.size()) < ple_ngram || static_cast<int>(ple_off.size()) < ple_rows ||
+          static_cast<int>(ple_sizes.size()) < ple_rows)
+        fail("gpu: PLE metadata arrays too small (mult={}, off={}, sizes={}, need ngram={} rows={})",
+             ple_mult.size(), ple_off.size(), ple_sizes.size(), ple_ngram, ple_rows);
+      for (int i = 0; i < ple_rows; ++i)
+        if (ple_sizes[static_cast<size_t>(i)] <= 0)
+          fail("gpu: PLE head_vocab_sizes[{}] must be positive (got {})", i, ple_sizes[static_cast<size_t>(i)]);
       if (ple_rows * ple_dim != D.H) fail("gpu: PLE {} rows x {} != n_embd", ple_rows, ple_dim);
       if ((ple_kernel - 1) * ple_ngram != 9) fail("gpu: the PLE ring assumes 9 history slots");
     }
@@ -1865,7 +1924,7 @@ struct Engine::Impl {
     // scratch would shrink the expert cache of runs that never use it
     if (kern::hc3::env_on() && reg.find("hc3_expert", kAnyFormat, 1, cfg.card, cfg.sel))
       for (auto& h3 : hc3_sc) h3 = kern::hc3::make_scratch([&](size_t n) { return static_cast<void*>(dalloc<uint8_t>(n + 256, &buf_bytes)); }, r, D);
-    // VX_EXP_LANE_LAYOUT=1: canon_scratch only when a layer holds L4 gate/up and runs neither hc3 nor dense2 gu4
+    // VX_EXP_LANE_LAYOUT=1: owner-local canon_buf only when a layer holds L4 gate/up and may bypass dense2 gu4
     // (0 B in default / repro / exact modes so the expert VRAM market and workspace stay identical).
     {
       int64_t max_lane_slab = 0;
@@ -1876,20 +1935,27 @@ struct Engine::Impl {
           const int bt = kern::lane::base(static_cast<int>(L[l].t_gu));
           Dims de = D;
           de.ff = L[l].exp_ff;
-          const bool use_hc3 = hc3_sc[0].groups && kern::hc3::serves(static_cast<int>(L[l].t_gu), de, C, lb + static_cast<int>(l));
-          const Entry* ge = reg.find("expert_gate_up", static_cast<uint32_t>(bt), 1, cfg.card, cfg.sel);
-          const bool use_gu4 = dense::g_expert_gu4 && dense::expert4_gate_up_supported(bt, de.H, L[l].slab_gu, de.ff) &&
-                               ge && ge->impl == "dense2";
-          if (!use_hc3 && !use_gu4)
-            need_lane_canon = true;
+          bool use_gu4_all = dense::g_expert_gu4 && dense::expert4_gate_up_supported(bt, de.H, L[l].slab_gu, de.ff);
+          if (use_gu4_all) {
+            for (int rb : buckets) {
+              const int rb_q = std::min(rb, kGemvRows);
+              const Entry* ge = reg.find("expert_gate_up", static_cast<uint32_t>(bt), rb_q, cfg.card, cfg.sel);
+              if (!ge || ge->impl != "dense2") {
+                use_gu4_all = false;
+                break;
+              }
+            }
+          }
+          if (!use_gu4_all) need_lane_canon = true;
         }
       }
-      if (need_lane_canon && max_lane_slab > 0) {
-        auto& cs = kern::lane::canon_scratch();
-        cs.buf = dalloc<uint8_t>(static_cast<size_t>(C) * 2 * static_cast<size_t>(max_lane_slab), &buf_bytes);
-        cs.cells = dalloc<uint64_t>(C, &buf_bytes);
-        cs.max_cells = C;
-        cs.max_slab = max_lane_slab;
+      if (need_lane_canon && max_lane_slab > 0 && C > 0) {
+        for (auto& cb : canon_buf) {
+          cb.buf = dalloc<uint8_t>(static_cast<size_t>(C) * 2 * static_cast<size_t>(max_lane_slab), &buf_bytes);
+          cb.cells = dalloc<uint64_t>(static_cast<size_t>(C), &buf_bytes);
+          cb.max_cells = C;
+          cb.max_slab = max_lane_slab;
+        }
       }
     }
     dbuf = dalloc<float>(static_cast<size_t>(C) * D.H, &buf_bytes);
@@ -1996,30 +2062,43 @@ struct Engine::Impl {
   void measure_link() {
     // Pinned <-> device copies (1 warm-up + 3-sample median): link capacity estimate for placement value.
     const size_t m = std::min<size_t>(64ull << 20, slot_bytes * rows_cap * D.n_used);
-    void* h = nullptr;
-    VX_CK_ALLOC(cudaHostAlloc(&h, m, cudaHostAllocDefault));
-    std::memset(h, 1, m);
+    struct LinkGuard {
+      void* h = nullptr;
+      void* d_owned = nullptr;
+      cudaEvent_t a = nullptr;
+      cudaEvent_t b = nullptr;
+      ~LinkGuard() {
+        if (b) (void)cudaEventDestroy(b);
+        if (a) (void)cudaEventDestroy(a);
+        if (d_owned) (void)cudaFree(d_owned);
+        if (h) (void)cudaFreeHost(h);
+      }
+    } g;
+    VX_CK_ALLOC(cudaHostAlloc(&g.h, m, cudaHostAllocDefault));
+    std::memset(g.h, 1, m);
     void* d_dst = staging;
-    if (!d_dst) VX_CK_ALLOC(cudaMalloc(&d_dst, m));
-    cudaEvent_t a, b;
-    VX_CK(cudaEventCreate(&a));
-    VX_CK(cudaEventCreate(&b));
+    if (!d_dst) {
+      VX_CK_ALLOC(cudaMalloc(&g.d_owned, m));
+      d_dst = g.d_owned;
+    }
+    VX_CK(cudaEventCreate(&g.a));
+    VX_CK(cudaEventCreate(&g.b));
     auto bench_median_gbs = [&](cudaMemcpyKind kind, void* dst, const void* src) -> double {
       VX_CK(cudaMemcpyAsync(dst, src, m, kind, st));
       float samples[3] = {0.f, 0.f, 0.f};
       for (int i = 0; i < 3; ++i) {
-        VX_CK(cudaEventRecord(a, st));
+        VX_CK(cudaEventRecord(g.a, st));
         VX_CK(cudaMemcpyAsync(dst, src, m, kind, st));
-        VX_CK(cudaEventRecord(b, st));
-        VX_CK(cudaEventSynchronize(b));
-        VX_CK(cudaEventElapsedTime(&samples[i], a, b));
+        VX_CK(cudaEventRecord(g.b, st));
+        VX_CK(cudaEventSynchronize(g.b));
+        VX_CK(cudaEventElapsedTime(&samples[i], g.a, g.b));
       }
       std::sort(samples, samples + 3);
       const float med_ms = samples[1];
       return med_ms > 0.f ? static_cast<double>(m) / (med_ms * 1e-3) / 1e9 : 0.0;
     };
-    link_gbs = bench_median_gbs(cudaMemcpyHostToDevice, d_dst, h);
-    link_d2h_gbs = bench_median_gbs(cudaMemcpyDeviceToHost, h, d_dst);
+    link_gbs = bench_median_gbs(cudaMemcpyHostToDevice, d_dst, g.h);
+    link_d2h_gbs = bench_median_gbs(cudaMemcpyDeviceToHost, g.h, d_dst);
     if (const char* sl = std::getenv("VX_SIM_LINK_GBS"); sl && *sl && std::strchr(sl, ',') == nullptr && std::strchr(sl, '/') == nullptr) {
       const double lgb = std::atof(sl);
       if (lgb > 0.0) {
@@ -2027,10 +2106,6 @@ struct Engine::Impl {
         link_d2h_gbs = lgb;
       }
     }
-    VX_CK(cudaEventDestroy(a));
-    VX_CK(cudaEventDestroy(b));
-    if (!staging) VX_CK(cudaFree(d_dst));
-    VX_CK(cudaFreeHost(h));
   }
 
   void measure_hbm() {
@@ -2040,41 +2115,47 @@ struct Engine::Impl {
     const bool small_vram = (total_b > 0 && total_b <= (11ULL << 30)) || (free_b > 0 && free_b < (1ULL << 30));
     const size_t m = small_vram ? (64ull << 20) : (256ull << 20);
     const int n_iter = small_vram ? 16 : 4;
-    void *a = nullptr, *b = nullptr;
-    VX_CK_ALLOC(cudaMalloc(&a, m));
-    VX_CK_ALLOC(cudaMalloc(&b, m));
-    cudaEvent_t e0, e1;
-    VX_CK(cudaEventCreate(&e0));
-    VX_CK(cudaEventCreate(&e1));
+    struct HbmGuard {
+      void* a = nullptr;
+      void* b = nullptr;
+      cudaEvent_t e0 = nullptr;
+      cudaEvent_t e1 = nullptr;
+      ~HbmGuard() {
+        if (e1) (void)cudaEventDestroy(e1);
+        if (e0) (void)cudaEventDestroy(e0);
+        if (b) (void)cudaFree(b);
+        if (a) (void)cudaFree(a);
+      }
+    } g;
+    VX_CK_ALLOC(cudaMalloc(&g.a, m));
+    VX_CK_ALLOC(cudaMalloc(&g.b, m));
+    VX_CK(cudaEventCreate(&g.e0));
+    VX_CK(cudaEventCreate(&g.e1));
     // >= 60 ms P-state wakeup loop (up to 32 x 256 MiB D2D copies) so an idle P8 card ramps to P0 before timed events.
     {
       const int max_warm = small_vram ? 128 : 32;
       float warm_ms = 0.0f;
       for (int w = 0; w < max_warm && warm_ms < 60.0f;) {
         const int batch = std::min(2, max_warm - w);
-        VX_CK(cudaEventRecord(e0, st));
-        for (int k = 0; k < batch; ++k) VX_CK(cudaMemcpyAsync(b, a, m, cudaMemcpyDeviceToDevice, st));
-        VX_CK(cudaEventRecord(e1, st));
-        VX_CK(cudaEventSynchronize(e1));
+        VX_CK(cudaEventRecord(g.e0, st));
+        for (int k = 0; k < batch; ++k) VX_CK(cudaMemcpyAsync(g.b, g.a, m, cudaMemcpyDeviceToDevice, st));
+        VX_CK(cudaEventRecord(g.e1, st));
+        VX_CK(cudaEventSynchronize(g.e1));
         float dt = 0.0f;
-        VX_CK(cudaEventElapsedTime(&dt, e0, e1));
+        VX_CK(cudaEventElapsedTime(&dt, g.e0, g.e1));
         warm_ms += dt;
         w += batch;
       }
     }
-    VX_CK(cudaEventRecord(e0, st));
-    for (int i = 0; i < n_iter; ++i) VX_CK(cudaMemcpyAsync(b, a, m, cudaMemcpyDeviceToDevice, st));
-    VX_CK(cudaEventRecord(e1, st));
-    VX_CK(cudaEventSynchronize(e1));
+    VX_CK(cudaEventRecord(g.e0, st));
+    for (int i = 0; i < n_iter; ++i) VX_CK(cudaMemcpyAsync(g.b, g.a, m, cudaMemcpyDeviceToDevice, st));
+    VX_CK(cudaEventRecord(g.e1, st));
+    VX_CK(cudaEventSynchronize(g.e1));
     float ms = 0;
-    VX_CK(cudaEventElapsedTime(&ms, e0, e1));
+    VX_CK(cudaEventElapsedTime(&ms, g.e0, g.e1));
     hbm_gbs = ms > 0 ? 2.0 * static_cast<double>(n_iter) * static_cast<double>(m) / (ms * 1e-3) / 1e9 : 0;
     cfg.card.hbm_gbs = hbm_gbs;
     VX_CK(cudaDriverGetVersion(&cfg.card.driver));
-    VX_CK(cudaEventDestroy(e0));
-    VX_CK(cudaEventDestroy(e1));
-    VX_CK(cudaFree(a));
-    VX_CK(cudaFree(b));
   }
   double hbm_gbs = 0;
 
@@ -2306,22 +2387,32 @@ struct Engine::Impl {
     // resident blobs -> VRAM through two pinned bounce buffers
     {
       const size_t bounce = 64ull << 20;
-      uint8_t* hb[2];
-      cudaEvent_t ev[2];
+      struct BounceGuard {
+        cudaStream_t st = nullptr;
+        uint8_t* hb[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        ~BounceGuard() {
+          if (st) (void)cudaStreamSynchronize(st);
+          for (int i = 0; i < 2; ++i) {
+            if (ev[i]) (void)cudaEventDestroy(ev[i]);
+            if (hb[i]) (void)cudaFreeHost(hb[i]);
+          }
+        }
+      } bg{st};
       for (int i = 0; i < 2; ++i) {
-        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&hb[i]), bounce, cudaHostAllocDefault));
-        VX_CK(cudaEventCreate(&ev[i]));
-        VX_CK(cudaEventRecord(ev[i], st));
+        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&bg.hb[i]), bounce, cudaHostAllocDefault));
+        VX_CK(cudaEventCreate(&bg.ev[i]));
+        VX_CK(cudaEventRecord(bg.ev[i], st));
       }
       int cur = 0;
       size_t fill = 0;
       uint64_t dst0 = 0, off = 0;
       auto flush = [&]() {
         if (!fill) return;
-        VX_CK(cudaMemcpyAsync(expert_arena + dst0, hb[cur], fill, cudaMemcpyHostToDevice, st));
-        VX_CK(cudaEventRecord(ev[cur], st));
+        VX_CK(cudaMemcpyAsync(expert_arena + dst0, bg.hb[cur], fill, cudaMemcpyHostToDevice, st));
+        VX_CK(cudaEventRecord(bg.ev[cur], st));
         cur ^= 1;
-        VX_CK(cudaEventSynchronize(ev[cur]));  // the other buffer is free again
+        VX_CK(cudaEventSynchronize(bg.ev[cur]));  // the other buffer is free again
         fill = 0;
       };
       auto pack_expert = [&](const LayerW& w, int e, uint8_t* dst) {
@@ -2356,19 +2447,15 @@ struct Engine::Impl {
         const size_t b16 = static_cast<size_t>(round_up(w.blob, 16));
         if (fill + b16 > bounce) flush();
         if (!fill) dst0 = off;
-        pack_expert(w, e, hb[cur] + fill);
+        pack_expert(w, e, bg.hb[cur] + fill);
         if (b16 > static_cast<size_t>(w.blob))
-          std::memset(hb[cur] + fill + w.blob, 0, b16 - static_cast<size_t>(w.blob));
+          std::memset(bg.hb[cur] + fill + w.blob, 0, b16 - static_cast<size_t>(w.blob));
         vptr[static_cast<size_t>(bd.item.layer) * E + e] = reinterpret_cast<uint64_t>(expert_arena + off);
         fill += b16;
         off += static_cast<uint64_t>(b16);
       }
       flush();
       VX_CK(cudaStreamSynchronize(st));
-      for (int i = 0; i < 2; ++i) {
-        VX_CK(cudaFreeHost(hb[i]));
-        VX_CK(cudaEventDestroy(ev[i]));
-      }
     }
     // pinned RAM pool of the other experts (mapped: the GPU pulls from it directly)
     if (ram) {
@@ -2576,6 +2663,7 @@ struct Engine::Impl {
     if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
       if (dense::tc2x::tx_on() || dense::tc2x::l2_txq_on()) dense::tc2x::tx_init_device();
       dense::p15::init_device();
+      dense::hc_tc::init_device();
     }
     for (const auto& item : dense_list) {
       const W& w = *item.second;
@@ -2616,9 +2704,9 @@ struct Engine::Impl {
   }
 
   PfRPrep& pf_r_prep_for(cudaStream_t s) {
-    if (s == st) return pf_r_prep[0];
+    if (tp_sh_st && s == tp_sh_st) return pf_r_prep[2];
     if (pf_r_sh_st && s == pf_r_sh_st) return pf_r_prep[1];
-    return pf_r_prep[2];
+    return pf_r_prep[0];
   }
 
   static int pf_r_min_rows() {
@@ -2656,7 +2744,7 @@ struct Engine::Impl {
     a.row_bytes = w.row_bytes;
     a.M = w.nrows;
     a.K = w.ncols;
-    a.raw_x = x;
+    a.raw_x = (w.type == T_F32) ? x : nullptr;
     a.raw_ldx = ldx;
     a.xh = pb.h;
     a.xl = pb.l;
@@ -2710,6 +2798,7 @@ struct Engine::Impl {
       }
       const int t = static_cast<int>(segs[i].w->type);
       const GemvArgs a0 = gemv_args(segs, i, x, ldx, R);
+      dense::ScopedSm61Dp4aDisable sm61_guard(cfg.sel.mode != Mode::Default || cfg.sel.require_batch_invariance);
       const Entry* e = fuse == Fuse::None ? need("gemv", static_cast<uint32_t>(t), R)
                            : fuse == Fuse::Inject ? pick("gemv_inject", static_cast<uint32_t>(t), R) : nullptr;
       if (fuse == Fuse::None && R == 16 && cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance) {
@@ -2725,7 +2814,8 @@ struct Engine::Impl {
         const char* env = std::getenv("VX_GEMV_T16");
         return env && *env && std::atoi(env) != 0;
       }();
-      if (gemv_t16_on && R == 16 && dense::gemv2_t16_supported(t, a0.ncols) &&
+      const bool sm61_dp4a_active = (cfg.card.cc_major == 6) && (dense::gemv2_sm61_dp4a_flag() != 0);
+      if (gemv_t16_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(t, a0.ncols) &&
           (fuse != Fuse::None || (e && e->impl == "dense2"))) {
         GemvArgs a = a0;
         a.hdr = static_cast<const exec::WindowHeader*>(d_hdr);
@@ -2789,7 +2879,8 @@ struct Engine::Impl {
   bool hc_q8s_will_run(const HcW& h) const {
     if (tp_dense_active && tp_shard_hc) return false;
     return h.down.hc_q8s && h.up.hc_q8s && h.norm &&
-           dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC);
+           dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC,
+                                        h.has_inject, static_cast<int>(h.inject.type), h.inject.ncols, h.inject.nrows);
   }
   bool hc_tc_will_run(const HcW& h, int R) const {
     if (tp_dense_active && tp_shard_hc) return false;
@@ -2912,6 +3003,12 @@ struct Engine::Impl {
   bool try_gdn_inputs(const LayerW& w, int R) {
     // The candidate kernel accepts one existing <=8-row chunk. Larger windows retain the original per_chunk path.
     if (R < 1 || R > kGemvRows || w.alpha.type != w.beta.type || w.alpha.ncols != w.beta.ncols) return false;
+    // On sm_61 when the dp4a Q4_K/Q6_K opt-in is active in Default non-invariant mode, fall back to the per-tensor gemv()
+    // path so Q4_K/Q6_K weights actually execute the sm_61 dp4a GEMV instead of the scalar fused GDN kernel.
+    if (cfg.sel.mode == Mode::Default && !cfg.sel.require_batch_invariance &&
+        cfg.card.cc_major == 6 && dense::gemv2_sm61_dp4a_flag() != 0 &&
+        (w.qkv.type == T_Q4_K || w.qkv.type == T_Q6_K || w.z.type == T_Q4_K || w.z.type == T_Q6_K))
+      return false;
     const Entry* q = pick_all("gemv", w.qkv.type, R);
     const Entry* z = pick_all("gemv", w.z.type, R);
     const Entry* ab = pick_all("gemv", w.alpha.type, R);
@@ -3159,7 +3256,7 @@ struct Engine::Impl {
     if (w.exp_ff > 0) de.ff = w.exp_ff;
     // q8_1 routed experts where they serve and the registry allows them (hc3_expert: default mode only,
     // not reproducible / exact modes; --disable hc3_expert/hc3)
-    const int layer = &w >= L.data() && &w < L.data() + L.size() ? static_cast<int>(&w - L.data()) : -1;
+    const int layer = &w >= L.data() && &w < L.data() + L.size() ? (lb + static_cast<int>(&w - L.data())) : -1;
     // NL3 gate / up (types 51-53): hc3's gulop_g3 is its default-mode GPU kernel; runs without hc3 fall back below
     // when hc3_expert is disabled or excluded by mode.
     const bool nl3 = kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu));
@@ -3170,7 +3267,7 @@ struct Engine::Impl {
       if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) && dn_e->impl == "dense2") {
         hc3_active = true;
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep);
+                          hc3_sc[cells ? 1 : 0], s, layer, n_ram == 0, skip_prep, &canon_buf[cells ? 1 : 0]);
         ck();
         return;
       }
@@ -3185,10 +3282,10 @@ struct Engine::Impl {
     }
     if (dense::expert_gate_up2_supported(static_cast<int>(w.t_gu), de, w.slab_gu) &&
         need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R)->impl == "dense2")
-      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s);
+      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
     else {
       (void)need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), R);
-      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s);
+      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, s, &canon_buf[cells ? 1 : 0]);
     }
     ck();
     if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) &&
@@ -3294,6 +3391,7 @@ struct Engine::Impl {
   // drains the stream. Keep the original exception visible even if cleanup fails.
   template <class F>
   cudaGraphExec_t capture_exec(F&& fn) {
+    VX_CK(cudaSetDevice(cfg.device));
     cudaGraph_t g = nullptr;
     cudaGraphExec_t ge = nullptr;
     VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -3334,16 +3432,24 @@ struct Engine::Impl {
     int l2_cache_bytes = 0;
     (void)cudaDeviceGetAttribute(&l2_cache_bytes, cudaDevAttrL2CacheSize, cfg.device);
     const size_t l2_flush_bytes = std::max<size_t>(8ULL << 20, static_cast<size_t>(l2_cache_bytes) * 2);
-    void* d_l2_flush = nullptr;
-    if (cudaMalloc(&d_l2_flush, l2_flush_bytes) != cudaSuccess) {
+    struct AutotuneGuard {
+      void* d_l2_flush = nullptr;
+      cudaEvent_t ev0 = nullptr;
+      cudaEvent_t ev1 = nullptr;
+      ~AutotuneGuard() {
+        if (ev1) (void)cudaEventDestroy(ev1);
+        if (ev0) (void)cudaEventDestroy(ev0);
+        if (d_l2_flush) (void)cudaFree(d_l2_flush);
+      }
+    } ag;
+    if (cudaMalloc(&ag.d_l2_flush, l2_flush_bytes) != cudaSuccess) {
       (void)cudaGetLastError();
-      d_l2_flush = nullptr;
+      ag.d_l2_flush = nullptr;
     }
     const std::string card_profile_ = cfg.card.profile();
     Registry& reg_ = reg;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    VX_CK(cudaEventCreate(&ev0));
-    VX_CK(cudaEventCreate(&ev1));
+    VX_CK(cudaEventCreate(&ag.ev0));
+    VX_CK(cudaEventCreate(&ag.ev1));
     exec::WindowHeader hdr_one{1, 1, 1, 0};
     VX_CK(cudaMemcpyAsync(d_hdr, &hdr_one, sizeof(hdr_one), cudaMemcpyHostToDevice, st));
     std::set<uint32_t> timed_formats;
@@ -3369,13 +3475,13 @@ struct Engine::Impl {
         else launch_gemv(t, a, st);
       };
       run_one();
-      if (d_l2_flush) VX_CK(cudaMemsetAsync(d_l2_flush, 0, l2_flush_bytes, st));
-      VX_CK(cudaEventRecord(ev0, st));
+      if (ag.d_l2_flush) VX_CK(cudaMemsetAsync(ag.d_l2_flush, 0, l2_flush_bytes, st));
+      VX_CK(cudaEventRecord(ag.ev0, st));
       run_one();
-      VX_CK(cudaEventRecord(ev1, st));
-      VX_CK(cudaEventSynchronize(ev1));
+      VX_CK(cudaEventRecord(ag.ev1, st));
+      VX_CK(cudaEventSynchronize(ag.ev1));
       float ms = 0.0f;
-      VX_CK(cudaEventElapsedTime(&ms, ev0, ev1));
+      VX_CK(cudaEventElapsedTime(&ms, ag.ev0, ag.ev1));
       const double kb = (static_cast<double>(w.nrows) * static_cast<double>(w.row_bytes)) / 1024.0;
       if (ms > 0.0f && kb > 0.0) {
         const double ns_per_kb = (static_cast<double>(ms) * 1e6) / kb;
@@ -3393,12 +3499,10 @@ struct Engine::Impl {
     VX_CK(cudaMemsetAsync(d_hdr, 0, sizeof(exec::WindowHeader), st));
     VX_CK(cudaMemsetAsync(mw, 0, static_cast<size_t>(D.HCH) * sizeof(float), st));
     VX_CK(cudaStreamSynchronize(st));
-    VX_CK(cudaEventDestroy(ev0));
-    VX_CK(cudaEventDestroy(ev1));
-    if (d_l2_flush) VX_CK(cudaFree(d_l2_flush));
   }
 
   void capture_graphs() {
+    VX_CK(cudaSetDevice(cfg.device));
     autotune_tc2();
     VX_CK(set_qsa_attn_max_smem(P.kv_mode, sel_stride * 4));
     const char* no_s1_gr = std::getenv("VX_NO_S1_GRAPHS");
@@ -3465,9 +3569,14 @@ struct Engine::Impl {
   // tail = the last min(ple_ngram, pos + 1) tokens of the row's history, ending with its own token at `pos`;
   // last_eos = the last EOS position before pos
   void ple_ids_for(const std::vector<int32_t>& tail, int pos, int last_eos, int64_t* ids) const {
+    if (ple_ngram < 2 || static_cast<int>(ple_mult.size()) < ple_ngram ||
+        static_cast<int>(ple_sizes.size()) < ple_rows || static_cast<int>(ple_off.size()) < ple_rows)
+      fail("gpu: invalid PLE metadata (ngram={}, rows={})", ple_ngram, ple_rows);
     const int seg = last_eos + 1;  // after the last EOS strictly before pos (virtual EOS before position 0)
-    std::vector<int64_t> shifted(ple_ngram);
-    for (int s = 0; s < ple_ngram; ++s) shifted[s] = (pos - seg >= s) ? tail[tail.size() - 1 - static_cast<size_t>(s)] : eos;
+    std::vector<int64_t> shifted(static_cast<size_t>(ple_ngram));
+    for (int s = 0; s < ple_ngram; ++s)
+      shifted[static_cast<size_t>(s)] =
+          (pos - seg >= s && static_cast<size_t>(s) < tail.size()) ? tail[tail.size() - 1 - static_cast<size_t>(s)] : eos;
     int head_i = 0;
     for (int n = 2; n <= ple_ngram; ++n) {
       uint64_t m = static_cast<uint64_t>(shifted[0]) * static_cast<uint64_t>(ple_mult[0]);
@@ -3500,7 +3609,8 @@ struct Engine::Impl {
       const exec::Row& r = w.rows[i];
       if (r.req < 0 || r.req >= static_cast<int>(reqs.size()) || !reqs[r.req].used) fail_request(r.req, "gpu: row {} names a closed request", i);
       if (r.token < 0 || r.token >= D.vocab) fail_request(r.req, "gpu: token {} outside the vocabulary", r.token);
-      if (r.parent >= static_cast<int>(i)) fail_request(r.req, "gpu: row {} has parent {} (parents come first)", i, r.parent);
+      if (r.pos < 0) fail_request(r.req, "gpu: row {} has negative position {}", i, r.pos);
+      if (r.parent < -1 || r.parent >= static_cast<int>(i)) fail_request(r.req, "gpu: row {} has parent {} (must be -1 or < {})", i, r.parent, i);
       const Req& q = reqs[r.req];
       if (w.kind == WindowKind::Decode) {
         for (size_t j = 0; j < i; ++j)
@@ -3645,6 +3755,7 @@ struct Engine::Impl {
 
   void run_window(const WindowIn& w, StepOut& out, bool timed) {
     require_ready();
+    VX_CK(cudaSetDevice(cfg.device));
     if (!close_ctl.accepts_work()) fail("gpu: engine {} is closing", engine_id);
     if (!cfg.prefill_allowed && (w.kind == WindowKind::Prefill || w.kind == WindowKind::Mixed))
       fail("gpu: caller did not declare prefill capability before placement");
@@ -3684,6 +3795,7 @@ struct Engine::Impl {
 
   void stage_run(const WindowIn& w, bool timed) {
     require_ready();
+    VX_CK(cudaSetDevice(cfg.device));
     if (!close_ctl.accepts_work()) fail("gpu: engine {} is closing", engine_id);
     if (run_staged) fail("gpu: engine {} already has a staged window awaiting launch or abort", engine_id);
     if (w.rows.empty()) return;
@@ -3716,6 +3828,7 @@ struct Engine::Impl {
   void launch_staged_run() {
     require_ready();
     if (!run_staged) return;
+    VX_CK(cudaSetDevice(cfg.device));
     const cudaGraphExec_t g = staged_graph;
     const size_t begun_n = staged_begun_n;
     staged_graph = nullptr;
@@ -3805,6 +3918,7 @@ struct Engine::Impl {
   // S7: the second half - wait for the stream, outputs, end_window, commit, timing
   void end_run(const WindowIn& w, StepOut& out, bool timed) {
     require_ready();
+    VX_CK(cudaSetDevice(cfg.device));
     const int n = static_cast<int>(w.rows.size());
     out.next.clear();
     out.verify.clear();
@@ -3908,6 +4022,7 @@ struct Engine::Impl {
   // S1's decode API: one T = 1 row per request, as a Decode window
   void step(const std::vector<StepRow>& rows, std::vector<int32_t>& next, std::vector<std::vector<float>>* lg, bool timed) {
     require_ready();
+    VX_CK(cudaSetDevice(cfg.device));
     const int n = static_cast<int>(rows.size());
     if (n <= 0) return;
     if (n > buckets.back()) fail_request(-1, "gpu: window of {} rows, the largest Decode bucket is {}", n, buckets.back());
@@ -3975,20 +4090,35 @@ struct Engine::Impl {
   void set_request_position(int req, int pos, int last_eos, const std::vector<int32_t>& hist) {
     if (req < 0 || req >= static_cast<int>(reqs.size()) || !reqs[static_cast<size_t>(req)].used)
       fail("gpu: set_position on closed request {}", req);
+    if (pos < 0 || pos > cfg.max_context)
+      fail("gpu: set_position pos={} outside [0, {}]", pos, cfg.max_context);
+    if (last_eos < -1 || (pos == 0 ? last_eos != -1 : last_eos >= pos))
+      fail("gpu: set_position last_eos={} invalid for pos={}", last_eos, pos);
+    if (kv_pool.enabled) {
+      const int keep_pages = pos > 0 ? std::min(D.max_pages, (pos + D.page - 1) / D.page) : 0;
+      kv_release_slot(req, std::max(1, keep_pages));
+      ensure_kv_pages(req, std::max(1, std::min(cfg.max_context, pos + 1)), std::min(pos, cfg.max_context));
+    }
     Req& q = reqs[static_cast<size_t>(req)];
     q.pos = pos;
     q.last_eos = last_eos;
     q.hist = hist;
-    if (kv_pool.enabled) {
-      const int keep_pages = pos > 0 ? std::min(D.max_pages, (pos + D.page - 1) / D.page) : 0;
-      kv_release_slot(req, std::max(1, keep_pages));
-      ensure_kv_pages(req, std::max(1, pos + 1), pos);
-    }
   }
 
   std::string report() const {
+    int prev = 0;
+    const bool got_dev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!got_dev) (void)cudaGetLastError();
+    const bool switched = got_dev && prev != cfg.device && (cudaSetDevice(cfg.device) == cudaSuccess);
+    struct DevRestore {
+      int prev;
+      bool switched;
+      ~DevRestore() {
+        if (switched) (void)cudaSetDevice(prev);
+      }
+    } dev_restore{prev, switched};
     size_t free_b = 0, total_b = 0;
-    cudaMemGetInfo(&free_b, &total_b);
+    (void)cudaMemGetInfo(&free_b, &total_b);
     cudaDeviceProp pr{};
     cudaGetDeviceProperties(&pr, cfg.device);
     std::string s;
@@ -4048,6 +4178,11 @@ struct Engine::Impl {
 
   void begin_close_runtime() {
     if (!device_valid_ || close_ctl.state() == exec::CloseState::Released) return;
+    struct DevRestoreGuard {
+      int prev = -1;
+      DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+      ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+    } dev_guard;
     VX_CK(cudaSetDevice(cfg.device));
     if (!close_registered) {
       for (const Track* t : active) {
@@ -4064,10 +4199,16 @@ struct Engine::Impl {
 
   void close_runtime() {
     if (!device_valid_ || close_ctl.state() == exec::CloseState::Released) return;
+    struct DevRestoreGuard {
+      int prev = -1;
+      DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+      ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+    } dev_guard;
     begin_close_runtime();
     VX_CK(cudaSetDevice(cfg.device));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     bool gpu_done = st == nullptr;
+    bool tp_sh_done = tp_sh_st == nullptr;
     if (st != nullptr) {
       cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
       if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
@@ -4085,7 +4226,15 @@ struct Engine::Impl {
           fail("gpu: close stream completion not proven: {}", close_ctl.error());
         }
       }
-      const auto state = close_ctl.poll(gpu_done);
+      if (!tp_sh_done) {
+        const cudaError_t result = cudaStreamQuery(tp_sh_st);
+        if (result == cudaSuccess) tp_sh_done = true;
+        else if (result != cudaErrorNotReady) {
+          close_ctl.fail(cudaGetErrorString(result));
+          fail("gpu: close shared-stream completion not proven: {}", close_ctl.error());
+        }
+      }
+      const auto state = close_ctl.poll(gpu_done && tp_sh_done);
       if (state == exec::CloseState::Drained) break;
       if (state == exec::CloseState::Failed) fail("gpu: close: {}", close_ctl.error());
       if (std::chrono::steady_clock::now() >= deadline) {
@@ -4103,14 +4252,27 @@ struct Engine::Impl {
     if (!device_valid_) {
       ram_reg_spans.clear();
       host_pool_free(ram_pool, ram_pool_size);
-      kern::lane::canon_scratch() = {};
       return;
     }
+    int prev_dev = -1;
+    const bool got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!got_prev) (void)cudaGetLastError();
+    struct DevRestoreGuard {
+      int dev;
+      bool restore;
+      ~DevRestoreGuard() {
+        if (restore) (void)cudaSetDevice(dev);
+      }
+    } dev_guard{prev_dev, got_prev};
     try { close_runtime(); }
     catch (const std::exception& e) {
       // A destructor cannot report recoverable failure or free memory whose
       // users may still be running: retain allocations rather than crashing the process.
       std::fprintf(stderr, "gpu: close completion not proven during destruction (%s); retaining allocations\n", e.what());
+      (void)ple_reader.release();
+      return;
+    } catch (...) {
+      std::fprintf(stderr, "gpu: close completion not proven during destruction (unknown error); retaining allocations\n");
       (void)ple_reader.release();
       return;
     }
@@ -4128,13 +4290,18 @@ struct Engine::Impl {
     ram_reg_spans.clear();
     host_pool_free(ram_pool, ram_pool_size);
     ram_expert_host.clear();
-    kern::lane::canon_scratch() = {};
+    canon_buf[0] = {};
+    canon_buf[1] = {};
     if (dev_ok) {
       for (void* p : dev_allocs) (void)cudaFree(p);
-      if (!hot_cache_key.empty() && hot_dense_arena)
-        weight_cache_give(hot_cache_key, hot_dense_arena, hot_dense_bytes, &dense_hc_up_positive);
-      if (!dense_cache_key.empty() && dense_arena)
-        weight_cache_give(dense_cache_key, dense_arena, cold_dense_bytes, nullptr);  // kept for the next engine
+      if (!hot_cache_key.empty() && hot_dense_arena) {
+        if (hot_dense_uploaded) weight_cache_give(hot_cache_key, hot_dense_arena, hot_dense_bytes, &dense_hc_up_positive);
+        else (void)cudaFree(hot_dense_arena);
+      }
+      if (!dense_cache_key.empty() && dense_arena) {
+        if (cold_dense_uploaded) weight_cache_give(dense_cache_key, dense_arena, cold_dense_bytes, nullptr);  // kept for the next engine
+        else (void)cudaFree(dense_arena);
+      }
       if (kv_pool.h_bt) (void)cudaFreeHost(kv_pool.h_bt);
       if (h_in) (void)cudaFreeHost(h_in);
       if (h_out) (void)cudaFreeHost(h_out);

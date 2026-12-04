@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -11,7 +12,9 @@
 #include <exception>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <numeric>
+#include <unordered_set>
 
 #include "core/error.h"
 #include "kern/expert_lane_layout.h"
@@ -62,6 +65,12 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
       use_(static_cast<size_t>(n_layers) * n_expert, cfg.use) {
   if (static_cast<int>(src_.size()) != NL_) fail("tier: {} layer sources for {} layers", src_.size(), NL_);
   if (E_ % 32) fail("tier: {} experts (not a multiple of 32)", E_);
+  cfg_.idle_ms = (std::isfinite(cfg_.idle_ms) && cfg_.idle_ms >= 0.0) ? std::min(cfg_.idle_ms, 1e9) : 50.0;
+  cfg_.idle_chunk_ms = (std::isfinite(cfg_.idle_chunk_ms) && cfg_.idle_chunk_ms > 0.0) ? std::clamp(cfg_.idle_chunk_ms, 1e-3, 1e6) : 10.0;
+  cfg_.ssd_fallback_gbs = (std::isfinite(cfg_.ssd_fallback_gbs) && cfg_.ssd_fallback_gbs > 0.0) ? std::clamp(cfg_.ssd_fallback_gbs, 1e-3, 1e4) : 0.5;
+  cfg_.hysteresis = (std::isfinite(cfg_.hysteresis) && cfg_.hysteresis >= 0.0) ? std::min(cfg_.hysteresis, 1e6) : 0.10;
+  cfg_.reserve_margin = (std::isfinite(cfg_.reserve_margin) && cfg_.reserve_margin >= 0.0) ? std::min(cfg_.reserve_margin, 1e4) : 1.5;
+  cfg_.read_lat_us = (std::isfinite(cfg_.read_lat_us) && cfg_.read_lat_us >= 0.0) ? std::min(cfg_.read_lat_us, 1e9) : 100.0;
   // size classes = distinct blob sizes (as S3's VRAM arenas); slot stride rounded to 4 KiB
   std::vector<uint64_t> cls_blob;
   cls_of_layer_.assign(static_cast<size_t>(NL_), 0);
@@ -106,11 +115,14 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
       win_direct_cold_init && !force_os_standby_init && init_avail_phys > 0 && total_item_bytes > init_avail_phys + 2'000'000'000ULL;
   use_os_standby_ = win_buffered_init && !cold_over_avail_init;
   if (const char* s_cap = std::getenv("VX_WIN_PIN_CAP_GB")) {
-    if (*s_cap && std::atof(s_cap) > 0) {
-      const uint64_t win_pin_cap = static_cast<uint64_t>(std::atof(s_cap) * 1e9);
-      if (cfg_.ram_bytes > win_pin_cap) {
-        if (use_os_standby_) cfg_.l2_bytes += cfg_.ram_bytes - win_pin_cap;
-        cfg_.ram_bytes = win_pin_cap;
+    if (*s_cap) {
+      const double cap_gb = std::atof(s_cap);
+      if (std::isfinite(cap_gb) && cap_gb > 0.0 && cap_gb <= 1e6) {
+        const uint64_t win_pin_cap = static_cast<uint64_t>(cap_gb * 1e9);
+        if (cfg_.ram_bytes > win_pin_cap) {
+          if (use_os_standby_) cfg_.l2_bytes += cfg_.ram_bytes - win_pin_cap;
+          cfg_.ram_bytes = win_pin_cap;
+        }
       }
     }
   } else {
@@ -123,13 +135,18 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
       constexpr uint64_t kWinHostMargin = 3'500'000'000ULL;  // MTP host table (~1.42 GB) + PLE (~0.5 GB) + OS working set headroom
       const uint64_t safe_phys = pin_avail > kWinHostMargin ? pin_avail - kWinHostMargin : (pin_avail * 3) / 4;
       double pin_frac = 0.42;
-      if (const char* s_pf = std::getenv("VX_WIN_PIN_CAP_FRAC"); s_pf && *s_pf && std::atof(s_pf) > 0.05)
-        pin_frac = std::clamp(std::atof(s_pf), 0.10, 0.48);
+      if (const char* s_pf = std::getenv("VX_WIN_PIN_CAP_FRAC"); s_pf && *s_pf) {
+        const double pf_v = std::atof(s_pf);
+        if (std::isfinite(pf_v) && pf_v > 0.05) pin_frac = std::clamp(pf_v, 0.10, 0.48);
+      }
       uint64_t wddm_pin_max = mi.total > 0
                                   ? static_cast<uint64_t>(pin_frac * static_cast<double>(mi.total))
                                   : safe_phys;
-      if (const char* s_pincap = std::getenv("VX_WIN_PIN_CAP_GB"); s_pincap && *s_pincap && std::atof(s_pincap) > 0) {
-        wddm_pin_max = static_cast<uint64_t>(std::atof(s_pincap) * 1e9);
+      if (const char* s_pincap = std::getenv("VX_WIN_PIN_CAP_GB"); s_pincap && *s_pincap) {
+        const double pc_v = std::atof(s_pincap);
+        if (std::isfinite(pc_v) && pc_v > 0.0 && pc_v <= 1e6) {
+          wddm_pin_max = static_cast<uint64_t>(pc_v * 1e9);
+        }
       }
       const uint64_t l1_cap = std::min<uint64_t>(safe_phys, wddm_pin_max);
       if (use_os_standby_) {
@@ -191,6 +208,26 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
     pool_materialized_ = true;
     tr_.assign(nc, std::vector<Transient>(static_cast<size_t>(n_tr_)));
   }
+  struct CtorCleanup {
+    ExpertTier* self;
+    bool armed = true;
+    ~CtorCleanup() {
+      if (!armed) return;
+      if (self->log_) { std::fclose(self->log_); self->log_ = nullptr; }
+      try { self->q_.reset(); } catch (...) {}
+      for (uint8_t* b : self->bounce_) platform::free_aligned_bytes(b);
+      self->bounce_.clear();
+      if (self->ops_.dfree) {
+        for (uint64_t p : {self->dev_tab_, self->dev_bits_, self->dev_conv_, self->dev_seq_, self->dev_pf_seq_}) {
+          if (p) {
+            try { self->ops_.dfree(p); } catch (...) {}
+          }
+        }
+      }
+      self->dev_tab_ = self->dev_bits_ = self->dev_conv_ = self->dev_seq_ = self->dev_pf_seq_ = 0;
+    }
+  } ctor_cleanup{this};
+
   // device tables
   const size_t n = items();
   if (ops_.dalloc) {
@@ -215,9 +252,23 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
   coalesce_gap_ = cfg_.coalesce_gap;
   if (const char* ev = std::getenv("VX_TIER_COALESCE")) coalesce_on_ = !(*ev && std::atoi(ev) == 0);
   if (const char* ev = std::getenv("VX_TIER_COALESCE_GAP")) {
-    if (*ev) coalesce_gap_ = static_cast<uint64_t>(std::strtoull(ev, nullptr, 10));
+    if (*ev) {
+      const char* p = ev;
+      while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+      if (*p && *p != '-') {
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(p, &end, 10);
+        if (errno == 0 && end != p && *end == '\0') {
+          coalesce_gap_ = std::min<uint64_t>(static_cast<uint64_t>(v), 32ull << 20);
+        }
+      }
+    }
   }
-  q_ = std::make_unique<SsdQueue>(std::max(16, cfg_.qd), cfg_.sync_io);
+  cfg_.qd = std::clamp(cfg_.qd, 16, 4096);
+  cfg_.pf_keep = std::clamp(cfg_.pf_keep, 0, 4096);
+  cfg_.transient_per_class = std::clamp(cfg_.transient_per_class, 0, 4096);
+  q_ = std::make_unique<SsdQueue>(cfg_.qd, cfg_.sync_io);
   q_->meter().set_fallback(cfg_.ssd_fallback_gbs);
   q_->set_working_set_bytes(total_item_bytes);
   q_->set_avail_ram_bytes(init_avail_phys);
@@ -276,6 +327,7 @@ ExpertTier::ExpertTier(const TierConfig& cfg, int n_layers, int n_expert, std::v
   last_read_tr_.assign(n, 0);
   if (!cfg_.log.empty() && !(log_ = std::fopen(cfg_.log.string().c_str(), "wb")))
     fail("tier: cannot write the tier_log {}", cfg_.log.string());
+  ctor_cleanup.armed = false;
 }
 
 uint64_t ExpertTier::plan_slots_for_budget(uint64_t ram, std::vector<RamClass>& rc) {
@@ -288,25 +340,23 @@ uint64_t ExpertTier::plan_slots_for_budget(uint64_t ram, std::vector<RamClass>& 
     total_item_bytes += items_c[c] * cls_stride_[c];
     one_tr_bytes += cls_stride_[c];
   }
-  const int want_tr = cfg_.transient_per_class > 0 ? cfg_.transient_per_class : 80;
-  if (one_tr_bytes > 0 && ram >= total_item_bytes + 4 * one_tr_bytes) {
+  const int want_tr = cfg_.transient_per_class > 0 ? std::clamp(cfg_.transient_per_class, 1, 4096) : 80;
+  if (one_tr_bytes > 0 && ram >= total_item_bytes && (ram - total_item_bytes) / one_tr_bytes >= 4) {
     // Adaptive n_tr_: if all items fit in RAM, do not evict residents to SSD just to reserve transient slots.
-    n_tr_ = std::min<int>(want_tr, std::max<int>(4, static_cast<int>((ram - total_item_bytes) / one_tr_bytes)));
+    const uint64_t fit_tr = std::min<uint64_t>(static_cast<uint64_t>(want_tr), (ram - total_item_bytes) / one_tr_bytes);
+    n_tr_ = std::max<int>(4, static_cast<int>(fit_tr));
   } else {
     n_tr_ = want_tr;
   }
-  uint64_t tr_bytes = 0;
-  for (size_t c = 0; c < nc; ++c) tr_bytes += cls_stride_[c] * static_cast<uint64_t>(n_tr_);
-  const int min_tr = (one_tr_bytes > 0 && 80 * one_tr_bytes <= (ram * 4) / 5) ? 80
-                   : (one_tr_bytes > 0 && 64 * one_tr_bytes <= (ram * 4) / 5) ? 64
-                   : (one_tr_bytes > 0 && 32 * one_tr_bytes <= (ram * 4) / 5) ? 32 : 4;
+  const int min_tr = (one_tr_bytes > 0 && 80ull * one_tr_bytes <= (ram * 4) / 5) ? 80
+                   : (one_tr_bytes > 0 && 64ull * one_tr_bytes <= (ram * 4) / 5) ? 64
+                   : (one_tr_bytes > 0 && 32ull * one_tr_bytes <= (ram * 4) / 5) ? 32 : 4;
   const uint64_t tr_cap = std::max(cfg_.transient_per_class > 80 ? ram / 5 : ram / 8, static_cast<uint64_t>(min_tr) * one_tr_bytes);
-  if (ram < total_item_bytes + tr_bytes) {
-    while (n_tr_ > min_tr && tr_bytes > tr_cap) {
-      n_tr_ = std::max(min_tr, n_tr_ > 64 ? n_tr_ - 32 : n_tr_ / 2);
-      tr_bytes = 0;
-      for (size_t c = 0; c < nc; ++c) tr_bytes += cls_stride_[c] * static_cast<uint64_t>(n_tr_);
-    }
+  uint64_t tr_bytes = one_tr_bytes * static_cast<uint64_t>(n_tr_);
+  if (one_tr_bytes > 0 && ram < total_item_bytes + tr_bytes && n_tr_ > min_tr && tr_bytes > tr_cap) {
+    const uint64_t cap_n = tr_cap / one_tr_bytes;
+    n_tr_ = std::max(min_tr, static_cast<int>(std::min<uint64_t>(cap_n, static_cast<uint64_t>(n_tr_))));
+    tr_bytes = one_tr_bytes * static_cast<uint64_t>(n_tr_);
   }
   const uint64_t budget = ram > tr_bytes ? ram - tr_bytes : 0;
   double wsum = 0;
@@ -420,7 +470,11 @@ void ExpertTier::plan_l2_slots_for_budget(uint64_t l2_b) {
 void ExpertTier::rebuild_market(const std::vector<RamClass>& rc) {
   const size_t n = items();
   auto cls_of_item = [this](size_t i) { return cls_of_layer_[i / static_cast<size_t>(E_)]; };
-  auto index_of = [this](const mem::Item& it) { return static_cast<size_t>(it.layer) * static_cast<size_t>(E_) + static_cast<size_t>(it.id); };
+  auto index_of = [this](const mem::Item& it) -> size_t {
+    if (it.kind != mem::ItemKind::Expert || it.layer < 0 || it.layer >= NL_ || it.id < 0 || it.id >= E_)
+      return std::numeric_limits<size_t>::max();
+    return static_cast<size_t>(it.layer) * static_cast<size_t>(E_) + static_cast<size_t>(it.id);
+  };
   auto item_of = [this](size_t i) { return mem::Item{mem::ItemKind::Expert, static_cast<int32_t>(i / static_cast<size_t>(E_)), static_cast<int32_t>(i % static_cast<size_t>(E_))}; };
   mk_ = std::make_unique<RamMarket>("ram-experts", rc, n, cls_of_item, index_of, item_of);
   mk_->set_hysteresis(cfg_.hysteresis);
@@ -518,15 +572,16 @@ ExpertTier::~ExpertTier() {
     if (log_) { std::fclose(log_); log_ = nullptr; }
     return;
   }
-  stop();
-  {
+  bool drain_failed = false;
+  try {
+    stop();
     std::unique_lock<std::mutex> lk(mu_);
     // in-flight reads write into bounce buffers: drain all pending I/O before freeing them
     // Load-only callers have no GPU/CPU readers. Reap queued AND submitted IO,
     // retain pending destinations, run completion accounting before freeing.
-    while (!pending_.empty() || !retired_pending_.empty() || !l2_queue_.empty() ||
+    while (q_ && (!pending_.empty() || !retired_pending_.empty() || !l2_queue_.empty() ||
            !parts_queue0_.empty() || !parts_queue_pf_.empty() || !parts_queue_bg_.empty() ||
-           q_->queued() || q_->in_flight() || inflight_transforms_ > 0) {
+           q_->queued() || q_->in_flight() || inflight_transforms_ > 0)) {
       if (inflight_transforms_ > 0 && q_->in_flight() == 0 && q_->queued() == 0 && l2_queue_.empty() &&
           parts_queue0_.empty() && parts_queue_pf_.empty() && parts_queue_bg_.empty()) {
         io_pump_cv_.wait(lk, [this] { return inflight_transforms_ == 0; });
@@ -534,12 +589,29 @@ ExpertTier::~ExpertTier() {
         pump_unlocked(lk, true);
       }
     }
+  } catch (...) {
+    drain_failed = true;
+  }
+  if (drain_failed && ((q_ && q_->in_flight() > 0) || inflight_transforms_ > 0)) {
+    std::fprintf(stderr, "tier: ExpertTier drain failed in destructor; retaining active IO buffers\n");
+    arena_.leak();
+    l2_arena_.leak();
+    gate_arena_.leak();
+    pf_arena_.leak();
+    gate_ = nullptr;
+    pf_ = nullptr;
+    bounce_.clear();
+    (void)q_.release();
+    if (log_) { std::fclose(log_); log_ = nullptr; }
+    return;
   }
   q_.reset();
   for (uint8_t* b : bounce_) platform::free_aligned_bytes(b);
   if (ops_.dfree) {
     for (uint64_t p : {dev_tab_, dev_bits_, dev_conv_, dev_seq_, dev_pf_seq_})
-      if (p) ops_.dfree(p);
+      if (p) {
+        try { ops_.dfree(p); } catch (...) {}
+      }
   }
   if (log_) std::fclose(log_);
 }
@@ -614,17 +686,27 @@ void ExpertTier::l2_put(size_t item, const uint8_t* src) {
   ++st_.l2_saves;
 }
 
-double ExpertTier::ssd_gbs() const { return q_->meter().service_gbs(); }
+double ExpertTier::ssd_gbs_unlocked() const { return q_ ? q_->meter().service_gbs() : cfg_.ssd_fallback_gbs; }
+
+double ExpertTier::ssd_gbs() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return ssd_gbs_unlocked();
+}
+
+double ExpertTier::ssd_us_unlocked(int layer) const {
+  const double gbs = std::max(0.01, ssd_gbs_unlocked());
+  return static_cast<double>(blob(layer)) / (gbs * 1e3) + cfg_.read_lat_us;
+}
 
 double ExpertTier::ssd_us(int layer) const {
-  const double gbs = std::max(0.01, ssd_gbs());
-  return static_cast<double>(blob(layer)) / (gbs * 1e3) + cfg_.read_lat_us;
+  std::lock_guard<std::mutex> g(mu_);
+  return ssd_us_unlocked(layer);
 }
 
 double ExpertTier::value_of(size_t item, bool vram, double leave) const {
   const double p = use_.p_use(item);
   const double away = vram ? std::clamp(leave, 0.0, 1.0) : 1.0;
-  return p * away * ssd_us(static_cast<int>(item / static_cast<size_t>(E_))) * exposure_;
+  return p * away * ssd_us_unlocked(static_cast<int>(item / static_cast<size_t>(E_))) * exposure_;
 }
 
 void ExpertTier::set_prior(const std::vector<double>& p) {
@@ -635,7 +717,7 @@ void ExpertTier::end_conversation(int conv) {
   std::lock_guard<std::mutex> g(mu_);
   if (in_window_) fail("tier: conversation {} closed before after_window", conv);
   use_.end_conversation(conv);  // only this conversation's short state; long prior, alpha and ghosts are unchanged
-  if (mk_) mk_->release_epoch(0xffffffffu);
+  if (mk_) mk_->clear_guard_history();
 }
 
 // ---- reads ------------------------------------------------------------------------------------------------------------
@@ -988,10 +1070,16 @@ void ExpertTier::xform_worker_loop() {
       units = xform_units_;
       n_units = xform_n_units_;
     }
-    for (;;) {
-      const size_t idx = xform_next_.fetch_add(1, std::memory_order_relaxed);
-      if (idx >= n_units) break;
-      exec_xform_unit(units[idx]);
+    try {
+      for (;;) {
+        const size_t idx = xform_next_.fetch_add(1, std::memory_order_relaxed);
+        if (idx >= n_units) break;
+        exec_xform_unit(units[idx]);
+      }
+    } catch (...) {
+      xform_next_.store(n_units, std::memory_order_relaxed);
+      std::lock_guard<std::mutex> lk(xform_mu_);
+      if (!xform_err_) xform_err_ = std::current_exception();
     }
     {
       std::lock_guard<std::mutex> lk(xform_mu_);
@@ -1044,6 +1132,7 @@ double ExpertTier::run_xform_batch(const std::vector<XformJob>& jobs) {
       }
       if (!xform_threads_.empty()) {
         xform_busy_ = true;
+        xform_err_ = nullptr;
         xform_units_ = units.data();
         xform_n_units_ = units.size();
         xform_next_.store(0, std::memory_order_relaxed);
@@ -1052,16 +1141,27 @@ double ExpertTier::run_xform_batch(const std::vector<XformJob>& jobs) {
         dispatched_pool = true;
         xlk.unlock();
         xform_cv_work_.notify_all();
-        for (;;) {
-          const size_t idx = xform_next_.fetch_add(1, std::memory_order_relaxed);
-          if (idx >= units.size()) break;
-          exec_xform_unit(units[idx]);
+        std::exception_ptr local_err;
+        try {
+          for (;;) {
+            const size_t idx = xform_next_.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= units.size()) break;
+            exec_xform_unit(units[idx]);
+          }
+        } catch (...) {
+          xform_next_.store(units.size(), std::memory_order_relaxed);
+          local_err = std::current_exception();
         }
         xlk.lock();
         xform_cv_done_.wait(xlk, [this] { return xform_active_ == 0; });
+        std::exception_ptr worker_err = xform_err_;
+        xform_err_ = nullptr;
         xform_units_ = nullptr;
         xform_n_units_ = 0;
         xform_busy_ = false;
+        xlk.unlock();
+        if (local_err) std::rethrow_exception(local_err);
+        if (worker_err) std::rethrow_exception(worker_err);
       }
     }
   }
@@ -1240,7 +1340,7 @@ void ExpertTier::finish(Pending& p) {
       ssd_read_us_ += static_cast<double>(platform::now_ns() - p.t0) * 1e-3;
     }
     dev_mirror_[i] = p.dev;  // the gate writes the device entry
-    for (const uint32_t seq : p.acks) ack(seq, p.dev, p.transient >= 0 ? -2 : -1, 0);
+    for (const uint32_t seq : p.acks) ack(seq, p.dev, -2, 0);
     if (!p.from_l2 && !p.resident && p.dst && l2_arena_.base() && !closing_ && !filling_) l2_put(i, p.dst);
     if (log_ && !p.from_l2) log_read(p, 0, bytes);
     return;
@@ -1328,12 +1428,12 @@ int ExpertTier::take_transient(std::unique_lock<std::mutex>& lk, int cls, int la
         }
       }
     }
-    if (best >= 0 || !has_earlier_inflight || closing_ || io_fault_ || window_io_fault_) break;
+    if (best >= 0 || !has_earlier_inflight || closing_ || !in_window_ || io_fault_ || window_io_fault_ || cur_epoch_ != epoch) break;
     if (platform::now_ns() - t_start > 500'000'000ULL) break;
     if (attempt < 256) VX_PAUSE();
     else std::this_thread::yield();
   }
-  if (best < 0) return -1;
+  if (best < 0 || closing_ || !in_window_ || io_fault_ || window_io_fault_ || cur_epoch_ != epoch) return -1;
   Transient& x = v[static_cast<size_t>(best)];
   if (x.item >= 0) {
     *clear = static_cast<int32_t>(x.item);
@@ -1370,8 +1470,20 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
     if (ld_acquire(&r.seq) != seq) break;  // not visible yet (the head is written after the requests)
     seen_seq_ = seq;
     any = true;
+    struct GateAckGuard {
+      ExpertTier* self;
+      uint32_t seq;
+      bool armed = true;
+      ~GateAckGuard() noexcept {
+        if (!armed) return;
+        self->ack(seq, 0, -1, kAckError);
+        ++self->st_.demand_errors;
+      }
+    } ack_guard{this, seq, true};
     const int l = r.layer, e = r.expert;
-    if (closing_ || io_fault_ || window_io_fault_ || !in_window_ || r.epoch != cur_epoch_ || l < 0 || l >= NL_ || e < 0 || e >= E_) {
+    const uint32_t req_epoch = r.epoch;
+    if (closing_ || io_fault_ || window_io_fault_ || !in_window_ || req_epoch != cur_epoch_ || l < 0 || l >= NL_ || e < 0 || e >= E_) {
+      ack_guard.armed = false;
       ack(seq, 0, -1, kAckError);
       ++st_.demand_errors;
       continue;
@@ -1379,6 +1491,7 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
 #if defined(VX_ENABLE_TEST_HOOKS)
     if (inject_gate_fail.load(std::memory_order_relaxed) > 0 &&
         inject_gate_fail.fetch_sub(1, std::memory_order_acq_rel) > 0) {
+      ack_guard.armed = false;
       ack(seq, 0, -1, kAckError);
       ++st_.demand_errors;
       window_io_fault_ = true;
@@ -1388,12 +1501,14 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
     const size_t i = static_cast<size_t>(l) * static_cast<size_t>(E_) + static_cast<size_t>(e);
     const int c = cls_of_layer_[static_cast<size_t>(l)];
     if (dev_mirror_[i]) {  // already in RAM and published (the gate's bits were older)
+      ack_guard.armed = false;
       ack(seq, dev_mirror_[i], -1, 0);
       continue;
     }
     if (mk_->resident(i)) {  // a background read landed, not published yet: publish now (its slot was free)
       const uint64_t d = slot_dev(c, mk_->slot_of(i));
       dev_mirror_[i] = d;
+      ack_guard.armed = false;
       ack(seq, d, -1, 0);
       ++st_.demand_merged;
       if (pf_items_.erase(i)) ++st_.pf_used;  // s3:ssd_pf: the prefetch read landed before this layer asked
@@ -1405,6 +1520,7 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
     auto pit = pending_.find(i);
     if (pit != pending_.end()) {  // a background read is already in flight: promote its priority to grade 0
       pit->second.acks.push_back(seq);
+      ack_guard.armed = false;
       pit->second.grade = 0;
       pit->second.req_epoch = cur_epoch_;
       pit->second.retired_demand = false;
@@ -1443,11 +1559,67 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
       mk_->moving(mem::Item{mem::ItemKind::Expert, l, e});
       issue(i, slot_host(c, s), slot_dev(c, s), 0, true, -1, {});
       pending_[i].acks.push_back(seq);
+      ack_guard.armed = false;
       pending_[i].log_flags = log_rr;
       continue;
     }
     int32_t clear = -1;
-    const int t = force_tr_exhaust ? -1 : take_transient(lk, c, l, cur_epoch_, &clear);
+    const int t = force_tr_exhaust ? -1 : take_transient(lk, c, l, req_epoch, &clear);
+    if (closing_ || !in_window_ || io_fault_ || window_io_fault_ || cur_epoch_ != req_epoch) {
+      if (t >= 0) {
+        Transient& rx = tr_[static_cast<size_t>(c)][static_cast<size_t>(t)];
+        rx.item = -1;
+        rx.io_busy = false;
+        rx.publication = {};
+        rx.token = {};
+        rx.token_bound = false;
+      }
+      ack_guard.armed = false;
+      ack(seq, 0, -1, kAckError);
+      ++st_.demand_errors;
+      continue;
+    }
+    // take_transient() may pump completions and release lk; re-check whether i landed or entered pending_.
+    if (dev_mirror_[i] || mk_->resident(i) || pending_.count(i)) {
+      if (t >= 0) {
+        Transient& rx = tr_[static_cast<size_t>(c)][static_cast<size_t>(t)];
+        rx.item = -1;
+        rx.io_busy = false;
+        rx.publication = {};
+        rx.token = {};
+        rx.token_bound = false;
+      }
+      if (dev_mirror_[i]) {
+        ack_guard.armed = false;
+        ack(seq, dev_mirror_[i], clear, 0);
+        continue;
+      }
+      if (mk_->resident(i)) {
+        const uint64_t d = slot_dev(c, mk_->slot_of(i));
+        dev_mirror_[i] = d;
+        ack_guard.armed = false;
+        ack(seq, d, clear, 0);
+        ++st_.demand_merged;
+        if (pf_items_.erase(i)) ++st_.pf_used;
+        continue;
+      }
+      auto pit2 = pending_.find(i);
+      if (pit2 != pending_.end()) {
+        pit2->second.acks.push_back(seq);
+        ack_guard.armed = false;
+        pit2->second.grade = 0;
+        pit2->second.req_epoch = cur_epoch_;
+        pit2->second.retired_demand = false;
+        if (clear >= 0) clear_of_[seq] = clear;
+        for (auto* bq : {&parts_queue_bg_, &parts_queue_pf_})
+          for (auto q = bq->begin(); q != bq->end();)
+            if (q->item == i) parts_queue0_.push_back(*q), q = bq->erase(q);
+            else ++q;
+        ++st_.demand_merged;
+        if (pf_items_.erase(i)) ++st_.pf_used;
+        continue;
+      }
+    }
     if (t < 0 && !force_tr_exhaust && !cfg_.static_ram) {
       l2_protect_ = i;
       const bool bid_ok2 = mk_->bid_demand(i, v);
@@ -1457,22 +1629,39 @@ bool ExpertTier::serve_gate(std::unique_lock<std::mutex>& lk) {
         mk_->moving(mem::Item{mem::ItemKind::Expert, l, e});
         issue(i, slot_host(c, s), slot_dev(c, s), 0, true, -1, {});
         pending_[i].acks.push_back(seq);
+        ack_guard.armed = false;
         pending_[i].log_flags = log_rr;
         continue;
       }
     }
     if (t < 0) {
+      ack_guard.armed = false;
       ack(seq, 0, -1, kAckError);
       ++st_.demand_errors;
       window_io_fault_ = true;
       continue;
     }
-    tr_[static_cast<size_t>(c)][static_cast<size_t>(t)].item = static_cast<int64_t>(i);
-    tr_[static_cast<size_t>(c)][static_cast<size_t>(t)].io_busy = true;
+    Transient& tx = tr_[static_cast<size_t>(c)][static_cast<size_t>(t)];
+    tx.item = static_cast<int64_t>(i);
+    tx.io_busy = true;
+    struct TrGuard {
+      Transient* slot;
+      bool armed = true;
+      ~TrGuard() noexcept {
+        if (!armed) return;
+        slot->item = -1;
+        slot->io_busy = false;
+        slot->publication = {};
+        slot->token = {};
+        slot->token_bound = false;
+      }
+    } tr_guard{&tx, true};
     uint8_t* h = arena_.base() + tr_base_[static_cast<size_t>(c)] + cls_stride_[static_cast<size_t>(c)] * static_cast<uint64_t>(t);
     const uint64_t d = (arena_.dev() ? arena_.dev() : reinterpret_cast<uint64_t>(arena_.base())) + (h - arena_.base());
     issue(i, h, d, 0, false, t, {});
     pending_[i].acks.push_back(seq);
+    ack_guard.armed = false;
+    tr_guard.armed = false;
     pending_[i].log_flags = log_rr;
     clear_of_[seq] = clear;
     ++st_.demand_transient;
@@ -1497,7 +1686,8 @@ bool ExpertTier::serve_pf() {
     any = true;
     ++st_.pf_posted;
     const int l = r.layer, e = r.expert;
-    if (closing_ || io_fault_ || window_io_fault_ || !in_window_ || r.epoch != cur_epoch_ || l < 0 || l >= NL_ || e < 0 || e >= E_) {
+    const uint32_t req_epoch = r.epoch;
+    if (closing_ || io_fault_ || window_io_fault_ || !in_window_ || req_epoch != cur_epoch_ || l < 0 || l >= NL_ || e < 0 || e >= E_) {
       ++st_.pf_skipped;
       continue;
     }
@@ -1604,8 +1794,26 @@ bool ExpertTier::pump_unlocked(std::unique_lock<std::mutex>& lk, bool wait) {
     if (!in_window_) jobs[0].slab_mask |= 0x80u;
     inflight_transforms_ += jobs.size();
     lk.unlock();
-    const double batch_us = run_xform_batch(jobs);
+    double batch_us = 0.0;
+    std::exception_ptr xform_err;
+    try {
+      batch_us = run_xform_batch(jobs);
+    } catch (...) {
+      xform_err = std::current_exception();
+    }
     lk.lock();
+    if (xform_err) {
+      batch_io_fault_ = true;
+      for (const auto& j : jobs) {
+        auto it = pending_.find(j.item);
+        if (it != pending_.end() && it->second.read_id == j.read_id) it->second.failed = true;
+      }
+      try {
+        finalize_xform_jobs(jobs, 0.0);
+      } catch (...) {
+      }
+      std::rethrow_exception(xform_err);
+    }
     finalize_xform_jobs(jobs, batch_us);
     return true;
   }
@@ -1652,6 +1860,17 @@ std::vector<uint8_t> ExpertTier::read_cached(const std::vector<std::pair<size_t,
   std::exception_ptr first_err;
   const int nt = std::max(1, std::min(16, static_cast<int>(cfg_.touch_cpus.empty() ? 8 : cfg_.touch_cpus.size())));
   std::vector<std::thread> th;
+  struct JoinGuard {
+    std::vector<std::thread>& threads;
+    std::atomic<size_t>& next_idx;
+    size_t stop_val;
+    ~JoinGuard() {
+      next_idx.store(stop_val, std::memory_order_relaxed);
+      for (auto& x : threads)
+        if (x.joinable()) x.join();
+    }
+  } join_guard{th, next, idx.size()};
+  th.reserve(static_cast<size_t>(nt));
   for (int t = 0; t < nt; ++t)
     th.emplace_back([&, t] {
       try {
@@ -1666,9 +1885,12 @@ std::vector<uint8_t> ExpertTier::read_cached(const std::vector<std::pair<size_t,
           const BufferedFile& fg = *pc_file_[static_cast<size_t>(s.slab_file(0))];
           const BufferedFile& fu = *pc_file_[static_cast<size_t>(s.slab_file(1))];
           const BufferedFile& fd = *pc_file_[static_cast<size_t>(s.slab_file(2))];
-          fg.read(s.off_gate + e * s.slab_gu, s.slab_gu, dst);
-          fu.read(s.off_up + e * s.slab_gu, s.slab_gu, dst + s.slab_gu);
-          fd.read(s.off_down + e * s.slab_down, s.slab_down, dst + 2 * s.slab_gu);
+          const uint64_t rg = fg.read(s.off_gate + e * s.slab_gu, s.slab_gu, dst);
+          if (rg != s.slab_gu) fail("tier: short cached read on gate slab (got {} of {} bytes)", rg, s.slab_gu);
+          const uint64_t ru = fu.read(s.off_up + e * s.slab_gu, s.slab_gu, dst + s.slab_gu);
+          if (ru != s.slab_gu) fail("tier: short cached read on up slab (got {} of {} bytes)", ru, s.slab_gu);
+          const uint64_t rd = fd.read(s.off_down + e * s.slab_down, s.slab_down, dst + 2 * s.slab_gu);
+          if (rd != s.slab_down) fail("tier: short cached read on down slab (got {} of {} bytes)", rd, s.slab_down);
           const int rows = s.rows > 0 ? s.rows : 640;
           const int lt = slab_lane_base(s);
           if (lt && kern::lane::served(lt)) kern::lane::to_lane_blob(lt, dst, static_cast<int64_t>(s.slab_gu), rows, tmp);
@@ -1683,7 +1905,8 @@ std::vector<uint8_t> ExpertTier::read_cached(const std::vector<std::pair<size_t,
         if (!first_err) first_err = std::current_exception();
       }
     });
-  for (auto& x : th) x.join();
+  for (auto& x : th)
+    if (x.joinable()) x.join();
   if (first_err) std::rethrow_exception(first_err);
   for (size_t k : idx) {
     done[k] = 1;
@@ -1701,6 +1924,10 @@ size_t ExpertTier::fill(const std::vector<size_t>& list) {
   if (io_fault_ || service_fault_) fail("tier: fill after permanent IO/service failure");
   batch_io_fault_ = false;
   size_t n = 0;
+  struct FillingScope {
+    bool& flag;
+    ~FillingScope() { flag = false; }
+  } filling_scope{filling_};
   filling_ = true;
   std::vector<std::pair<size_t, uint8_t*>> placed;
   // keep the demand reserve free in classes that cannot hold all their items (an SSD tier exists there)
@@ -1727,44 +1954,125 @@ size_t ExpertTier::fill(const std::vector<size_t>& list) {
     ++n;
     placed.push_back({i, slot_host(c, mk_->slot_of(i))});
   }
-  const auto cached = read_cached(placed);
-  for (size_t k = 0; k < placed.size(); ++k) {
-    const size_t i = placed[k].first;
-    const int c = cls_of_layer_[i / static_cast<size_t>(E_)];
-    const int s = mk_->slot_of(i);
-    if (cached[k]) {  // in the slot already: as if its read had finished
-      host_tab_[i].store(placed[k].second, std::memory_order_release);
-      mk_->ready(mem::Item{mem::ItemKind::Expert, static_cast<int32_t>(i / static_cast<size_t>(E_)), static_cast<int32_t>(i % static_cast<size_t>(E_))}, true);
-      landed_.push_back(i);
-      continue;
+  std::vector<uint8_t> cached;
+  try {
+    cached = read_cached(placed);
+  } catch (...) {
+    for (const auto& [i, _] : placed) {
+      mk_->ready(mem::Item{mem::ItemKind::Expert, static_cast<int32_t>(i / static_cast<size_t>(E_)),
+                           static_cast<int32_t>(i % static_cast<size_t>(E_))},
+                 false);
     }
-    issue(i, placed[k].second, slot_dev(c, s), 2, true, -1, {});
+    throw;
+  }
+  size_t l1_issued = 0;
+  try {
+    for (size_t k = 0; k < placed.size(); ++k) {
+      const size_t i = placed[k].first;
+      const int c = cls_of_layer_[i / static_cast<size_t>(E_)];
+      const int s = mk_->slot_of(i);
+      if (cached[k]) {  // in the slot already: as if its read had finished
+        host_tab_[i].store(placed[k].second, std::memory_order_release);
+        mk_->ready(mem::Item{mem::ItemKind::Expert, static_cast<int32_t>(i / static_cast<size_t>(E_)), static_cast<int32_t>(i % static_cast<size_t>(E_))}, true);
+        l1_issued = k + 1;
+        landed_.push_back(i);
+        continue;
+      }
+      issue(i, placed[k].second, slot_dev(c, s), 2, true, -1, {});
+      l1_issued = k + 1;
+    }
+  } catch (...) {
+    for (size_t k = l1_issued; k < placed.size(); ++k) {
+      const size_t i = placed[k].first;
+      if (!pending_.count(i)) {
+        mk_->ready(mem::Item{mem::ItemKind::Expert, static_cast<int32_t>(i / static_cast<size_t>(E_)),
+                             static_cast<int32_t>(i % static_cast<size_t>(E_))},
+                   false);
+      }
+    }
+    throw;
   }
   while (!pending_.empty() || !l2_queue_.empty()) (void)pump_unlocked(lk, true);
   if (l2_arena_.base()) {
+    struct L2Cand {
+      size_t item;
+      int cls;
+      int slot;
+      uint8_t* dst;
+    };
+    std::vector<L2Cand> l2_cands;
     std::vector<std::pair<size_t, uint8_t*>> l2_placed;
+    std::unordered_set<size_t> l2_seen;
     for (const size_t i : list) {
       if (i >= items() || mk_->placed(i) || l2_slot_[i] >= 0) continue;
+      if (!l2_seen.insert(i).second) continue;
       const int l = static_cast<int>(i / static_cast<size_t>(E_));
       const int c = cls_of_layer_[static_cast<size_t>(l)];
       if (l2_free_[static_cast<size_t>(c)].empty()) continue;
       const int s = l2_free_[static_cast<size_t>(c)].back();
       l2_free_[static_cast<size_t>(c)].pop_back();
-      l2_owner_[static_cast<size_t>(c)][static_cast<size_t>(s)] = static_cast<int>(i);
-      l2_slot_[i] = s;
+      l2_cands.push_back({i, c, s, l2_slot_host(c, s)});
       l2_placed.push_back({i, l2_slot_host(c, s)});
-      ++st_.l2_fills;
     }
     if (!l2_placed.empty()) {
-      const auto l2_cached = read_cached(l2_placed);
+      std::vector<uint8_t> l2_cached;
+      try {
+        l2_cached = read_cached(l2_placed);
+      } catch (...) {
+        for (const auto& lc : l2_cands) l2_free_[static_cast<size_t>(lc.cls)].push_back(lc.slot);
+        throw;
+      }
+      // Publish only entries whose cached or SSD read succeeded; return unissued or failed slots to l2_free_.
+      std::vector<uint8_t> l2_done(l2_cands.size(), 0);
       size_t k = 0;
-      while ((k < l2_placed.size() && !io_fault_ && !batch_io_fault_) || !pending_.empty()) {
-        while (k < l2_placed.size() && !io_fault_ && !batch_io_fault_ && pending_.size() < static_cast<size_t>(q_->depth())) {
-          if (l2_cached[k]) { ++k; continue; }
-          const auto& [i, dst] = l2_placed[k++];
-          issue(i, dst, 0, 2, false, -1, {}, true);
+      try {
+        while ((k < l2_cands.size() && !io_fault_ && !batch_io_fault_) || !pending_.empty()) {
+          while (k < l2_cands.size() && !io_fault_ && !batch_io_fault_ && pending_.size() < static_cast<size_t>(q_->depth())) {
+            const auto& lc = l2_cands[k];
+            if (l2_cached[k]) {
+              l2_owner_[static_cast<size_t>(lc.cls)][static_cast<size_t>(lc.slot)] = static_cast<int>(lc.item);
+              l2_slot_[lc.item] = lc.slot;
+              l2_done[k] = 1;
+              ++st_.l2_fills;
+              ++k;
+              continue;
+            }
+            const size_t idx_cur = k++;
+            issue(lc.item, lc.dst, 0, 2, false, -1, {}, true);
+            l2_done[idx_cur] = 2;  // issued via SSD
+          }
+          (void)pump_unlocked(lk, true);
         }
-        (void)pump_unlocked(lk, true);
+      } catch (...) {
+        if (!lk.owns_lock()) lk.lock();
+        if (inflight_transforms_ > 0) io_pump_cv_.wait(lk, [this] { return inflight_transforms_ == 0; });
+        batch_io_fault_ = true;
+        bool unretired_l2_io = false;
+        for (auto& [it_id, pd] : pending_) {
+          (void)it_id;
+          if (pd.caller) {
+            pd.failed = true;
+            pd.dst = nullptr;
+            pd.done = {};
+            unretired_l2_io = true;
+          }
+        }
+        if (unretired_l2_io) io_fault_ = service_fault_ = true;
+        for (size_t j = 0; j < l2_cands.size(); ++j) {
+          if (l2_done[j] != 1) l2_free_[static_cast<size_t>(l2_cands[j].cls)].push_back(l2_cands[j].slot);
+        }
+        throw;
+      }
+      const bool had_l2_err = io_fault_ || batch_io_fault_;
+      for (size_t j = 0; j < l2_cands.size(); ++j) {
+        const auto& lc = l2_cands[j];
+        if (l2_done[j] == 2 && !had_l2_err) {
+          l2_owner_[static_cast<size_t>(lc.cls)][static_cast<size_t>(lc.slot)] = static_cast<int>(lc.item);
+          l2_slot_[lc.item] = lc.slot;
+          ++st_.l2_fills;
+        } else if (l2_done[j] != 1) {
+          l2_free_[static_cast<size_t>(lc.cls)].push_back(lc.slot);
+        }
       }
     }
   } else if (planned_l2_bytes_ > 0) {
@@ -1772,9 +2080,11 @@ size_t ExpertTier::fill(const std::vector<size_t>& list) {
     // so 0 bytes of L1 are in the OS Standby List. Now read the next planned_l2_bytes_ popular experts via grade 1
     // (FILE_FLAG_RANDOM_ACCESS) with dst=nullptr to populate the OS Standby List without committing private RAM.
     std::vector<size_t> l2_warm;
+    std::unordered_set<size_t> warm_seen;
     uint64_t warm_b = 0;
     for (const size_t i : list) {
       if (i >= items() || mk_->placed(i)) continue;
+      if (!warm_seen.insert(i).second) continue;
       const int l = static_cast<int>(i / static_cast<size_t>(E_));
       const uint64_t b = blob(l);
       if (warm_b + b > planned_l2_bytes_) continue;
@@ -1958,14 +2268,34 @@ bool ExpertTier::gds_active() const {
 }
 
 bool ExpertTier::read_into_vram(size_t item, uint64_t vram_dst, bool register_buf) {
-  if (!gds_active() || item >= items() || vram_dst == 0) return false;
+  std::unique_lock<std::mutex> lk(mu_);
+  if (!gds_active() || closing_ || in_window_ || io_fault_ || service_fault_ || item >= items() || vram_dst == 0) return false;
   const size_t l = item / static_cast<size_t>(E_), e = item % static_cast<size_t>(E_);
   const ExpertSource& s = src_[l];
   const int lt = slab_lane_base(s);
   if (lt != 0 && kern::lane::served(lt)) return false;
+  struct CallerScope {
+    bool& active;
+    ~CallerScope() { active = false; }
+  } caller_scope{caller_reading_};
+  caller_reading_ = true;
+  while ((!pending_.empty() || !l2_queue_.empty() || q_->in_flight() > 0 || q_->queued() > 0 || inflight_transforms_ > 0) && !io_fault_) {
+    (void)pump_unlocked(lk, true);
+  }
+  if (io_fault_) return false;
   void* dev_base = reinterpret_cast<void*>(static_cast<uintptr_t>(vram_dst));
   const uint64_t total_b = blob(static_cast<int>(l));
-  if (register_buf) (void)q_->register_gds_buffer(dev_base, static_cast<size_t>(total_b));
+  struct RegGuard {
+    SsdQueue* q;
+    void* buf;
+    bool armed;
+    ~RegGuard() {
+      if (armed) q->unregister_gds_buffer(buf);
+    }
+  } reg_guard{q_.get(), dev_base, false};
+  if (register_buf) {
+    reg_guard.armed = q_->register_gds_buffer(dev_base, static_cast<size_t>(total_b));
+  }
   const uint64_t off_g = s.off_gate + e * s.slab_gu;
   const uint64_t off_u = s.off_up + e * s.slab_gu;
   const uint64_t off_d = s.off_down + e * s.slab_down;
@@ -1989,9 +2319,7 @@ bool ExpertTier::read_into_vram(size_t item, uint64_t vram_dst, bool register_bu
     n_reads = 3;
     ok = (r2 == static_cast<int64_t>(s.slab_down));
   }
-  if (register_buf) q_->unregister_gds_buffer(dev_base);
   if (ok) {
-    std::lock_guard<std::mutex> g(mu_);
     st_.gds_reads += n_reads;
     st_.gds_bytes += total_b;
   }
@@ -2052,6 +2380,24 @@ bool ExpertTier::read_into_vram(const std::vector<std::pair<size_t, uint64_t>>& 
   size_t issued = 0, completed = 0;
   bool all_ok = true;
   std::vector<SsdDone> done;
+  struct GdsDrainGuard {
+    SsdQueue* q;
+    size_t& issued;
+    size_t& completed;
+    ~GdsDrainGuard() {
+      std::vector<SsdDone> tmp;
+      while (completed < issued && (q->in_flight() > 0 || q->queued() > 0)) {
+        tmp.clear();
+        try {
+          const int n = q->poll(tmp, q->in_flight() > 0);
+          completed += tmp.size();
+          if (n <= 0 && q->in_flight() == 0 && q->queued() == 0) break;
+        } catch (...) {
+          break;
+        }
+      }
+    }
+  } drain_guard{q_.get(), issued, completed};
   while (completed < reqs.size()) {
     while (issued < reqs.size() && q_->in_flight() + static_cast<int>(q_->queued()) < q_->depth()) {
       const GdsReq& gr = reqs[issued];
@@ -2086,7 +2432,11 @@ void ExpertTier::warm(const std::vector<std::pair<size_t, double>>& iv) {
   if (!pool_materialized_) fail("tier: warm before expert pool materialization");
   if (closing_) fail("tier: warm after closing");
   std::vector<std::pair<size_t, double>> v = iv;
-  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+  std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+    const double av = std::isfinite(a.second) ? a.second : -std::numeric_limits<double>::infinity();
+    const double bv = std::isfinite(b.second) ? b.second : -std::numeric_limits<double>::infinity();
+    return av > bv;
+  });
   for (const auto& [i, val] : v) {
     if (cfg_.static_ram && !filling_) break;
     if (i >= items() || mk_->placed(i) || pending_.count(i)) continue;
@@ -2316,16 +2666,16 @@ void ExpertTier::service_loop() {
     bool work = false;
     {
       std::unique_lock<std::mutex> lk(mu_);
-      work |= serve_gate(lk);
-      work |= serve_pf();
-      if (!service_fault_ && !caller_reading_) {
-        try {
+      try {
+        work |= serve_gate(lk);
+        work |= serve_pf();
+        if (!service_fault_ && !caller_reading_) {
           work |= pump_unlocked(lk, false);
-        } catch (...) {
-          if (!lk.owns_lock()) lk.lock();
-          io_fault_ = service_fault_ = true;
-          reject_pending_acks();  // responses continue, but unproved IO stays owned
         }
+      } catch (...) {
+        if (!lk.owns_lock()) lk.lock();
+        io_fault_ = service_fault_ = true;
+        reject_pending_acks();  // responses continue, but unproved IO stays owned
       }
       has_inflight = q_->in_flight() > 0 || inflight_transforms_ > 0;
       if (warming_) {
@@ -2368,7 +2718,7 @@ int ExpertTier::relayout() {
   for (size_t i = 0; i < items(); ++i)
     if (!mk_->placed(i) && !pending_.count(i) && mk_->value(i) > 0) cand.push_back({mk_->per_byte(i), i});
   std::sort(cand.begin(), cand.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-  const double budget = std::max(1.0, ssd_gbs() * 1e9 * cfg_.idle_chunk_ms * 1e-3);
+  const double budget = std::max(1.0, ssd_gbs_unlocked() * 1e9 * cfg_.idle_chunk_ms * 1e-3);
   double issued = 0;
   int bids = 0;
   std::vector<uint8_t> class_exhausted(cls_slots_.size(), 0);
@@ -2424,12 +2774,21 @@ void ExpertTier::prepare_window(uint32_t epoch, const std::vector<uint8_t>* /*co
   // the free reserve for this window's demand reads
   std::vector<int> want(cls_slots_.size());
   for (size_t c = 0; c < want.size(); ++c) {
-    const int raw_demand = std::max(cfg_.min_reserve, static_cast<int>(std::ceil(cfg_.reserve_margin * peak_demand_[c])));
-    const int demand = n_tr_ >= 80 ? std::min(raw_demand, std::max(cfg_.min_reserve, cls_slots_[c] / 32)) : raw_demand;
+    const double dem_d = (std::isfinite(cfg_.reserve_margin) && std::isfinite(peak_demand_[c]))
+                             ? std::clamp(std::ceil(cfg_.reserve_margin * peak_demand_[c]), 0.0, static_cast<double>(cls_slots_[c]))
+                             : 0.0;
+    const int64_t raw_demand = std::max<int64_t>(std::max(0, cfg_.min_reserve), static_cast<int64_t>(dem_d));
+    const int64_t demand = n_tr_ >= 80
+                               ? std::min<int64_t>(raw_demand, std::max<int64_t>(std::max(0, cfg_.min_reserve), cls_slots_[c] / 32))
+                               : raw_demand;
     // s3:ssd_pf: reserve additional free slots above the demand reserve for prefetches; a prefetch may claim a slot
     // as long as free slots remain above the demand floor (pf_floor_)
-    if (pf_) pf_floor_[c] = std::min(cls_slots_[c], demand);
-    want[c] = std::min(cls_slots_[c], demand + (pf_ ? cfg_.pf_keep + static_cast<int>(std::ceil(peak_pf_[c])) : 0));
+    if (pf_) pf_floor_[c] = static_cast<int>(std::clamp<int64_t>(demand, 0, cls_slots_[c]));
+    const double pf_peak_d = std::isfinite(peak_pf_[c])
+                                 ? std::clamp(std::ceil(peak_pf_[c]), 0.0, static_cast<double>(cls_slots_[c]))
+                                 : 0.0;
+    const int64_t pf_extra = pf_ ? (static_cast<int64_t>(std::max(0, cfg_.pf_keep)) + static_cast<int64_t>(pf_peak_d)) : 0;
+    want[c] = static_cast<int>(std::clamp<int64_t>(demand + pf_extra, 0, cls_slots_[c]));
   }
   if (!cfg_.static_ram) mk_->make_free(want, nullptr);
   // device table patches (between windows: no kernel reads the table)
@@ -2560,7 +2919,7 @@ void ExpertTier::after_window_impl(uint32_t epoch, const uint32_t* used_bits, co
   bool per_conv = false;
   if (ops_.d2h && dev_conv_ && !conv_rows.empty()) {
     for (const auto& [conv, rows] : conv_rows) {
-      if (rows <= 0.0 || conv < 0 || conv >= kMaxConv) continue;
+      if (!std::isfinite(rows) || rows <= 0.0 || conv < 0 || conv >= kMaxConv) continue;
       auto& h = conv_bits_host_[static_cast<size_t>(conv)];
       h.assign(words, 0);
       ops_.d2h(h.data(), dev_conv_ + static_cast<uint64_t>(conv) * words * sizeof(uint32_t), words * sizeof(uint32_t));
@@ -2568,7 +2927,7 @@ void ExpertTier::after_window_impl(uint32_t epoch, const uint32_t* used_bits, co
     }
   }
   for (const auto& [conv, rows] : active_convs) {
-    if (rows <= 0.0) continue;
+    if (!std::isfinite(rows) || rows <= 0.0) continue;
     use_.activity(conv, rows);
     const uint32_t* b = per_conv && conv >= 0 && conv < kMaxConv ? conv_bits_host_[static_cast<size_t>(conv)].data() : used_bits;
     if (!b) continue;
@@ -2578,7 +2937,7 @@ void ExpertTier::after_window_impl(uint32_t epoch, const uint32_t* used_bits, co
   if (per_conv && ops_.h2d) {  // zero the bits the gate set
     std::vector<uint32_t> z(words, 0);
     for (const auto& [conv, rows] : conv_rows)
-      if (rows > 0.0 && conv >= 0 && conv < kMaxConv)
+      if (std::isfinite(rows) && rows > 0.0 && conv >= 0 && conv < kMaxConv)
         ops_.h2d(dev_conv_ + static_cast<uint64_t>(conv) * words * sizeof(uint32_t), z.data(), words * sizeof(uint32_t));
   }
   use_.begin_window();
@@ -2604,7 +2963,7 @@ void ExpertTier::after_window_impl(uint32_t epoch, const uint32_t* used_bits, co
   // without a RAM copy is no SSD read candidate (it returns by write-back of its VRAM copy)
   uint64_t dup = 0;  // byte split diagnostic: RAM slots holding a copy of an expert that is in VRAM
   for (int l = 0; l < NL_; ++l) {
-    const double layer_ssd_exp = ssd_us(l) * exposure_;
+    const double layer_ssd_exp = ssd_us_unlocked(l) * exposure_;
     const uint64_t stride = cls_stride_[static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)])];
     const size_t base = static_cast<size_t>(l) * static_cast<size_t>(E_);
     for (int e = 0; e < E_; ++e) {
@@ -2679,6 +3038,7 @@ void ExpertTier::log_window(uint32_t epoch, double gate_wait_us) {
 }
 
 uint64_t ExpertTier::ssd_only_count() const {
+  std::lock_guard<std::mutex> g(mu_);
   uint64_t n = 0;
   for (size_t i = 0; i < items(); ++i) n += dev_mirror_[i] == 0 && !mk_->resident(i) ? 1u : 0u;
   return n;

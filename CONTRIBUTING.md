@@ -4,6 +4,8 @@
 
 ---
 
+<a id="english"></a>
+
 ## English
 
 Welcome! **CUDAXceed** is built to run **Qwen3.8-Flash-Next** across a wide spectrum of hardware—from single 6–12 GB consumer GPUs, Pascal/Volta datacenter cards (`Tesla P40`, `V100`), and mining cards on narrow PCIe x4/x1 risers (`CMP 170HX 8 GB`) to multi-GPU workstations and servers.
@@ -58,7 +60,7 @@ CUDAXceed never hardcodes assumptions for a single machine. Instead, hardware ad
   - `kUltraLowVramBytes` (`< 7 GB`): Defaults to 1 serving slot and 4,096 context (`is_ultra_low_vram_card()`).
   - `kSmallVramBytes` (`< 13 GB` / `<= 12 GiB`): Defaults to 2 serving slots and 4,096 context (`is_small_vram_card()`), covering 8–12 GiB cards (e.g., `RTX 5050 8GB`, `CMP 170HX 8GB`, `RTX 3060 12GB`, `RTX 4070 12GB`).
   - `kTightStageVramBytes` (`<= 18 GiB`): Identifies 16 GB-class stages where workspace and dynamic slot growth margins must be compact (`is_tight_vram_stage()`).
-  - `kHighVramBytes` (`>= 23 GB`): Identifies 24 GB+ cards (`P40 24GB`, `RTX 3090/4090 24GB`, `V100 32GB`, `A100 40/80GB`) that unlock wider decode row buckets (`R = 32`) and full serving defaults (`is_high_vram_card()`).
+  - `kHighVramBytes` (`>= 23 GB`): Identifies 24 GB+ cards (`P40 24GB`, `RTX 3090/4090 24GB`, `V100 32GB`, `A100 40/80GB`, `is_high_vram_card()`) that unlock wider single-GPU decode row buckets (`R = 16` at `>= 23 GB`, and `R = 32` at `>= 30 GB` for `>= 4` slots via `recommended_engine_max_rows()`); full default serving limits (`8` slots, `8,192` context) unlock at `>= kSmallVramBytes` (`>= 13 GB`).
 - **Residency & Link Predicates**:
   - `kFullResidencyThreshold` (`0.98`): Disables PCIe-saving lossy levers when $\ge 98\%$ of MoE experts already reside in VRAM.
   - `is_narrow_pcie_link(link_gbs)` (`< 5.0 GB/s`): Detects narrow PCIe Gen3 x4/x1 risers or constrained chipset slots.
@@ -66,12 +68,12 @@ CUDAXceed never hardcodes assumptions for a single machine. Instead, hardware ad
 
 #### B. Per-Architecture GPU Traits & Intrinsics (`src/gpu/arch_policy.cuh`)
 [`src/gpu/arch_policy.cuh`](src/gpu/arch_policy.cuh) provides active SM-proportional helpers (`recommended_pull_ctas`) and L2/warp `ArchTraits` constants (`arch_traits_for(int cc_code)`) used by startup Tensor Core autotuning (`tc2_maybe_autotune`, which validates candidate outputs against `gemv2` before timing the median of 5 cold-L2 iterations with a `10%` margin), alongside inline PTX wrappers across GPU generations:
-- **`sm_61` (Pascal — Tesla P40, GTX 1080 Ti; compile-verified)**: Sets `avoid_fp16_alu = true` and `has_dp4a = true` to use `__dp4a` INT8 dot-products + FP32 accumulation (and 2-limb lossless `pf_gemm_hilo` in prefill), avoiding Pascal's 1:64 FP16 throughput penalty while respecting the 48 KB per-block shared-memory limit.
+- **`sm_61` (Pascal — Tesla P40, GTX 1080 Ti; compile-verified)**: Sets `avoid_fp16_alu = true` and `has_dp4a = true` to use `__dp4a` INT8 dot-products + FP32 accumulation (and 3-limb lossless `pf_gemm_hilo` / 2-limb `pf_gemm_hi` in prefill), avoiding Pascal's 1:64 FP16 throughput penalty while respecting the 48 KB per-block shared-memory limit.
 - **`sm_70` (Volta — V100 16GB/32GB; measured & quality-verified on Linux)**: Uses 96 KB shared-memory LUTs, `dp4a`, and `mma.sync.aligned.m8n8k4.f32.f16.f16.f32` (`has_hmma_884`).
-- **`sm_75` (Turing — T4, RTX 2080 Ti; compile-verified)**: Compiles `mma.m16n8k8` Tensor Core decode/prefill paths and `< 44 KB` `pf_gdn_gch_compact` GDN prefill, and exposes `ArchTraits` constants (`recommended_cta_smem_bytes = 32768`, `has_imma_8816 = true`) and `ldmatrix` + `mma.m8n8k16` INT8 PTX wrappers.
+- **`sm_75` (Turing — T4, RTX 2080 Ti; compile-verified)**: Compiles `mma.m16n8k8` Tensor Core decode/prefill paths and `< 44 KB` `pf_gdn_gch_compact` GDN prefill, and exposes `ArchTraits` constants (`recommended_cta_smem_bytes = 32768`, `has_imma_8816 = true`) and the `ldmatrix` PTX wrapper (`ldmatrix_m8n8_x4_b16`).
 - **`sm_80` / `sm_86` / `sm_87` (Ampere — RTX 3060 `sm_86` `vx gpu-kcheck` 110/110 runtime-verified on Windows 10 across CUDA 12.9.86 / 13.5.0; A100 / CMP 170HX `sm_80` and Orin `sm_87` compile-verified)**: Runs `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` multi-row decode GEMV (`src/kern/dense_tc2_16816.cuh`, output-validated & cold-L2 autotuned over 5 trials with a `10%` margin) and exposes `cp.async.cg.shared.global` / `mma.m16n8k32` INT8 PTX wrappers.
 - **`sm_89` (Ada — RTX 40-series, L40S; compile-verified)**: Compiles the `sm_80+` `mma.m16n8k16` decode GEMV and 32-format prefill Tensor Core GEMMs, plus contributor FP8 (`e4m3`) Tensor Core MMA PTX wrappers (`mma_m16n8k32_f32_e4m3`).
-- **`sm_90a` / `sm_100a` / `sm_120a` / `sm_121a` (Hopper & Blackwell — RTX 5050 `sm_120a` runtime-verified on Windows 10: `vx serve` + `vx gpu-kcheck` 112/112 on CUDA 12.9.86, and `vx gpu-kcheck` 112/112 on CUDA 13.0.3 / 13.5.0; `sm_90a`/`sm_100a`/`sm_121a` compile-verified)**: Runs `mma.m16n8k16` decode GEMV (`dense_tc2_16816.cuh`), 32-format prefill Tensor Core GEMMs, and 5th-gen block-scaled FP4/MXFP4/NVFP4 Tensor Core PTX paths (`mma_m16n8k64_mxfp4_ue8m0`, `mma_m16n8k64_nvfp4_ue4m3` in `src/kern/pf_gemm.cuh` for `sm_120a`), while exposing TMA bulk-transfer helpers (`has_tma_bulk = true`) for contributor expansion.
+- **`sm_90a` / `sm_100a` / `sm_120a` / `sm_121a` (Hopper & Blackwell — RTX 5050 `sm_120a` runtime-verified on Windows 10: `vx serve` + `vx gpu-kcheck` 112/112 on CUDA 12.9.86, and `vx gpu-kcheck` 112/112 on CUDA 13.0.3 / 13.5.0; `sm_90a`/`sm_100a`/`sm_121a` compile-verified)**: Runs `mma.m16n8k16` decode GEMV (`dense_tc2_16816.cuh`), 32-format prefill Tensor Core GEMMs, and 5th-gen block-scaled FP4/MXFP4/NVFP4 Tensor Core PTX paths (`mma_m16n8k64_mxfp4_ue8m0`, `mma_m16n8k64_nvfp4_ue4m3` defined in `src/gpu/arch_policy.cuh` and dispatched in `src/kern/dense_tc2_16816.cuh` for `sm_120a`), while exposing the TMA capability flag (`has_tma_bulk = true`) for contributor expansion.
 
 #### C. Multi-GPU Pipeline Split Planner (`src/multi/split_plan.cpp`)
 [`src/multi/split_plan.cpp`](src/multi/split_plan.cpp) plans single- and multi-GPU execution (`--stages auto`):
@@ -102,9 +104,9 @@ Write portable CUDA C++ / inline PTX using `#if __CUDA_ARCH__` guards (`src/kern
 
 #### Step 2: Register the Kernel in `src/kern/registry.h`
 Every kernel entry (`vx::kern::Entry`) specifies:
-- `op`, `impl`, and weight `format` (e.g., `op = "gemv"`, `impl = "dense2"`, `format = GGML_TYPE_IQ3_S`).
+- `op`, `impl`, and weight `format` (e.g., `op = "gemv"`, `impl = "dense2"`, `format = static_cast<uint32_t>(GgmlType::IQ3_S)`).
 - `r_min`, `r_max`: The window row-count bucket range $R$ served by this launcher.
-- `card` (`CardMatch{cc_major, cc_minor, vram_min, vram_max}`): Hardware compatibility class.
+- `card` (`CardMatch{cc_major, cc_minor, vram_min, vram_max, min_cc, max_cc}`): Hardware compatibility class.
 - `batch_invariant`: Must be `true`—a row's output in a window must never depend on other rows in the window, row order, or padding.
 - `origin` (`Origin{source, where, commit, license, what}`): Full provenance if adapted from an open-source project (must be MIT/Apache-2.0 compatible and listed in `THIRD_PARTY_NOTICES.md`).
 
@@ -142,6 +144,8 @@ Before opening a Pull Request, please ensure all items below are satisfied:
 
 ---
 ---
+
+<a id="한국어"></a>
 
 ## 한국어
 
@@ -197,7 +201,7 @@ CUDAXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, 하
   - `kUltraLowVramBytes` (`< 7 GB`): 상태 풀 고갈을 막기 위해 기본 서빙 슬롯 1개, 문맥 4,096으로 설정합니다(`is_ultra_low_vram_card()`).
   - `kSmallVramBytes` (`< 13 GB` / `<= 12 GiB`): 8~12 GiB 카드(`RTX 5050 8GB`, `CMP 170HX 8GB`, `RTX 3060 12GB`, `RTX 4070 12GB` 등)에서 기본 서빙 슬롯 2개, 문맥 4,096으로 설정합니다(`is_small_vram_card()`).
   - `kTightStageVramBytes` (`<= 18 GiB`): 16 GB급 스테이지에서 작업 공간과 동적 슬롯 확장 마진을 정밀하게 관리합니다(`is_tight_vram_stage()`).
-  - `kHighVramBytes` (`>= 23 GB`): 24 GB 이상 카드(`P40 24GB`, `RTX 3090/4090 24GB`, `V100 32GB`, `A100 40/80GB`)에서 넓은 디코드 행 버킷(`R = 32`)과 최대 서빙 기본값을 활성화합니다(`is_high_vram_card()`).
+  - `kHighVramBytes` (`>= 23 GB`): 24 GB 이상 카드(`P40 24GB`, `RTX 3090/4090 24GB`, `V100 32GB`, `A100 40/80GB`, `is_high_vram_card()`)에서 단일 GPU 넓은 디코드 행 버킷(`recommended_engine_max_rows()` 기준 `>= 23 GB`에서 `R = 16`, `>= 30 GB`·슬롯 `>= 4`에서 `R = 32`)을 활성화합니다. 최대 기본 서빙 한도(슬롯 `8`개, 문맥 `8,192`)는 `>= kSmallVramBytes` (`>= 13 GB`)에서 활성화됩니다.
 - **상주율 및 링크 판정 함수**:
   - `kFullResidencyThreshold` (`0.98`): 전문가의 98% 이상이 VRAM에 상주할 때 불필요한 손실형 오프로딩 레버를 자동으로 끕니다.
   - `is_narrow_pcie_link(link_gbs)` (`< 5.0 GB/s`): PCIe Gen3 x4/x1 마이닝 라이저나 대역폭이 좁은 슬롯을 판별합니다.
@@ -205,12 +209,12 @@ CUDAXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, 하
 
 #### B. GPU 아키텍처별 특성 및 PTX 래퍼 (`src/gpu/arch_policy.cuh`)
 [`src/gpu/arch_policy.cuh`](src/gpu/arch_policy.cuh)는 활성 SM 비례 헬퍼(`recommended_pull_ctas`) 및 기동 텐서 코어 오토튜닝(`tc2_maybe_autotune`: `gemv2` 기준 출력 검증 후 콜드-L2 5회 중앙값 `10%` 마진 채택)에 연결된 `ArchTraits`(`arch_traits_for(int cc_code)`)와 함께 세대별 PTX 명령어 래퍼를 제공합니다:
-- **`sm_61` (Pascal — Tesla P40, GTX 1080 Ti; 컴파일 검증)**: `avoid_fp16_alu = true`, `has_dp4a = true`를 통해 1:64 FP16 병목을 우회하는 `__dp4a` INT8 내적 + FP32 누적(및 프리필 2-limb 무손실 `pf_gemm_hilo`) 경로를 사용하며 블록당 48 KB 공유 메모리 한도를 지킵니다.
+- **`sm_61` (Pascal — Tesla P40, GTX 1080 Ti; 컴파일 검증)**: `avoid_fp16_alu = true`, `has_dp4a = true`를 통해 1:64 FP16 병목을 우회하는 `__dp4a` INT8 내적 + FP32 누적(및 프리필 3-limb 무손실 `pf_gemm_hilo` / 2-limb `pf_gemm_hi`) 경로를 사용하며 블록당 48 KB 공유 메모리 한도를 지킵니다.
 - **`sm_70` (Volta — V100 16GB/32GB; Linux 실측 및 품질 관문 검증 완료)**: 96 KB 공유 메모리 LUT, `dp4a`, `mma.sync.aligned.m8n8k4.f32.f16.f16.f32`(`has_hmma_884`)를 활용합니다.
-- **`sm_75` (Turing — T4, RTX 2080 Ti; 컴파일 검증)**: `mma.m16n8k8` 디코드/프리필 텐서 코어 경로 및 `< 44 KB` `pf_gdn_gch_compact` GDN 프리필을 컴파일하며, `ArchTraits` 상수(`recommended_cta_smem_bytes = 32768`, `has_imma_8816 = true`)와 `ldmatrix` + `mma.m8n8k16` INT8 PTX 래퍼를 제공합니다.
+- **`sm_75` (Turing — T4, RTX 2080 Ti; 컴파일 검증)**: `mma.m16n8k8` 디코드/프리필 텐서 코어 경로 및 `< 44 KB` `pf_gdn_gch_compact` GDN 프리필을 컴파일하며, `ArchTraits` 상수(`recommended_cta_smem_bytes = 32768`, `has_imma_8816 = true`)와 `ldmatrix` PTX 래퍼(`ldmatrix_m8n8_x4_b16`)를 제공합니다.
 - **`sm_80` / `sm_86` / `sm_87` (Ampere — Windows 10에서 RTX 3060 `sm_86` `vx gpu-kcheck` 110/110 실기 구동 검증[CUDA 12.9.86 / 13.5.0]; A100·CMP 170HX `sm_80` 및 Orin `sm_87` 컴파일 검증)**: `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` 다중 행 디코드 GEMV(`src/kern/dense_tc2_16816.cuh`, 출력 대조 후 콜드-L2 5회 중앙값 `10%` 마진 자동 튜닝) 및 `cp.async.cg.shared.global` / `mma.m16n8k32` INT8 PTX 래퍼를 포함합니다.
 - **`sm_89` (Ada — RTX 40 시리즈, L40S; 컴파일 검증)**: `sm_80+` `mma.m16n8k16` 디코드 GEMV 및 32형식 프리필 텐서 코어 GEMM, 그리고 기여자 확장용 FP8(`e4m3`) 텐서 코어 MMA PTX 래퍼(`mma_m16n8k32_f32_e4m3`)를 컴파일합니다.
-- **`sm_90a` / `sm_100a` / `sm_120a` / `sm_121a` (Hopper & Blackwell — Windows 10 RTX 5050 `sm_120a` 실기 구동 검증[CUDA 12.9.86 `vx serve` + `vx gpu-kcheck` 112/112, CUDA 13.0.3 / 13.5.0 `vx gpu-kcheck` 112/112]; `sm_90a`/`sm_100a`/`sm_121a` 컴파일 검증)**: `mma.m16n8k16` 디코드 GEMV(`dense_tc2_16816.cuh`), 32형식 프리필 텐서 코어 GEMM, `sm_120a` `src/kern/pf_gemm.cuh`의 5세대 블록 스케일 FP4/MXFP4/NVFP4 텐서 코어 PTX 경로(`mma_m16n8k64_mxfp4_ue8m0`, `mma_m16n8k64_nvfp4_ue4m3`)를 실행하며, 기여자 확장용 TMA 벌크 전송 헬퍼(`has_tma_bulk = true`)를 제공합니다.
+- **`sm_90a` / `sm_100a` / `sm_120a` / `sm_121a` (Hopper & Blackwell — Windows 10 RTX 5050 `sm_120a` 실기 구동 검증[CUDA 12.9.86 `vx serve` + `vx gpu-kcheck` 112/112, CUDA 13.0.3 / 13.5.0 `vx gpu-kcheck` 112/112]; `sm_90a`/`sm_100a`/`sm_121a` 컴파일 검증)**: `mma.m16n8k16` 디코드 GEMV(`dense_tc2_16816.cuh`), 32형식 프리필 텐서 코어 GEMM, `sm_120a`의 5세대 블록 스케일 FP4/MXFP4/NVFP4 텐서 코어 PTX 경로(`src/gpu/arch_policy.cuh`에 정의되고 `src/kern/dense_tc2_16816.cuh`에서 디스패치되는 `mma_m16n8k64_mxfp4_ue8m0`, `mma_m16n8k64_nvfp4_ue4m3`)를 실행하며, 기여자 확장용 TMA 지원 플래그(`has_tma_bulk = true`)를 제공합니다.
 
 #### C. 다중 GPU 파이프라인 분할 계획기 (`src/multi/split_plan.cpp`)
 [`src/multi/split_plan.cpp`](src/multi/split_plan.cpp)는 단일 및 다중 GPU 파이프라인(`--stages auto`)의 카드 선택과 층 분할을 담당합니다:
@@ -243,7 +247,7 @@ CUDAXceed는 특정 기계를 위한 상수를 하드코딩하지 않으며, 하
 모든 커널 항목(`vx::kern::Entry`)은 다음 메타데이터를 갖습니다:
 - `op`, `impl`, `format`: 연산 이름(예: `"gemv"`, `"expert_gate_up"`), 구현 계열, 가중치 양자화 형식.
 - `r_min`, `r_max`: 해당 커널이 처리하는 창(window) 행 수 $R$ 범위.
-- `card` (`CardMatch{cc_major, cc_minor, vram_min, vram_max}`): 호환되는 GPU 아키텍처 및 VRAM 등급.
+- `card` (`CardMatch{cc_major, cc_minor, vram_min, vram_max, min_cc, max_cc}`): 호환되는 GPU 아키텍처 및 VRAM 등급.
 - `batch_invariant`: 반드시 `true`여야 합니다(창 내 한 행의 연산 결과가 함께 실행되는 다른 행, 행 순서, 패딩 여부에 영향을 받지 않아야 함).
 - `origin` (`Origin{source, where, commit, license, what}`): 외부 오픈소스에서 차용·수정한 경우 정확한 출처와 라이선스(MIT/Apache-2.0 호환 필수, `THIRD_PARTY_NOTICES.md`에 병기).
 

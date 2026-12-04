@@ -224,9 +224,16 @@ __global__ void __launch_bounds__(kBlock) relax_tests_kernel(const float* __rest
   const int j = blockIdx.x;
   if (j >= a.n) return;
   const Test t = a.t[j];
+  if (t.tok < 0 || t.tok >= a.vocab || t.am < 0 || t.am >= a.vocab) {
+    if (threadIdx.x == 0) {
+      out[j] = Out{0.f, 0.f, -1, 0};
+      __threadfence_system();
+    }
+    return;
+  }
   const float* z = logits + static_cast<int64_t>(t.row) * a.vocab;
   const float zt = z[t.tok], zm = z[t.am];
-  if (static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
+  if (!isfinite(zt) || !isfinite(zm) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
     if (threadIdx.x == 0) {
       out[j] = Out{zt, zm, -1, 0};
       __threadfence_system();
@@ -280,14 +287,17 @@ __global__ void __launch_bounds__(kBlock) relax_tests_graph_kernel(const float* 
         __threadfence_system();
       } else {
         const int32_t am = t.am >= 0 ? t.am : d_out[t.row];
-        if (t.tok == am) {
+        const int V = a->vocab;
+        if (t.tok < 0 || t.tok >= V || am < 0 || am >= V) {
+          out[j] = Out{0.f, 0.f, -1, 0};
+          __threadfence_system();
+        } else if (t.tok == am) {
           out[j] = Out{0.f, 0.f, 0, 0};
           __threadfence_system();
         } else {
-          const int V = a->vocab;
           const float* z = logits + static_cast<int64_t>(t.row) * V;
           const float zt = z[t.tok], zm = z[am];
-          if (static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
+          if (!isfinite(zt) || !isfinite(zm) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
             out[j] = Out{zt, zm, -1, 0};
             __threadfence_system();
           } else {
@@ -484,6 +494,7 @@ struct SpecEngine::Impl {
                           const std::vector<int>& positions, const std::vector<int32_t>& tokens,
                           bool is_prefill_chunk = false);
   void side_wait_d2h();
+  exec::DrainState side_query_d2h_drain() noexcept;
   void side_note_window_result(bool from_side, int acc_toks, int n_rows, int streak, bool next_hit);
   void side_sync_prefill(int req);
   void side_start_speculative(int req, const DraftTree& y_tree);
@@ -524,8 +535,14 @@ struct SpecEngine::Impl {
   }
   // drafter weights through the process weight cache (bench --arms, gpu/weight_cache.h): the block an earlier engine of
   // this process uploaded under the same key comes back (*fresh = false: the caller skips its copy); off, as dalloc
-  std::vector<std::pair<std::string, void*>> wallocs;
-  std::vector<size_t> wbytes;
+  struct WAllocEntry {
+    std::string key;
+    void* ptr = nullptr;
+    size_t bytes = 0;
+    bool valid = false;  // only entries with completed H2D upload (or already-cached entries) may return to weight_cache
+  };
+  std::vector<WAllocEntry> wallocs;
+  size_t stats_layer_cap = 64;
   std::string wkey(const std::string& what) const { return "drafter:" + sc.drafter + ":" + what; }
   template <class T>
   T* walloc(const std::string& key, size_t n, bool* fresh) {
@@ -533,14 +550,15 @@ struct SpecEngine::Impl {
     if (sizing_only || !gpu::weight_cache_on()) return dalloc<T>(n);
     const size_t b = static_cast<size_t>(ru(static_cast<int64_t>(n * sizeof(T)) + 64, 256));
     void* p = gpu::weight_cache_take(key, b);
+    bool valid = false;
     if (p) {
       *fresh = false;
+      valid = true;
     } else {
       VX_CK_ALLOC(cudaMalloc(&p, b));
       VX_CK(cudaMemset(p, 0, b));
     }
-    wallocs.push_back({key, p});
-    wbytes.push_back(b);
+    wallocs.push_back({key, p, b, valid});
     bytes += b;
     return static_cast<T*>(p);
   }
@@ -693,6 +711,8 @@ struct SpecEngine::Impl {
   int32_t* pph_cidx = nullptr;
   std::string m_pph_sha256;
   sd::TopkFast m_tf;                // drafter top-k from the compact row (topk_fast.cuh); idx null = topk_softmax_kernel
+  sd::LsaDevState lsa_state;        // per-engine/per-stage QSA LSA state (freed in release_buffers / ~Impl)
+  kern::lane::CanonBuf s2_canon[2]; // per-engine (main + pull_async) scratch for L4 gate/up fallback (freed via allocs)
   std::string m_vocab_sha256;
   uint64_t m_head_alloc_bytes = 0, m_vocab_map_alloc_bytes = 0, m_vocab_logits_alloc_bytes = 0;
   Pools mp{};                       // MTP KV pools (one QSA layer)
@@ -829,6 +849,7 @@ struct SpecEngine::Impl {
   // VX_S4_MTP_BATCH (default 1): S4 runs the prefix-cache rows of its HCH itself (gpu::PfMtpBatch)
   // where the prefix graphs would; 1 = its GEMMs with hi + lo activations (default), 2 = the prefill's split (pf_hi: hi only, opt-in)
   int mtp_batch_mode() const {
+    if (E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance)) return 0;
     static const int env = [] { const char* s = std::getenv("VX_S4_MTP_BATCH"); return (s && *s) ? std::atoi(s) : 1; }();
     return env > 0 && mtp_prefix_supported() ? env : 0;
   }
@@ -910,7 +931,8 @@ struct SpecEngine::Impl {
     const SReq& q = rq(req);
     VX_CK(cudaStreamSynchronize(st));
     VX_CK(cudaDeviceSynchronize());
-    const size_t row = static_cast<size_t>(D_full.kv_heads) * D_full.hd, n = static_cast<size_t>(q.n_mtp), nb = n / static_cast<size_t>(D.ix_ratio);
+    const Dims& md = m_tp_active ? D : D_full;
+    const size_t row = static_cast<size_t>(md.kv_heads) * md.hd, n = static_cast<size_t>(q.n_mtp), nb = n / static_cast<size_t>(D.ix_ratio);
     const size_t first = static_cast<size_t>(req) * D.max_pages * D.page;
     const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode)), vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
     std::vector<uint8_t> k(n * row * kb);
@@ -927,8 +949,8 @@ struct SpecEngine::Impl {
     VX_CK(cudaMemcpy(&slot, d_mslots + req, sizeof(slot), cudaMemcpyDeviceToHost));
     VX_CK(cudaMemcpy(ring.data(), mp.raw_keys + (static_cast<size_t>(slot.state) * mp.n_qsa) * 4 * D.ix_dim, ring.size() * 4,
                      cudaMemcpyDeviceToHost));
-    VX_CK(cudaMemcpy(pend0.data(), d_pend + static_cast<size_t>(req) * (Rm + 1) * D.HCH, pend0.size() * 4, cudaMemcpyDeviceToHost));
-    FILE* f = std::fopen(path, "wb");
+    VX_CK(cudaMemcpy(pend0.data(), d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH, pend0.size() * 4, cudaMemcpyDeviceToHost));
+    std::FILE* f = std::fopen(path, "wb");
     if (!f) fail("spec: cannot write the MTP state dump {}", path);
     std::fprintf(f, "VXMTPDUMP1 n_mtp %d pos %d hist %zu pend %zu", q.n_mtp, q.pos, q.hist.size(), q.pend.size());
     for (const auto& pt : q.pend) std::fprintf(f, " [%d %d %d]", pt.pos, pt.token, pt.row);
@@ -1214,91 +1236,98 @@ struct SpecEngine::Impl {
   // ================================================================================================================
   Impl(const gguf::ModelFiles& mf, const model::ModelBinding& mb, gpu::Config cfg, SpecConfig s) : sc(std::move(s)) {
     validate_draft_vocab_config();
+    prepared_device = cfg.device;
     VX_CK(cudaSetDevice(cfg.device));
-    Rm = std::max(1, sc.max_rows);
-    Rmtp = std::max(1, sc.mtp_max_rows);
-    max_rows_all = std::max(Rm, Rmtp);
-    max_req_slots = cfg.max_requests;
-    dims_from(mf, mb, cfg);
-    // S2 buffers and the drafter take their VRAM before the engine sizes its expert cache (what is left)
-    alloc_window();
-    alloc_activations(cfg);
-    alloc_scratch();
-    const uint64_t before_drafter = bytes;
-    ram_pool_planned = planned_ram_pool(mb, cfg);
-    m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
-    resolve_mtp_resident(cfg);
-    if (!sc.drafter.empty()) load_drafter(mf);
-    const uint64_t allocated_mtp_bytes = bytes - before_drafter;
-    if (sc.device_sampler) alloc_dsampler();
-    cfg.loss_mtp_bytes = allocated_mtp_bytes;
-    cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
-    eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
-    E = &eng->impl();
-    st = E->st;
-    if (!dsamp && !sizing_only && l3_mode() >= 1 && E->link_d2h_gbs > 0.0 && E->link_d2h_gbs < 4.0) {
-      alloc_dsampler();
+    try {
+      Rm = std::max(1, sc.max_rows);
+      Rmtp = std::max(1, sc.mtp_max_rows);
+      max_rows_all = std::max(Rm, Rmtp);
+      max_req_slots = cfg.max_requests;
+      dims_from(mf, mb, cfg);
+      // S2 buffers and the drafter take their VRAM before the engine sizes its expert cache (what is left)
+      alloc_window();
+      alloc_activations(cfg);
+      alloc_scratch();
+      const uint64_t before_drafter = bytes;
+      ram_pool_planned = planned_ram_pool(mb, cfg);
+      m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
+      resolve_mtp_resident(cfg);
+      if (!sc.drafter.empty()) load_drafter(mf);
+      const uint64_t allocated_mtp_bytes = bytes - before_drafter;
+      if (sc.device_sampler) alloc_dsampler();
+      cfg.loss_mtp_bytes = allocated_mtp_bytes;
+      cfg.loss_workspace_bytes = bytes - allocated_mtp_bytes;
+      eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
+      E = &eng->impl();
+      st = E->st;
+      if (!dsamp && !sizing_only && l3_mode() >= 1 && E->link_d2h_gbs > 0.0 && E->link_d2h_gbs < 4.0) {
+        alloc_dsampler();
+      }
+      init_stage_ts();
+      if (E->D.vocab != D.vocab || E->D.max_pages != D.max_pages) fail("spec: dimension mismatch with the engine");
+      // Who holds the experts: S3's stage (its hooks run the MoE of S2's main windows) or S1's static market (its tables).
+      // Neither (a track placed them some other way) would leave the plan kernel a null table.
+      s3 = offload::stage_for_engine(E->engine_id);
+      s3_tier = s3 && s3->regime().tier;
+      if (!s3 && (!E->d_vram_ptr || !E->d_host_ptr))
+        fail("spec: the experts were placed by a track that is not S3's stage and S1's placement tables are empty");
+      Rw = s3 ? std::min(Rm, E->cfg.max_rows) : Rm;  // the stage's cell tables are sized for the engine's max_rows
+      if (s3) s3_stats = dalloc<unsigned long long>(4 * E->L.size());
+      // the QSA attention S1 decode selects: the split kernel when the registry picks dense2 (certain rows then give S1
+      // dense2 decode's bits), else the serial one; sc.tree_attn_serial forces the serial kernel (diagnosis / A-B)
+      {
+        const int qg_n = D.q_heads / std::max(1, D.kv_heads);
+        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
+                E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
+      }
+      if (mtp && !m_head_own) m_head = E->head;
+      // per-layer GDN parameter pointers for the commit replay
+      {
+        std::vector<const float*> a, dt;
+        for (const auto& w : E->L)
+          if (w.kind == model::LayerKind::GDN) a.push_back(w.A), dt.push_back(w.dt);
+        d_A = dalloc<const float*>(a.size());
+        d_dt = dalloc<const float*>(dt.size());
+        VX_CK(cudaMemcpy(d_A, a.data(), a.size() * sizeof(float*), cudaMemcpyHostToDevice));
+        VX_CK(cudaMemcpy(d_dt, dt.data(), dt.size() * sizeof(float*), cudaMemcpyHostToDevice));
+      }
+      reqs.assign(static_cast<size_t>(max_req_slots), {});
+      register_kernels();
+      VX_CK(cudaEventCreate(&ev0));
+      VX_CK(cudaEventCreate(&ev1));
+      make_side_streams();
+      if (sh_st) {
+        E->pf_r_sh_st = sh_st;
+        E->apply_l2_persist_stream(sh_st);
+      }
+      VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
+      for (int r = 1; r <= Rw; r = r < 8 ? r * 2 : r + 8) buckets.push_back(r);
+      if (buckets.back() < Rw) buckets.push_back(Rw);
+      static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
+      if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
+        buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
+      for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
+      if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
+      if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
+        static const int mtp_win_tok = [] {
+          const char* s = std::getenv("VX_PF_MTP_WINDOW");
+          return (s && *s) ? std::atoi(s) : 8320;
+        }();
+        mp.window_blocks = mtp_win_tok > 0 ? (mtp_win_tok / D.ix_ratio) : 0;
+      }
+      dflash2_alloc_tap();
+      dflash2_init_session(mf);
+      capture();
+      E->after_capture();  // s3:grow: every graph exists now
+      upload_graphs();
+      // Last potentially throwing initialization: registered callbacks borrow this.
+      // No throwing work may follow successful registration in this constructor.
+      register_close();
+    } catch (...) {
+      try { dflash2_release(); } catch (...) {}
+      release_buffers();
+      throw;
     }
-    init_stage_ts();
-    if (E->D.vocab != D.vocab || E->D.max_pages != D.max_pages) fail("spec: dimension mismatch with the engine");
-    // Who holds the experts: S3's stage (its hooks run the MoE of S2's main windows) or S1's static market (its tables).
-    // Neither (a track placed them some other way) would leave the plan kernel a null table.
-    s3 = offload::stage_for_engine(E->engine_id);
-    s3_tier = s3 && s3->regime().tier;
-    if (!s3 && (!E->d_vram_ptr || !E->d_host_ptr))
-      fail("spec: the experts were placed by a track that is not S3's stage and S1's placement tables are empty");
-    Rw = s3 ? std::min(Rm, E->cfg.max_rows) : Rm;  // the stage's cell tables are sized for the engine's max_rows
-    if (s3) s3_stats = dalloc<unsigned long long>(4 * E->L.size());
-    // the QSA attention S1 decode selects: the split kernel when the registry picks dense2 (certain rows then give S1
-    // dense2 decode's bits), else the serial one; sc.tree_attn_serial forces the serial kernel (diagnosis / A-B)
-    {
-      const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-      attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
-              E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
-    }
-    if (mtp && !m_head_own) m_head = E->head;
-    // per-layer GDN parameter pointers for the commit replay
-    {
-      std::vector<const float*> a, dt;
-      for (const auto& w : E->L)
-        if (w.kind == model::LayerKind::GDN) a.push_back(w.A), dt.push_back(w.dt);
-      d_A = dalloc<const float*>(a.size());
-      d_dt = dalloc<const float*>(dt.size());
-      VX_CK(cudaMemcpy(d_A, a.data(), a.size() * sizeof(float*), cudaMemcpyHostToDevice));
-      VX_CK(cudaMemcpy(d_dt, dt.data(), dt.size() * sizeof(float*), cudaMemcpyHostToDevice));
-    }
-    reqs.assign(static_cast<size_t>(max_req_slots), {});
-    register_kernels();
-    VX_CK(cudaEventCreate(&ev0));
-    VX_CK(cudaEventCreate(&ev1));
-    make_side_streams();
-    if (sh_st) {
-      E->pf_r_sh_st = sh_st;
-      E->apply_l2_persist_stream(sh_st);
-    }
-    VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
-    for (int r = 1; r <= Rw; r = r < 8 ? r * 2 : r + 8) buckets.push_back(r);
-    if (buckets.back() < Rw) buckets.push_back(Rw);
-    static const bool b3_on = [] { const char* s = std::getenv("VX_BUCKET3"); return !s || !*s || s[0] != '0'; }();
-    if (Rw >= 4 && b3_on && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance)
-      buckets.insert(std::find(buckets.begin(), buckets.end(), 4), 3);
-    for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
-    if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
-    if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
-      static const int mtp_win_tok = [] {
-        const char* s = std::getenv("VX_PF_MTP_WINDOW");
-        return (s && *s) ? std::atoi(s) : 8320;
-      }();
-      mp.window_blocks = mtp_win_tok > 0 ? (mtp_win_tok / D.ix_ratio) : 0;
-    }
-    dflash2_alloc_tap();
-    dflash2_init_session(mf);
-    capture();
-    E->after_capture();  // s3:grow: every graph exists now
-    upload_graphs();
-    // Last potentially throwing initialization: registered callbacks borrow this.
-    // No throwing work may follow successful registration in this constructor.
-    register_close();
   }
 
   struct SideMtpOnly {};
@@ -1309,68 +1338,76 @@ struct SpecEngine::Impl {
     attached_steps = true;  // skips g_main capture; captures g_mtp and g_mtp_prefix only
     prepared_device = cfg.device;
     VX_CK(cudaSetDevice(prepared_device));
-    cfg.mtp_only_carrier = true;
-    eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
-    E = &eng->impl();
-    st = E->st;
-    Rm = std::max(1, sc.max_rows);
-    Rw = Rm;
-    Rmtp = std::max(1, sc.mtp_max_rows);
-    max_rows_all = std::max(Rm, Rmtp);
-    max_req_slots = cfg.max_requests;
-    D = E->D;
-    D_full = E->D_full;
-    kv_mode = E->P.kv_mode;
-    sel_stride = E->sel_stride;
-    embd_row_bytes = E->embd_row_bytes;
-    ple_rows = 0;
-    ple_row_bytes = 0;
-    n_gdn = 0;
-    n_qsa = 0;
-    local_begin = 0;
-    local_end = 0;
-    m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
-    m_tp_rank = 0;
-    m_tp_world = 1;
-    m_tp_active = false;
-    sc.mtp_resident = 0;
-    sc.draft_topk = std::max(4, sc.draft_topk);
-    slot_bytes = 4096;
-    alloc_window();
-    alloc_activations(cfg);
-    a2_chunks = (sel_stride + kern::dense::kQsaChunk - 1) / kern::dense::kQsaChunk;
-    {
-      const size_t ar = static_cast<size_t>(max_rows_all) * static_cast<size_t>(D_full.q_heads) * static_cast<size_t>(a2_chunks);
-      a2_o = dalloc<float>(ar * D.hd);
-      a2_ml = dalloc<float>(ar * 2);
+    try {
+      cfg.mtp_only_carrier = true;
+      eng = std::make_unique<gpu::Engine>(mf, mb, cfg);
+      E = &eng->impl();
+      st = E->st;
+      Rm = std::max(1, sc.max_rows);
+      Rw = Rm;
+      Rmtp = std::max(1, sc.mtp_max_rows);
+      max_rows_all = std::max(Rm, Rmtp);
+      max_req_slots = cfg.max_requests;
+      D = E->D;
+      D_full = E->D_full;
+      kv_mode = E->P.kv_mode;
+      sel_stride = E->sel_stride;
+      embd_row_bytes = E->embd_row_bytes;
+      ple_rows = 0;
+      ple_row_bytes = 0;
+      n_gdn = 0;
+      n_qsa = 0;
+      local_begin = 0;
+      local_end = 0;
+      m_hc_q8_want = compute_mtp_hc_q8_want(cfg.sel);
+      cfg_default_fast = (cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance);
+      cfg_tp_shard_hc = E->tp_shard_hc;
+      t320_stride = std::max(640, mb.hp.hc_low_rank);
+      m_tp_rank = 0;
+      m_tp_world = 1;
+      m_tp_active = false;
+      sc.mtp_resident = 0;
+      sc.draft_topk = std::max(4, sc.draft_topk);
+      slot_bytes = 4096;
+      alloc_window();
+      alloc_activations(cfg);
+      a2_chunks = (sel_stride + kern::dense::kQsaChunk - 1) / kern::dense::kQsaChunk;
+      {
+        const size_t ar = static_cast<size_t>(max_rows_all) * static_cast<size_t>(D_full.q_heads) * static_cast<size_t>(a2_chunks);
+        a2_o = dalloc<float>(ar * D.hd);
+        a2_ml = dalloc<float>(ar * 2);
+      }
+      load_drafter(mf);
+      {
+        const int qg_n = D.q_heads / std::max(1, D.kv_heads);
+        attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
+                E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
+      }
+      reqs.assign(static_cast<size_t>(max_req_slots), {});
+      for (int i = 0; i < max_req_slots; ++i) {
+        reqs[static_cast<size_t>(i)].used = true;
+        reqs[static_cast<size_t>(i)].base_req = i;
+      }
+      register_kernels();
+      VX_CK(cudaEventCreate(&ev0));
+      VX_CK(cudaEventCreate(&ev1));
+      make_side_streams();
+      VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
+      for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
+      if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
+      if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
+        static const int mtp_win_tok = [] {
+          const char* env_w = std::getenv("VX_PF_MTP_WINDOW");
+          return (env_w && *env_w) ? std::atoi(env_w) : 8320;
+        }();
+        mp.window_blocks = mtp_win_tok > 0 ? (mtp_win_tok / D.ix_ratio) : 0;
+      }
+      capture();
+      upload_graphs();
+    } catch (...) {
+      release_buffers();
+      throw;
     }
-    load_drafter(mf);
-    {
-      const int qg_n = D.q_heads / std::max(1, D.kv_heads);
-      attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
-              E->need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
-    }
-    reqs.assign(static_cast<size_t>(max_req_slots), {});
-    for (int i = 0; i < max_req_slots; ++i) {
-      reqs[static_cast<size_t>(i)].used = true;
-      reqs[static_cast<size_t>(i)].base_req = i;
-    }
-    register_kernels();
-    VX_CK(cudaEventCreate(&ev0));
-    VX_CK(cudaEventCreate(&ev1));
-    make_side_streams();
-    VX_CK(sd::set_tree_qsa_attn_max_smem(E->P.kv_mode, E->sel_stride * 4));
-    for (int r = 1; r <= Rmtp; r = r < 8 ? r * 2 : r + 8) mbuckets.push_back(r);
-    if (mbuckets.back() < Rmtp) mbuckets.push_back(Rmtp);
-    if (mtp && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance) {
-      static const int mtp_win_tok = [] {
-        const char* env_w = std::getenv("VX_PF_MTP_WINDOW");
-        return (env_w && *env_w) ? std::atoi(env_w) : 8320;
-      }();
-      mp.window_blocks = mtp_win_tok > 0 ? (mtp_win_tok / D.ix_ratio) : 0;
-    }
-    capture();
-    upload_graphs();
   }
 
   struct StageOnly {};
@@ -1406,7 +1443,14 @@ struct SpecEngine::Impl {
     m_tp_world = cfg.ep_world;
     m_tp_active = tp_dense_active && tp_mtp_pre;
     if (!m_tp_active && !terminal) { sc.drafter.clear(); sc.draft_vocab.clear(); }
-    if (m_tp_active) sc.mtp_resident = 0;  // TP-4 sharded MTP is ~0.38 GB/GPU -> 100% resident in VRAM, 0 PCIe pulls
+    if (m_tp_active) {
+      sc.mtp_resident = 0;  // TP-4 sharded MTP is ~0.38 GB/GPU -> 100% resident in VRAM, 0 PCIe pulls
+      const int tp_mtp_cap = std::max(cfg.max_rows, 8);
+      if (Rmtp > tp_mtp_cap) {
+        Rmtp = tp_mtp_cap;
+        max_rows_all = std::max(Rm, Rmtp);
+      }
+    }
     ledger.device = cfg.device; ledger.layer_begin = local_begin; ledger.layer_end = local_end;
     ledger.gdn_layers = n_gdn; ledger.qsa_layers = n_qsa;
     ledger.verify_rows = Rw; ledger.mtp_rows = (terminal || m_tp_active) ? Rmtp : 0; ledger.last_stage = terminal;
@@ -1444,7 +1488,11 @@ struct SpecEngine::Impl {
     if (close_released || close_engine_id) fail("spec: a released stage attachment cannot be reused");
     if (e.cfg.device != prepared_device || e.lb != local_begin || e.le != local_end ||
         e.n_gdn != n_gdn || e.n_qsa != n_qsa || e.D.HCH != D.HCH || e.D.vocab != D.vocab ||
-        e.D.max_pages != D.max_pages || e.P.kv_mode != kv_mode || e.rows_cap < Rw)
+        e.D.max_pages != D.max_pages || e.P.kv_mode != kv_mode || e.rows_cap < Rw ||
+        e.tp_dense_active != tp_dense_active || e.tp_shard_hc != cfg_tp_shard_hc ||
+        e.D.k_heads != D.k_heads || e.D.v_heads != D.v_heads ||
+        e.D.q_heads != D.q_heads || e.D.kv_heads != D.kv_heads ||
+        (m_tp_active && Rmtp > std::max(e.rows_cap, 8)))
       fail("spec: prepared stage does not match engine dimensions");
     E = &e; st = e.st; close_engine_id = e.engine_id;
     s3 = offload::stage_for_engine(e.engine_id);
@@ -1455,6 +1503,8 @@ struct SpecEngine::Impl {
       attn2 = !sc.tree_attn_serial && D.q_heads == D.kv_heads * qg_n && (qg_n == 12 || qg_n == 6 || qg_n == 3) &&
               e.need("qsa_attn", kAnyFormat, 1)->impl == "dense2";
     }
+    if (mtp && m_pph && e.tp_dense_active)
+      fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
     if (mtp && !m_head_own) {
       if (e.tp_dense_active) fail("spec: TP-dense mode requires drafter draft_head (not --draft-with-main-head)");
       m_head = e.head;
@@ -1511,7 +1561,7 @@ struct SpecEngine::Impl {
     if (pipeline && pp_has_inflight()) {
       pp_abort_lanes();
     }
-    if (pipeline && pw_overlap()) {
+    if (pipeline && pw_has_inflight()) {
       try { pw_abort_inflight(); } catch (...) {}
     }
     if (!ple_pend_ids.empty()) {
@@ -1538,38 +1588,75 @@ struct SpecEngine::Impl {
       close_failed = true;
       return exec::DrainState::Failed;
     }
+    if (sh_st) {
+      const cudaError_t sh_result = cudaStreamQuery(sh_st);
+      if (sh_result == cudaErrorNotReady) return exec::DrainState::Pending;
+      if (sh_result != cudaSuccess) {
+        close_failed = true;
+        return exec::DrainState::Failed;
+      }
+    }
+    if (side_pool) {
+      const auto side_state = side_query_d2h_drain();
+      if (side_state == exec::DrainState::Pending) return exec::DrainState::Pending;
+      if (side_state != exec::DrainState::Complete) {
+        close_failed = true;
+        return exec::DrainState::Failed;
+      }
+    }
     p0.live = false;  // discard only after the last pass-0 reader/writer finished
     close_drained = true;
     return exec::DrainState::Complete;
   }
 
-  void release_buffers() {
-    for (auto& [r, g] : g_main) if (g) { VX_CK(cudaGraphExecDestroy(g)); g = nullptr; }
-    for (auto& [r, g] : g_mtp) if (g) { VX_CK(cudaGraphExecDestroy(g)); g = nullptr; }
-    for (auto& [r, g] : g_mtp_prefix) if (g) { VX_CK(cudaGraphExecDestroy(g)); g = nullptr; }
-    for (auto& [r, g] : g_mtp_nohead) if (g) { VX_CK(cudaGraphExecDestroy(g)); g = nullptr; }
-    auto event = [](auto& e) { if (e) { VX_CK(cudaEventDestroy(e)); e = nullptr; } };
+  void release_buffers() noexcept {
+    struct DevRestoreGuard {
+      int prev = -1;
+      DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+      ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+    } dev_guard;
+    const int dev = E ? E->cfg.device : prepared_device;
+    if (dev >= 0) (void)cudaSetDevice(dev);
+    for (auto& [r, g] : g_main) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp_prefix) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    for (auto& [r, g] : g_mtp_nohead) if (g) { (void)cudaGraphExecDestroy(g); g = nullptr; }
+    auto event = [](auto& e) { if (e) { (void)cudaEventDestroy(e); e = nullptr; } };
     event(ev0); event(ev1); event(ev2); event(ev3); event(ev_sh0); event(ev_sh1);
     event(ev_gf0); event(ev_gf_ab); event(ev_gf_z); event(ev_gq);
     event(ev_qf0); event(ev_qf1); event(ev_qr0); event(ev_qr1); event(ev_ms0); event(ev_ms1); event(ev_mp0); event(ev_mp1); event(ev_mm0); event(ev_mm1);
     if (sh_st) {
       if (E && E->pf_r_sh_st == sh_st) E->pf_r_sh_st = nullptr;
-      dense::tc2_release_slot(E ? E->cfg.device : prepared_device, sh_st);
-      VX_CK(cudaStreamDestroy(sh_st));
+      try { dense::tc2_release_slot(dev, sh_st); } catch (...) {}
+      (void)cudaStreamDestroy(sh_st);
       sh_st = nullptr;
     }
-    for (void*& p : allocs) if (p) { VX_CK(cudaFree(p)); p = nullptr; }
-    for (size_t i = 0; i < wallocs.size(); ++i) gpu::weight_cache_give(wallocs[i].first, wallocs[i].second, wbytes[i]);  // next engine
+    for (void*& p : allocs) if (p) { (void)cudaFree(p); p = nullptr; }
+    allocs.clear();
+    s2_canon[0] = {};
+    s2_canon[1] = {};
+    lsa_state.release();
+    for (auto& w : wallocs) {
+      if (!w.ptr) continue;
+      if (w.valid) gpu::weight_cache_give(w.key, w.ptr, w.bytes);
+      else (void)cudaFree(w.ptr);
+      w.ptr = nullptr;
+    }
     wallocs.clear();
-    wbytes.clear();
-    auto pinned = [](auto*& p) { if (p) { VX_CK(cudaFreeHost(p)); p = nullptr; } };
+    auto pinned = [](auto*& p) { if (p) { (void)cudaFreeHost(p); p = nullptr; } };
     pinned(h_in); pinned(h_out); pinned(h_pruned); pinned(h_creq); pinned(h_cent);
     pinned(h_s3_stats); pinned(h_pstats);
     pinned(h_p0_creq); pinned(h_p0_cent);
     pinned(h_topk_tok); pinned(h_topk_p); pinned(h_vout); pinned(h_dtok); pinned(h_dq);
+    pinned(sts_host); sts_dev = nullptr;
+    pinned(l2_host); l2_dev = nullptr;
     for (void*& p : l3_host) pinned(p);  // mapped device-sampler tables and results
     l3_host.clear();
-    if (f_mroute) { flush_mroute(); std::fclose(f_mroute); f_mroute = nullptr; }
+    if (f_mroute) {
+      try { flush_mroute(); } catch (...) {}
+      std::fclose(f_mroute);
+      f_mroute = nullptr;
+    }
     pinned(h_mroute); pinned(h_mexp);
     for (int c = 0; c < 8; ++c) pinned(h_mexp_chunks[c]);
   }
@@ -1579,6 +1666,11 @@ struct SpecEngine::Impl {
     if (!E || E->engine_id != close_engine_id || !closing || !close_drained || close_failed ||
         E->close_ctl.state() != exec::CloseState::Drained)
       fail("spec: S2 release without all engine owners drained");
+    struct DevRestoreGuard {
+      int prev = -1;
+      DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+      ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+    } dev_guard;
     VX_CK(cudaSetDevice(E->cfg.device));
     release_buffers();
     close_released = true;
@@ -1593,6 +1685,11 @@ struct SpecEngine::Impl {
   // dims as the engine computes them (Engine::Impl constructor), before the engine exists
   void dims_from(const gguf::ModelFiles& mf, const model::ModelBinding& mb, gpu::Config& cfg) {
     {
+      struct DevRestoreGuard {
+        int prev = -1;
+        DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+        ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+      } dev_guard;
       size_t fb = 0, tb = 0;
       if (cfg.card.vram == 0) {
         if (sizing_only) VX_CK(cudaSetDevice(cfg.device));
@@ -1600,7 +1697,7 @@ struct SpecEngine::Impl {
       }
       if (!cfg.sim_vram_applied && cfg.layer_begin == 0 && cfg.layer_end <= 0) {
         const uint64_t base_vram = cfg.card.vram > 0 ? cfg.card.vram : static_cast<uint64_t>(tb);
-        const uint64_t sim_vram = gpu::sim_vram_bytes_for_device(0, base_vram);
+        const uint64_t sim_vram = gpu::sim_vram_bytes_for_device(cfg.device, base_vram);
         if (sim_vram > 0 && sim_vram != base_vram) {
           cfg.card.vram = sim_vram;
           cfg.sim_vram_applied = true;
@@ -1614,10 +1711,12 @@ struct SpecEngine::Impl {
     const auto& hp = mb.hp;
     D.H = hp.n_embd;
     D.HC = hp.hc_count;
+    if (D.H <= 0 || D.HC <= 0) fail("spec: invalid model dims H={} HC={}", D.H, D.HC);
     D.HCH = D.H * D.HC;
     D.k_heads = hp.ssm_group;
     D.v_heads = hp.ssm_dt_rank;
     D.kd = hp.ssm_state;
+    if (D.v_heads <= 0) fail("spec: invalid ssm_dt_rank {}", D.v_heads);
     D.vd = hp.ssm_inner / D.v_heads;
     D.conv_dim = 2 * D.k_heads * D.kd + D.v_heads * D.vd;
     D.q_heads = hp.n_head;
@@ -1631,6 +1730,7 @@ struct SpecEngine::Impl {
       fail("spec: QSA raw-key ring requires indexer ratio 4 (file {})", D.ix_ratio);
     D.ix_top_blocks = hp.indexer_top_k / D.ix_ratio;
     D.n_expert = hp.n_expert;
+    if (D.n_expert <= 0) fail("spec: invalid n_expert {}", D.n_expert);
     D.n_used = hp.n_expert_used;
     D.ff = hp.expert_ff;
     D.eps = static_cast<float>(hp.rms_eps > 0 ? hp.rms_eps : 1e-6);
@@ -1641,7 +1741,7 @@ struct SpecEngine::Impl {
     D.max_blocks = D.max_pages * D.page / D.ix_ratio;
     const auto* out = mf.tensor("output.weight");
     if (!out) out = mf.tensor("output");
-    if (!out) fail("spec: no output tensor");
+    if (!out || out->shape.empty() || out->shape[0] == 0) fail("spec: no valid output tensor");
     D.vocab = static_cast<int>(out->n_elems / out->shape.at(0));
     special_token_floor = sc.special_token_start;
     if (special_token_floor < 0) {
@@ -1697,11 +1797,16 @@ struct SpecEngine::Impl {
     kv_mode = gpu::resolve_kv_mode(cfg);
     mp.kv_mode = kv_mode;
     gdn_state_fp16 = resolve_gdn_state_fp16(cfg);
+    if (gdn_state_fp16 && n_gdn > 0 && (D.kd != 128 || D.vd <= 0 || (D.vd % 32) != 0))
+      fail("spec: --opt-in gdn-fp16 requires kd=128 and vd divisible by 32 (got kd={}, vd={})", D.kd, D.vd);
     gdn_ckpt_fp16 = gdn_state_fp16;
     non_terminal_stage = attached_steps && (local_end < hp.n_layer || (cfg.ep_world > 1 && cfg.ep_rank + 1 < cfg.ep_world));
     multi_stage = attached_steps && (cfg.ep_world > 1 || local_begin > 0 || local_end < hp.n_layer);
     D_full = D;
+    cfg_default_fast = (cfg.sel.mode == kern::Mode::Default && !cfg.sel.require_batch_invariance);
+    cfg_tp_shard_hc = false;
     tp_dense_active = false;
+    t320_stride = std::max(640, hp.hc_low_rank);
     tp_head_nrows = (le == hp.n_layer) ? D.vocab : 0;
     const char* env_tpd = std::getenv("VX_TP_DENSE");
     const bool tpd_want = !env_tpd || !*env_tpd || std::atoi(env_tpd) != 0;
@@ -1712,11 +1817,15 @@ struct SpecEngine::Impl {
     const bool has_model_head = (le == hp.n_layer);
     if (tpd_want && tp_w > 1 && tp_r >= 0 && tp_r < tp_w &&
         D_full.k_heads % tp_w == 0 && D_full.v_heads % tp_w == 0 &&
-        D_full.q_heads % tp_w == 0 && (!shc_want || D_full.HC % tp_w == 0) &&
+        D_full.q_heads % tp_w == 0 &&
+        (D_full.kv_heads % tp_w == 0 || tp_w % D_full.kv_heads == 0) &&
+        (!shc_want || (D_full.HC % tp_w == 0 && (D_full.HC % 4) == 0 &&
+                       (hp.hc_low_rank % 4) == 0 && (hp.hc_low_rank + D_full.HC) <= D_full.H)) &&
         (!has_model_head || (D_full.vocab % tp_w == 0 && (D_full.vocab / tp_w) % 4 == 0)) &&
         ((D_full.k_heads / tp_w) * D_full.vd) % 256 == 0 &&
         ((D_full.q_heads / tp_w) * D_full.hd) % 256 == 0) {
       tp_dense_active = true;
+      cfg_tp_shard_hc = shc_want;
       tp_head_nrows = has_model_head ? (D_full.vocab / tp_w) : 0;
       D.k_heads = D_full.k_heads / tp_w;
       D.v_heads = D_full.v_heads / tp_w;
@@ -1725,7 +1834,7 @@ struct SpecEngine::Impl {
       D.kv_heads = std::max(1, D_full.kv_heads / tp_w);
     }
   }
-  int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0;
+  int n_gdn = 0, n_qsa = 0, ple_rows = 16, sel_stride = 0, t320_stride = 640;
   int32_t special_token_floor = 0;
   bool gdn_state_fp16 = false, gdn_ckpt_fp16 = false;
   float* gdn_gx_bounce = nullptr;
@@ -1735,6 +1844,7 @@ struct SpecEngine::Impl {
   __half* gdn_ckpt_tmp = nullptr;
   size_t gdn_ckpt_tmp_elems = 0;
   bool non_terminal_stage = false, multi_stage = false;
+  bool cfg_default_fast = false, cfg_tp_shard_hc = false;
   int64_t embd_row_bytes = 0, ple_row_bytes = 0;
 
   void alloc_window() {
@@ -1798,11 +1908,12 @@ struct SpecEngine::Impl {
     d_out = dalloc<int32_t>(R);
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_out), sizeof(int32_t) * R, cudaHostAllocDefault));
     if (!sizing_only) VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_pruned), sizeof(int32_t) * R, cudaHostAllocDefault));
+    stats_layer_cap = std::max<size_t>(64, static_cast<size_t>(std::max(1, n_gdn + n_qsa)));
     if (!sizing_only) {
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_s3_stats), sizeof(unsigned long long) * 4 * 64, cudaHostAllocDefault));
-      std::memset(h_s3_stats, 0, sizeof(unsigned long long) * 4 * 64);
-      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_pstats), sizeof(sd::PlanStats) * 64, cudaHostAllocDefault));
-      std::memset(h_pstats, 0, sizeof(sd::PlanStats) * 64);
+      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_s3_stats), sizeof(unsigned long long) * 4 * stats_layer_cap, cudaHostAllocDefault));
+      std::memset(h_s3_stats, 0, sizeof(unsigned long long) * 4 * stats_layer_cap);
+      VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&h_pstats), sizeof(sd::PlanStats) * stats_layer_cap, cudaHostAllocDefault));
+      std::memset(h_pstats, 0, sizeof(sd::PlanStats) * stats_layer_cap);
     }
     const size_t n_mr = static_cast<size_t>(std::max(sc.max_req, 1));
     const size_t ce = n_mr * (R + 1);
@@ -1824,10 +1935,9 @@ struct SpecEngine::Impl {
     const size_t r = static_cast<size_t>(max_rows_all), C = r * D.n_used;
     const size_t qq = static_cast<size_t>(!non_terminal_stage ? D_full.q_heads : D.q_heads) * D.hd;
     const size_t kvh_buf = static_cast<size_t>(!non_terminal_stage ? D_full.kv_heads : D.kv_heads);
-    const int low = 320;  // HC low rank (hc_low_rank); the GEMV writes ldy = down.nrows, checked at capture
     hyper = dalloc<float>(r * D.HCH);
     normed = dalloc<float>(4 * r * D.HCH);  // also the MTP hidden norm (4 streams of H)
-    t320 = dalloc<float>(r * low * 2);
+    t320 = dalloc<float>(r * static_cast<size_t>(t320_stride));
     inj = dalloc<float>(r * D.HC);
     rr = dalloc<float>(r * D.HC);  // the dense track's fused HC mix: per-row stream RMS
     if (h6_u_on && ((!attached_steps && !pipeline) || vx_s7_opt_on()) && dense::h6u::supported(true, D) &&
@@ -1901,7 +2011,7 @@ struct SpecEngine::Impl {
       return false;
     }();
     staging = dalloc<uint8_t>(((vx_s7_opt_on() && s3_active && !s3_skipped) || cfg.ep_world > 1) ? 256 : slot_bytes * static_cast<size_t>(sc.staging_slots));
-    pstats = dalloc<sd::PlanStats>(64);
+    pstats = dalloc<sd::PlanStats>(stats_layer_cap);
   }
 
   void alloc_scratch() {
@@ -1984,9 +2094,12 @@ struct SpecEngine::Impl {
                 ggml_type_name(m_head.type).data(), packed.size(), ids.size(), live, R - live);
   }
   void load_pph(const std::vector<int32_t>& ids) {
+    if (tp_dense_active)
+      fail("spec: --draft-pph requires an unsharded main head (incompatible with TP-dense)");
     std::ifstream f(sc.draft_pph, std::ios::binary);
     if (!f) fail("spec: cannot read the PPH file {}", sc.draft_pph);
     std::vector<uint8_t> all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    if (f.bad()) fail("spec: failed reading the PPH file {}", sc.draft_pph);
     // VXPPH001: header 24 B; VXPPH002: + float kappa (the tail correction) + 4 B pad
     const bool v2 = all.size() >= 32 && std::memcmp(all.data(), "VXPPH002", 8) == 0;
     if (!v2 && (all.size() < 24 || std::memcmp(all.data(), "VXPPH001", 8) != 0)) fail("spec: {} is not a VXPPH001/002 file", sc.draft_pph);
@@ -1995,10 +2108,17 @@ struct SpecEngine::Impl {
     const int V = hd[0], H = hd[1], r = hd[2];
     pph_kappa = 0.f;
     if (v2) std::memcpy(&pph_kappa, all.data() + 24, 4);
-    if (H != D.H || V != static_cast<int>(ids.size()) || r <= 0 || r % 32) fail("spec: PPH file shape V {} H {} r {} vs draft vocabulary {} H {}", V, H, r, ids.size(), D.H);
-    const size_t o_ids = v2 ? 32 : 24, o_p = o_ids + 4 * static_cast<size_t>(V), o_a = o_p + 2 * static_cast<size_t>(r) * H;
+    if (!std::isfinite(pph_kappa)) fail("spec: PPH file {} has non-finite kappa", sc.draft_pph);
+    if (D.H <= 0 || D.H > 2560) fail("spec: --draft-pph requires hidden <= 2560 (got {})", D.H);
+    if (V < 64 || V > 65536) fail("spec: --draft-pph requires 64 <= V <= 65536 (got {})", V);
+    if (H != D.H || V != static_cast<int>(ids.size()) || r <= 0 || r > 16384 || (r % 32) != 0)
+      fail("spec: PPH file shape V {} H {} r {} vs draft vocabulary {} H {}", V, H, r, ids.size(), D.H);
+    const size_t o_ids = v2 ? 32 : 24;
+    const size_t o_p = o_ids + 4 * static_cast<size_t>(V);
+    const size_t o_a = o_p + 2 * static_cast<size_t>(r) * static_cast<size_t>(H);
     const size_t a_row = static_cast<size_t>(r / 32) * 34;
-    if (all.size() != o_a + a_row * V) fail("spec: PPH file {} has {} bytes, expected {}", sc.draft_pph, all.size(), o_a + a_row * V);
+    const size_t expected_bytes = o_a + a_row * static_cast<size_t>(V);
+    if (all.size() != expected_bytes) fail("spec: PPH file {} has {} bytes, expected {}", sc.draft_pph, all.size(), expected_bytes);
     if (std::memcmp(all.data() + o_ids, ids.data(), 4 * static_cast<size_t>(V)) != 0) fail("spec: PPH file ids differ from the --draft-vocab ids");
     if (sc.draft_topk > sd::kPphM) fail("spec: --draft-pph serves draft-topk <= {}", sd::kPphM);
     pph_r = r, pph_V = V;
@@ -2118,7 +2238,7 @@ struct SpecEngine::Impl {
         VX_CK(cudaMemcpy(m_vocab_ids, selection.ids.data(), selection.ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
       if (m_tf.idx)
         VX_CK(cudaMemcpy(const_cast<int32_t*>(m_tf.idx), tf_idx.data(), tf_idx.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
-      if (sc.check_draft_vocab && !shard_head) check_vocab_upload(selection.ids, packed);
+      if (sc.check_draft_vocab && !shard_head && !non_terminal_stage) check_vocab_upload(selection.ids, packed);
     }
   }
   const gguf::TensorInfo* dt(const std::string& n) const {
@@ -2249,7 +2369,7 @@ struct SpecEngine::Impl {
     const auto* t = dt(n);
     const int nc = static_cast<int>(t->shape.at(0));
     const int nr = static_cast<int>(t->n_elems / t->shape.at(0));
-    const bool use_f16 = E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+    const bool use_f16 = cfg_default_fast &&
                          (kern::dense::hc_tc::router_f16_tc_on() || (kern::dense::p15::rtf16_on() && nc == 2560)) &&
                          t->type == T_BF16 && (nc % 32 == 0);
     if (!use_f16) {
@@ -2327,8 +2447,8 @@ struct SpecEngine::Impl {
     const auto* tdn = dt(p + ".down");
     const auto* tup = dt(p + ".up");
     const auto* tinj = inject ? dt(p + ".inject") : nullptr;
-    const bool use_q8s = m_hc_q8_want && E && !E->tp_shard_hc && D.H == 2560 && D.HC == 4 &&
-                         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+    const bool use_q8s = m_hc_q8_want && !cfg_tp_shard_hc && D.H == 2560 && D.HC == 4 &&
+                         cfg_default_fast &&
                          kern::dense::p15::hc_q8s_on() &&
                          tdn->type == T_BF16 && tup->type == T_BF16 &&
                          static_cast<int>(tdn->shape.at(0)) == 10240 && static_cast<int>(tdn->n_elems / tdn->shape.at(0)) == 320 &&
@@ -2412,8 +2532,8 @@ struct SpecEngine::Impl {
         if (tn->n_elems != want_hch)
           fail("spec: drafter {} {}.norm has {} elements (expected {})", sc.drafter, prefix, tn->n_elems, want_hch);
         const uint64_t low = (td->shape.size() == 2 && td->shape[0] > 0) ? (td->n_elems / td->shape[0]) : 0;
-        if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > 640)
-          fail("spec: drafter {} {}.down shape invalid (expected [{}, <=640])", sc.drafter, prefix, want_hch);
+        if (td->shape.size() != 2 || td->shape[0] != want_hch || low == 0 || low > static_cast<uint64_t>(t320_stride))
+          fail("spec: drafter {} {}.down shape invalid (expected [{}, <={}])", sc.drafter, prefix, want_hch, t320_stride);
         if (tu->shape.size() != 2 || tu->shape[0] != low || (tu->n_elems / tu->shape[0]) != want_hch)
           fail("spec: drafter {} {}.up shape invalid (expected [{}, {}])", sc.drafter, prefix, low, want_hch);
         if (has_inj) {
@@ -2745,8 +2865,9 @@ struct SpecEngine::Impl {
     if (pw_alloc_overlap()) {
       pw_mtp_raw = dalloc<float>(4 * static_cast<size_t>(D.ix_dim));
       pw_mtp_pooled = dalloc<float>(static_cast<size_t>(pw_nb_max()) * D.ix_dim);
-      pw_mtp_pend = dalloc<float>(static_cast<size_t>(Rm + 1) * D.HCH);
+      pw_mtp_pend = dalloc<float>(static_cast<size_t>(pend_stride()) * D.HCH);
     }
+    for (auto& w : wallocs) w.valid = true;
     mtp = true;
   }
   float* pw_mtp_raw = nullptr;
@@ -2758,8 +2879,8 @@ struct SpecEngine::Impl {
   void alloc_dsampler() {
     dsamp = true;
     ds_nreq = std::max({sc.max_req, max_req_slots, 1});
-    ds_qcap = Rm;
-    ds_qall = Rm + std::max(Rmtp, ds_nreq);
+    ds_qcap = pw_alloc_overlap() ? 2 * Rm : Rm;
+    ds_qall = ds_qcap + std::max(Rmtp, ds_nreq);
     ds_words = (D.vocab + 31) / 32;
     ds_ncap = 4 * Rm + 1;  // tree nodes per request (the MTP scratch bound)
     const size_t V = static_cast<size_t>(D.vocab), rows = static_cast<size_t>(Rm + ds_qall);
@@ -2844,12 +2965,22 @@ struct SpecEngine::Impl {
     return r;
   }
   static ds::Params ds_params_of(const SamplerConfig& c, float q_min_p, uint64_t seed) {
+    if (!std::isfinite(c.temperature))
+      throw RequestError(-1, "sampler: temperature must be finite");
+    if (!c.greedy()) {
+      if (!std::isfinite(c.top_p) || c.top_p < 0.f || c.top_p > 1.f)
+        throw RequestError(-1, "sampler: top_p must be finite and in [0, 1]");
+      if (!std::isfinite(c.min_p) || c.min_p < 0.f || c.min_p > 1.f)
+        throw RequestError(-1, "sampler: min_p must be finite and in [0, 1]");
+    }
+    if (!std::isfinite(c.presence_penalty) || !std::isfinite(c.frequency_penalty))
+      throw RequestError(-1, "sampler: presence/frequency penalties must be finite");
     ds::Params p;
     p.temperature = c.temperature;
     p.top_k = c.top_k;
     p.top_p = c.top_p;
     p.min_p = c.min_p;
-    p.rep = c.repeat_penalty;
+    p.rep = (std::isfinite(c.repeat_penalty) && c.repeat_penalty > 0.f) ? c.repeat_penalty : 1.f;
     p.pres = c.presence_penalty;
     p.freq = c.frequency_penalty;
     p.q_min_p = q_min_p;
@@ -2864,6 +2995,8 @@ struct SpecEngine::Impl {
     if (c.grammar) {
       std::vector<uint8_t> ok;
       c.grammar->allowed(s.grammar_state, ok);
+      if (ok.size() < static_cast<size_t>(D.vocab))
+        fail("spec: grammar allowed mask size {} < vocab {}", ok.size(), D.vocab);
       job.mask = static_cast<int32_t>(hm.size() / static_cast<size_t>(ds_words));
       hm.resize(hm.size() + static_cast<size_t>(ds_words), 0u);
       uint32_t* m = hm.data() + static_cast<size_t>(job.mask) * ds_words;
@@ -2873,14 +3006,17 @@ struct SpecEngine::Impl {
     job.pen_off = j * kDsPen;
     job.pen_n = 0;
     if (c.penalty_last_n != 0 && (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f)) {
-      const size_t L = s.size(), W = std::min<size_t>(L, static_cast<size_t>(c.penalty_last_n));
+      const size_t L = s.size(), W = std::min<size_t>(L, static_cast<size_t>(std::max(0, c.penalty_last_n)));
       int32_t* pt = hpt.data() + job.pen_off;
       int32_t* pc = hpc.data() + job.pen_off;
       for (size_t i = L - W; i < L; ++i) {
         const int32_t t = s.at(i);
         int k = 0;
         while (k < job.pen_n && pt[k] != t) ++k;
-        if (k == job.pen_n) pt[job.pen_n] = t, pc[job.pen_n++] = 0;
+        if (k == job.pen_n) {
+          if (job.pen_n >= kDsPen) fail("spec: device sampler penalty distinct token count exceeds {}", kDsPen);
+          pt[job.pen_n] = t, pc[job.pen_n++] = 0;
+        }
         ++pc[k];
       }
     }
@@ -2907,13 +3043,22 @@ struct SpecEngine::Impl {
   // build the listed drafter rows in their slots (rule 4 transforms, q-only pruning) and queue the draws of k > 0
   void ds_build_q(const std::vector<DsDraw>& dl, const std::vector<int>& rs, const std::vector<const SamplerConfig*>& cfgs,
                   const std::vector<ds::Params>& params) {
+    if (dl.empty()) return;
+    if (params.size() > static_cast<size_t>(ds_nreq))
+      fail("spec: device sampler params count {} exceeds capacity {}", params.size(), ds_nreq);
     const int n = static_cast<int>(dl.size());
+    if (n > ds_qall)
+      fail("spec: device sampler build batch {} exceeds capacity {}", n, ds_qall);
     std::vector<uint32_t> hm;
     std::vector<int32_t> hpt(static_cast<size_t>(n) * kDsPen), hpc(static_cast<size_t>(n) * kDsPen);
     std::vector<ds::BuildJob> jobs(static_cast<size_t>(n));
     std::vector<ds::DrawJob> dj(static_cast<size_t>(n));
     for (int j = 0; j < n; ++j) {
       const DsDraw& d = dl[static_cast<size_t>(j)];
+      if (d.i >= cfgs.size() || !cfgs[d.i] || d.i >= params.size())
+        fail("spec: device sampler draw item {} has out-of-range request index {}", j, d.i);
+      if (d.slot < 0 || d.slot >= ds_qall)
+        fail("spec: device sampler draw item {} has out-of-range q slot {} (cap {})", j, d.slot, ds_qall);
       ds::BuildJob& b = jobs[static_cast<size_t>(j)];
       const int req_slot = d.i < rs.size() ? rs[d.i] : -1;
       with_req_slot(req_slot, [&] {
@@ -2923,10 +3068,10 @@ struct SpecEngine::Impl {
       b.param = static_cast<int32_t>(d.i);
       b.drafter = 1;
       b.out = d.slot;
-      if (d.k > ds::kMaxCand) fail("spec: {} draws at a node (device sampler holds {})", d.k, ds::kMaxCand);
+      if (d.k < 0 || d.k > ds::kMaxCand) fail("spec: {} draws at a node (device sampler holds 0..{})", d.k, ds::kMaxCand);
       dj[static_cast<size_t>(j)] = ds::DrawJob{d.slot, d.k, d.pos, d.id, static_cast<int32_t>(d.i), j * ds::kMaxCand, {0, 0}};
     }
-    const size_t n_copy_params = std::min<size_t>(params.size(), static_cast<size_t>(ds_nreq));
+    const size_t n_copy_params = params.size();
     VX_CK(cudaMemcpyAsync(ds_params, params.data(), sizeof(ds::Params) * n_copy_params, cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_djobs, dj.data(), sizeof(ds::DrawJob) * dj.size(), cudaMemcpyHostToDevice, st));
@@ -2939,6 +3084,7 @@ struct SpecEngine::Impl {
   std::vector<std::vector<std::pair<int32_t, double>>> ds_draw_nodes(const std::vector<DsDraw>& dl, const std::vector<int>& rs,
                                                                      const std::vector<const SamplerConfig*>& cfgs,
                                                                      const std::vector<ds::Params>& params) {
+    if (dl.empty()) return {};
     const int n = static_cast<int>(dl.size());
     ds_build_q(dl, rs, cfgs, params);
     ds::ds_draw<<<n, ds::kBlock, 0, st>>>(ds_djobs, ds_params, ds::RowSet{ds_qdist, ds_qrows, ds_qids, ds_qe, nullptr, ds::kMaxList, D.vocab}, ds_dtok,
@@ -2957,6 +3103,7 @@ struct SpecEngine::Impl {
   // as the kept list (ids + e, a few KB) instead of the full row; a flat row (wide form) is read back whole
   std::vector<Dist> ds_q_lists(const std::vector<DsDraw>& dl, const std::vector<int>& rs,
                                const std::vector<const SamplerConfig*>& cfgs, const std::vector<ds::Params>& params) {
+    if (dl.empty()) return {};
     const int n = static_cast<int>(dl.size());
     ds_build_q(dl, rs, cfgs, params);
     std::vector<ds::RowDist> dd(static_cast<size_t>(n));

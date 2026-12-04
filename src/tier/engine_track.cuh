@@ -7,8 +7,10 @@
 //  - request state objects between VRAM, RAM and SSD (tier/state_api.h): state_out / state_in.
 // Options: --track-opt s5:ple_ahead=0 (no read-ahead: the A/B of the read-ahead itself).
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -71,7 +73,7 @@ void on_load(Engine::Impl& e) {
     state.qsa_path = opts.substr(q + 9, opts.find(';', q) == std::string::npos ? std::string::npos : opts.find(';', q) - q - 9);
     for (size_t l = 0; l < e.L.size(); ++l)
       if (e.L[l].kind == model::LayerKind::QSA) state.qsa_layers.push_back(static_cast<int>(l));
-    const size_t n = state.qsa_layers.size() * static_cast<size_t>(e.cfg.max_rows) * static_cast<size_t>(e.D.max_blocks);
+    const size_t n = state.qsa_layers.size() * static_cast<size_t>(e.rows_cap) * static_cast<size_t>(e.D.max_blocks);
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&state.qsa_host), n * sizeof(float), cudaHostAllocDefault));
     state.qsa.open(state.qsa_path, std::ios::binary);
     if (!state.qsa) fail("s5: cannot write {}", state.qsa_path);
@@ -79,6 +81,7 @@ void on_load(Engine::Impl& e) {
     state.qsa.write("VXQS", 4);
     state.qsa.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
     state.qsa.write(reinterpret_cast<const char*>(state.qsa_layers.data()), static_cast<std::streamsize>(state.qsa_layers.size() * 4));
+    if (!state.qsa.good()) fail("s5: write failed on QSA dump header {}", state.qsa_path);
   }
   std::lock_guard<std::mutex> lock(g_states_mu);
   if (!g_states.emplace(&e, std::move(owned)).second) fail("s5: engine already loaded");
@@ -91,7 +94,8 @@ bool step(Step s, StepCtx& c) {
   if (w.kind != model::LayerKind::QSA) return false;
   State* state = state_of(c.e);
   if (!state || !state->qsa_host) return false;
-  const size_t per = static_cast<size_t>(c.e.cfg.max_rows) * static_cast<size_t>(c.e.D.max_blocks);
+  if (c.R < 0 || c.R > c.e.rows_cap) fail("s5: QSA dump R={} exceeds rows_cap={}", c.R, c.e.rows_cap);
+  const size_t per = static_cast<size_t>(c.e.rows_cap) * static_cast<size_t>(c.e.D.max_blocks);
   VX_CK(cudaMemcpyAsync(state->qsa_host + static_cast<size_t>(w.ql) * per, c.e.scores,
                         static_cast<size_t>(c.R) * static_cast<size_t>(c.e.D.max_blocks) * sizeof(float), cudaMemcpyDeviceToHost, c.st));
   return false;  // the engine's own Inject step still runs
@@ -100,21 +104,28 @@ bool step(Step s, StepCtx& c) {
 void qsa_records(Engine::Impl& e, const WindowIn& w) {
   State& s = *state_of(e);
   if (!s.qsa_host || !qsa_dump_on) return;
+  if (w.rows.size() > static_cast<size_t>(e.rows_cap))
+    fail("s5: QSA dump rows={} exceeds rows_cap={}", w.rows.size(), e.rows_cap);
   const int keep = e.D.ix_top_blocks, ratio = e.D.ix_ratio;
-  const size_t per = static_cast<size_t>(e.cfg.max_rows) * static_cast<size_t>(e.D.max_blocks);
+  const size_t per = static_cast<size_t>(e.rows_cap) * static_cast<size_t>(e.D.max_blocks);
   std::vector<int32_t> idx;
   const std::vector<float> zero(static_cast<size_t>(keep), 0.f);
   for (size_t r = 0; r < w.rows.size(); ++r) {
     const int pos = w.rows[r].pos, nb = (pos + 1) / ratio;
     if (nb <= keep) continue;
+    if (nb > e.D.max_blocks) fail("s5: QSA dump nb={} exceeds max_blocks={}", nb, e.D.max_blocks);
     const int32_t head[4] = {pos, w.rows[r].token, qsa_dump_phase, nb};
     s.qsa.write(reinterpret_cast<const char*>(head), sizeof head);
     for (size_t q = 0; q < s.qsa_layers.size(); ++q) {
       const float* sc = s.qsa_host + q * per + r * static_cast<size_t>(e.D.max_blocks);
       idx.resize(static_cast<size_t>(nb));
       for (int b = 0; b < nb; ++b) idx[static_cast<size_t>(b)] = b;
-      // qsa_select_kernel's order: larger score first, ties to the lower block
-      std::partial_sort(idx.begin(), idx.begin() + keep, idx.end(), [&](int a, int b) { return sc[a] != sc[b] ? sc[a] > sc[b] : a < b; });
+      // qsa_select_kernel's order: larger score first, ties to the lower block (NaN normalized to -inf)
+      std::partial_sort(idx.begin(), idx.begin() + keep, idx.end(), [&](int a, int b) {
+        const float sa = std::isnan(sc[a]) ? -std::numeric_limits<float>::infinity() : sc[a];
+        const float sb = std::isnan(sc[b]) ? -std::numeric_limits<float>::infinity() : sc[b];
+        return sa != sb ? sa > sb : a < b;
+      });
       const int32_t k = keep;
       const float tail = 0.f;
       s.qsa.write(reinterpret_cast<const char*>(&k), 4);
@@ -126,6 +137,7 @@ void qsa_records(Engine::Impl& e, const WindowIn& w) {
     ++s.qsa_records;
   }
   s.qsa.flush();
+  if (!s.qsa.good()) fail("s5: write failed on QSA dump {}", s.qsa_path);
 }
 
 void end_window(Engine::Impl& e, const WindowIn& w, StepOut& out) {
@@ -227,7 +239,7 @@ struct StatePool {
 };
 constexpr uint64_t kPoolUnit = 2ull << 20;
 uint8_t* pool_take(const std::shared_ptr<StatePool>& pool, uint64_t bytes) {
-  if (!pool) return nullptr;
+  if (!pool || bytes == 0 || bytes > std::numeric_limits<uint64_t>::max() - (kPoolUnit - 1)) return nullptr;
   std::lock_guard<std::mutex> g(pool->mu);
   const uint64_t need = (bytes + kPoolUnit - 1) / kPoolUnit * kPoolUnit;
   for (auto it = pool->free.begin(); it != pool->free.end(); ++it)
@@ -240,9 +252,13 @@ uint8_t* pool_take(const std::shared_ptr<StatePool>& pool, uint64_t bytes) {
   return nullptr;
 }
 void pool_give(StatePool& pool, uint8_t* p, uint64_t bytes) {
+  if (!p || bytes == 0 || bytes > std::numeric_limits<uint64_t>::max() - (kPoolUnit - 1)) return;
   std::lock_guard<std::mutex> g(pool.mu);
-  uint64_t off = static_cast<uint64_t>(p - pool.arena.base());
+  const uint8_t* base = pool.arena.base();
+  if (!base || p < base) return;
+  uint64_t off = static_cast<uint64_t>(p - base);
   uint64_t len = (bytes + kPoolUnit - 1) / kPoolUnit * kPoolUnit;
+  if (off > pool.arena.bytes() || len > pool.arena.bytes() - off) return;
   auto nx = pool.free.lower_bound(off);
   if (nx != pool.free.end() && nx->first == off + len) len += nx->second, pool.free.erase(nx);
   auto pv = pool.free.lower_bound(off);
@@ -269,6 +285,47 @@ struct Seg {
   uint8_t* dev;
   uint64_t bytes;
 };
+struct ScopedTierDev {
+  int prev = -1;
+  bool switched = false;
+  explicit ScopedTierDev(int target) {
+    if (cudaGetDevice(&prev) == cudaSuccess) {
+      if (prev != target) {
+        VX_CK(cudaSetDevice(target));
+        switched = true;
+      }
+    } else {
+      (void)cudaGetLastError();
+      VX_CK(cudaSetDevice(target));
+    }
+  }
+  ~ScopedTierDev() {
+    if (switched && prev >= 0) (void)cudaSetDevice(prev);
+  }
+};
+uint64_t state_bytes_for_pos(const gpu::Engine::Impl& e, int pos) {
+  const auto& D = e.D;
+  const auto& P = e.P;
+  const uint64_t g1 = static_cast<uint64_t>(e.n_gdn) * D.v_heads * D.kd * D.vd;
+  const uint64_t g2 = static_cast<uint64_t>(e.n_gdn) * 3 * D.conv_dim;
+  const uint64_t ph = static_cast<uint64_t>(9) * D.HCH;
+  const uint64_t rk = static_cast<uint64_t>(e.n_qsa) * 4 * D.ix_dim;
+  uint64_t total = (g1 + g2 + ph + rk) * 4ull;
+  const int64_t np = pos > 0 ? (static_cast<int64_t>(pos) + D.page - 1) / D.page : 0;
+  if (np > 0 && e.n_qsa > 0) {
+    const uint64_t per_page = static_cast<uint64_t>(D.page) * D.kv_heads * D.hd;
+    const uint64_t per_pool = static_cast<uint64_t>(D.page / D.ix_ratio) * D.ix_dim;
+    const uint64_t kb = static_cast<uint64_t>(kv_k_bytes(P.kv_mode));
+    const uint64_t vb = static_cast<uint64_t>(kv_v_bytes(P.kv_mode));
+    uint64_t qsa_page_bytes = per_page * (kb + vb) + per_pool * 4ull;
+    if (P.kv_mode == KvMode::Int8) {
+      const uint64_t per_scale = per_page / kern::kKvQ8Group;
+      qsa_page_bytes += 2ull * per_scale * sizeof(__half);
+    }
+    total += static_cast<uint64_t>(e.n_qsa) * static_cast<uint64_t>(np) * qsa_page_bytes;
+  }
+  return total;
+}
 // the request's state in slot s, positions [0, pos): the order is the image layout
 std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
   const auto& D = e.D;
@@ -281,17 +338,55 @@ std::vector<Seg> state_segs(gpu::Engine::Impl& e, int s, int pos) {
   add(P.gdn_conv + static_cast<size_t>(s) * g2, g2 * 4);
   add(P.ple_hist + static_cast<size_t>(s) * ph, ph * 4);
   add(P.raw_keys + static_cast<size_t>(s) * rk, rk * 4);
-  const int64_t np = (pos + D.page - 1) / D.page;
+  const int64_t np = pos > 0 ? (static_cast<int64_t>(pos) + D.page - 1) / D.page : 0;
+  if (np <= 0) return v;
   const int64_t per_page = static_cast<int64_t>(D.page) * D.kv_heads * D.hd, per_pool = static_cast<int64_t>(D.page / D.ix_ratio) * D.ix_dim;
   const size_t kb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
   const size_t vb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
+  const int64_t per_scale = per_page / kern::kKvQ8Group;
+  if (e.kv_pool.enabled) {
+    if (s < 0 || static_cast<size_t>(s) >= e.kv_pool.slot_pages.size())
+      fail("tier: paged KV slot {} out of range ({})", s, e.kv_pool.slot_pages.size());
+    const auto& pages = e.kv_pool.slot_pages[static_cast<size_t>(s)];
+    if (static_cast<int64_t>(pages.size()) < np)
+      fail("tier: paged KV slot {} has {} pages, need {} for pos={}", s, pages.size(), np, pos);
+    for (int64_t p = 0; p < np; ++p) {
+      const int32_t phys = pages[static_cast<size_t>(p)];
+      if (phys < 0 || phys >= P.n_pages_total)
+        fail("tier: paged KV slot {} logical page {} maps to invalid physical page {} (total {})", s, p, phys, P.n_pages_total);
+    }
+    for (int q = 0; q < e.n_qsa; ++q) {
+      const int64_t qbase = static_cast<int64_t>(q) * P.n_pages_total;
+      for (int64_t p = 0; p < np; ++p) {
+        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+        add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(pidx * per_page) * kb, static_cast<uint64_t>(per_page) * kb);
+      }
+      for (int64_t p = 0; p < np; ++p) {
+        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+        add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(pidx * per_page) * vb, static_cast<uint64_t>(per_page) * vb);
+      }
+      if (P.kv_mode == KvMode::Int8) {
+        for (int64_t p = 0; p < np; ++p) {
+          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+          add(P.k_scale + pidx * per_scale, static_cast<uint64_t>(per_scale) * sizeof(__half));
+        }
+        for (int64_t p = 0; p < np; ++p) {
+          const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+          add(P.v_scale + pidx * per_scale, static_cast<uint64_t>(per_scale) * sizeof(__half));
+        }
+      }
+      for (int64_t p = 0; p < np; ++p) {
+        const int64_t pidx = qbase + static_cast<int64_t>(pages[static_cast<size_t>(p)]);
+        add(P.pooled + pidx * per_pool, static_cast<uint64_t>(per_pool) * 4);
+      }
+    }
+    return v;
+  }
   for (int q = 0; q < e.n_qsa; ++q) {
     const int64_t first = static_cast<int64_t>(q) * P.n_pages_total + static_cast<int64_t>(s) * D.max_pages;  // static block table
-    if (np <= 0) continue;
     add(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(first * per_page) * kb, static_cast<uint64_t>(np * per_page) * kb);
     add(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(first * per_page) * vb, static_cast<uint64_t>(np * per_page) * vb);
     if (P.kv_mode == KvMode::Int8) {
-      const int64_t per_scale = per_page / kern::kKvQ8Group;
       add(P.k_scale + first * per_scale, static_cast<uint64_t>(np * per_scale) * sizeof(__half));
       add(P.v_scale + first * per_scale, static_cast<uint64_t>(np * per_scale) * sizeof(__half));
     }
@@ -306,6 +401,7 @@ bool state_pool_reserve(gpu::Engine& eng, uint64_t bytes) {
   auto* state = gpu::s5track::state_of(eng.impl());
   if (!state) return false;  // no S5 owner: state_out retains its unpooled fallback
   if (state->pool) return true;
+  ScopedTierDev dev_guard(eng.impl().cfg.device);
   auto p = std::make_shared<StatePool>();
   p->arena = PinnedArena(bytes, {}, 8);
   RegisterOps ops;
@@ -336,12 +432,11 @@ uint64_t state_pool_free_bytes(gpu::Engine& eng) {
 }
 
 uint64_t state_bytes(gpu::Engine& eng, int pos) {
-  uint64_t b = 0;
-  for (const Seg& s : state_segs(eng.impl(), 0, pos)) b += s.bytes;
-  return b;
+  return state_bytes_for_pos(eng.impl(), pos);
 }
 
 StateImage state_image_allocate(gpu::Engine& eng, uint64_t bytes) {
+  ScopedTierDev dev_guard(eng.impl().cfg.device);
   StateImage image;
   const uint64_t padded = state_image_storage_bytes(bytes);
   image.ram = pinned_image(eng.impl(), padded);
@@ -351,6 +446,7 @@ StateImage state_image_allocate(gpu::Engine& eng, uint64_t bytes) {
 
 StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesystem::path& file) {
   gpu::Engine::Impl& e = eng.impl();
+  ScopedTierDev dev_guard(e.cfg.device);
   if (req < 0 || req >= static_cast<int>(e.reqs.size()) || !e.reqs[static_cast<size_t>(req)].used) fail("tier: state_out of a closed request {}", req);
   VX_CK(cudaStreamSynchronize(e.st));  // the request's last window has drained
   const auto& q = e.reqs[static_cast<size_t>(req)];
@@ -362,12 +458,22 @@ StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesyst
   img.ram = pinned_image(e, padded);
   uint8_t* h = img.ram.get();
   const double t0 = now_s();
+  struct StreamSyncGuard {
+    cudaStream_t st;
+    bool armed = false;
+    ~StreamSyncGuard() {
+      if (armed) (void)cudaStreamSynchronize(st);
+    }
+  } sync_guard{e.st};
   uint64_t at = 0;
   for (const Seg& s : segs) {
     VX_CK(cudaMemcpyAsync(h + at, s.dev, s.bytes, cudaMemcpyDeviceToHost, e.st));
+    sync_guard.armed = true;
     at += s.bytes;
   }
+  sync_guard.armed = false;
   VX_CK(cudaStreamSynchronize(e.st));
+  if (padded > img.bytes) std::memset(h + img.bytes, 0, static_cast<size_t>(padded - img.bytes));
   img.d2h_s = now_s() - t0;
   if (to_ssd) state_image_spill(img, file);
   eng.close_request(req);
@@ -376,24 +482,56 @@ StateImage state_out(gpu::Engine& eng, int req, bool to_ssd, const std::filesyst
 
 int state_in(gpu::Engine& eng, const StateImage& img, double* in_s) {
   gpu::Engine::Impl& e = eng.impl();
+  ScopedTierDev dev_guard(e.cfg.device);
+  if (img.pos < 0 || img.pos > e.cfg.max_context)
+    fail("tier: state_in pos={} outside [0, {}]", img.pos, e.cfg.max_context);
+  if (img.last_eos < -1 || (img.pos == 0 ? img.last_eos != -1 : img.last_eos >= img.pos))
+    fail("tier: state_in last_eos={} invalid for pos={}", img.last_eos, img.pos);
+  {
+    const uint64_t expect_bytes = state_bytes_for_pos(e, img.pos);
+    if (expect_bytes != img.bytes)
+      fail("tier: state_in image bytes {} != expected {} for pos={}", img.bytes, expect_bytes, img.pos);
+  }
   const double t0 = now_s();
   std::shared_ptr<uint8_t> buf = img.ram;
   if (!buf) {  // read the SSD copy into a pinned buffer (O_DIRECT)
-    const uint64_t padded = align_up(img.bytes);
+    const uint64_t padded = state_image_storage_bytes(img.bytes);
     buf = pinned_image(e, padded);
     state_image_read(img, buf.get(), padded);
   }
   const int s = eng.open_request();  // clears the slot on the engine stream; the copies below are ordered after it
   if (s < 0) return -1;
+  struct SlotGuard {
+    gpu::Engine& eng;
+    int slot;
+    bool commit = false;
+    ~SlotGuard() {
+      if (!commit && slot >= 0) {
+        try { eng.close_request(slot); } catch (...) {}
+      }
+    }
+  } slot_guard{eng, s};
+  struct StreamSyncGuard {
+    cudaStream_t st;
+    bool armed = false;
+    ~StreamSyncGuard() {
+      if (armed) (void)cudaStreamSynchronize(st);
+    }
+  } sync_guard{e.st};
+  if (e.kv_pool.enabled && img.pos > 0) e.ensure_kv_pages(s, img.pos, 0);
   const auto segs = state_segs(e, s, img.pos);
   uint64_t at = 0;
   for (const Seg& g : segs) {
+    if (g.bytes > img.bytes - at) fail("tier: state_in segment exceeds image bytes");
     VX_CK(cudaMemcpyAsync(g.dev, buf.get() + at, g.bytes, cudaMemcpyHostToDevice, e.st));
+    sync_guard.armed = true;
     at += g.bytes;
   }
+  sync_guard.armed = false;
   VX_CK(cudaStreamSynchronize(e.st));
   auto& q = e.reqs[static_cast<size_t>(s)];
   q.pos = img.pos, q.last_eos = img.last_eos, q.hist = img.hist;
+  slot_guard.commit = true;
   if (in_s) *in_s = now_s() - t0;
   return s;
 }

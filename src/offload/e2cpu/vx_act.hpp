@@ -9,6 +9,7 @@
 #include <immintrin.h>
 
 #include <cstdlib>
+#include <new>
 
 namespace vx::cpu {
 
@@ -40,12 +41,19 @@ struct ActBuf {
     ActBuf(int tmax_, int nmax_) : tmax(tmax_), nmax(nmax_) {
 #if defined(_MSC_VER)
         auto al = [](size_t n) { return _aligned_malloc((n + 127) / 64 * 64, 64); };
+        auto fr = [](void* p) { _aligned_free(p); };
 #else
         auto al = [](size_t n) { return std::aligned_alloc(64, (n + 127) / 64 * 64); };
+        auto fr = [](void* p) { std::free(p); };
 #endif
         a.q = static_cast<int8_t*>(al(size_t(tmax) * nmax));
         a.d = static_cast<float*>(al(size_t(tmax) * (nmax / 32) * 4));
         a.bs = static_cast<int32_t*>(al(size_t(tmax) * (nmax / 64) * 32));
+        if (!a.q || !a.d || !a.bs) {
+            fr(a.q); fr(a.d); fr(a.bs);
+            a.q = nullptr; a.d = nullptr; a.bs = nullptr;
+            throw std::bad_alloc();
+        }
     }
 #if defined(_MSC_VER)
     ~ActBuf() { _aligned_free(a.q); _aligned_free(a.d); _aligned_free(a.bs); }

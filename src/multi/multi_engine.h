@@ -191,6 +191,7 @@ class MultiEngine {
   PipelineConfig cfg_;
   bool closing_ = false, closed_ = false, tp_ep_host_link_ = false;
   std::vector<std::unique_ptr<gpu::Engine>> st_;
+  std::string tmp_dir_;
   std::vector<std::string> tmp_files_;
   std::string tier_stats_path_;
   std::vector<std::string> stage_tier_stats_files_;

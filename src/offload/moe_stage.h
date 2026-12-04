@@ -521,6 +521,7 @@ class MoeStage {
   void before_launch(uint32_t epoch, int n_rows);
   void after_sync(uint32_t epoch, double window_us);
   void flush_deferred();               // defer_after: the deferred part of the last after_sync now (no-op otherwise)
+  void quiesce_for_unload() noexcept;  // cancel any pending pre-launched window and flush deferred bookkeeping safely
   bool pre_launch() const;             // pre_launch on (StageConfig::pre_launch with defer_after, no S5 tier)
   void pre_begin(uint32_t epoch);      // pre_launch: flush + before_launch(epoch) on the helper thread
   bool pre_after() const;              // pre_launch 3: pre_begin_after takes the finished window's after_sync too

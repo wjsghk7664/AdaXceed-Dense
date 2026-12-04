@@ -1,6 +1,8 @@
 #pragma once
 // Shared-memory weight-transpose TC2 v3 variant, isolated from the parent TC2 implementation.
 // Default prototype only: NP1 may use S=1 opt-in for a large head; NP2 large head retains parent TC2.
+#include <utility>
+
 #include "kern/dense_tc2.cuh"
 namespace vx::kern::dense::tc2v3 {
 // ---------------------------------------------------------------------------------------------------------------
@@ -322,6 +324,8 @@ inline bool tc2_supported(int type, const GemvArgs& a, int R = 4) {
   for (int i = 0; i < a.nseg; ++i)
     if (a.seg[i].rows % 8 != 0 || a.seg[i].row_bytes % 2 != 0) return false;
   const int S = tc2_splits<T_Q6_K>(a.ncols, a.total_rows);
+  const int np = R > 4 ? 2 : 1;
+  if (tc2_smem<T_Q6_K>(a.ncols, S, np) > tc2_max_blk_smem()) return false;
   const int ntiles = (a.total_rows + kTc2Rows - 1) / kTc2Rows;
   // NP2 of a large unsplit head is outside this prototype's shared-memory range; keep the validated parent path.
   if (R > 4 && S == 1 && static_cast<int64_t>(2) * 8 * a.total_rows > kTc2WsFloats) return false;

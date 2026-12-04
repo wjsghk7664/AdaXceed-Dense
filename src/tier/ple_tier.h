@@ -40,7 +40,10 @@ class PleTier {
 
   void gather(const int64_t* ids, uint8_t* const* dst, int n);
   void prefetch(const int64_t* ids, int n);
-  const Stats& stats() const { return st_; }
+  Stats stats() const {
+    std::lock_guard<std::mutex> g(mu_);
+    return st_;
+  }
   uint64_t cache_rows() const { return cap_; }
   uint64_t cache_bytes() const { return cap_ * row_bytes_; }
   double ssd_gbs() const;

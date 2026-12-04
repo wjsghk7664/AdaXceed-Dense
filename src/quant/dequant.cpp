@@ -24,6 +24,7 @@
 #include "quant/dequant.h"
 
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "core/error.h"
@@ -482,6 +483,8 @@ bool dequant_supported(uint32_t t) {
 void dequant_row(uint32_t t, const uint8_t* src, float* dst, int64_t n) {
   const auto info = ggml_type_info(t);
   if (!info || !dequant_supported(t)) fail("dequant: type {} not supported", ggml_type_name(t));
+  if (n < 0) fail("dequant: negative element count {}", n);
+  if (n == 0) return;
   if (n % info->block_elems) fail("dequant: {} elements is not a whole number of {} blocks", n, info->name);
   const int64_t nb = n / info->block_elems;
   const uint32_t bb = info->block_bytes, be = info->block_elems;
@@ -539,10 +542,14 @@ bool dequant_l4_supported(uint32_t t) {
   return kern::lane::is_lane(ty) || kern::lane::is_nl3(ty) || kern::lane::is_nl4(ty);
 }
 
-void dequant_row_l4(uint32_t t, const uint8_t* mat, int64_t r, float* dst, int64_t ncols) {
+void dequant_row_l4(uint32_t t, const uint8_t* mat, int64_t r, float* dst, int64_t ncols, int64_t nrows) {
   const int ty = static_cast<int>(t);
   if (!dequant_l4_supported(t)) fail("dequant_row_l4: type {} is not a lane-laid type", ggml_type_name(t));
+  if (r < 0 || r > static_cast<int64_t>(std::numeric_limits<int>::max()))
+    fail("dequant_row_l4: row index {} out of range", r);
   if (ncols != nl3::kCols) fail("dequant_row_l4: lane rows are {} wide, got {}", nl3::kCols, ncols);
+  if (nrows >= 0 && ((nrows % 4) != 0 || r >= nrows))
+    fail("dequant_row_l4: row {} out of range or nrows {} not divisible by 4", r, nrows);
   if (kern::lane::is_nl3(ty)) {
     nl3::row(ty, mat, static_cast<int>(r), dst);
     return;

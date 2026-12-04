@@ -21,6 +21,7 @@
 // window that may have read the old entry has finished (a completed-epoch word, compared with exec::vx_reached).
 // Threads: one serial owner calls a Market (the scheduler thread); other threads send it requests. Static placement is
 // sealed by the loader before execution begins.
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>

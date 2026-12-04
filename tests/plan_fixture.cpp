@@ -18,8 +18,10 @@
 #include "multi/split_plan.h"
 #include "prefill/host_plan.h"
 #include "serve/cli.h"
+#include "serve/grammar.h"
 #include "serve/sched.h"
 #include "serve/sha256.h"
+#include "serve/tokenizer.h"
 #include "spec/drafter_file.h"
 #include "spec/spec_engine.h"
 #include "probe/probe.h"
@@ -1992,8 +1994,8 @@ int main(int argc, char** argv) {
         std::atomic<bool> dec1_entered{false};
         std::atomic<bool> req2_ready{false};
         std::condition_variable cv;
-        size_t first_offload_chunk = 0;
-        int ws_release_calls = 0;
+        std::atomic<size_t> first_offload_chunk{0};
+        std::atomic<int> ws_release_calls{0};
 
         RadixOffloadBackend() {
           bi.name = "radix_offload_test";
@@ -2034,7 +2036,8 @@ int main(int argc, char** argv) {
         void prefill(std::vector<vx::serve::PrefillItem>& items) override {
           std::lock_guard<std::mutex> lk(mu);
           for (auto& it : items) {
-            if (it.prompt_tokens >= 2000 && first_offload_chunk == 0) first_offload_chunk = it.tokens.size();
+            if (it.prompt_tokens >= 2000 && first_offload_chunk.load(std::memory_order_acquire) == 0)
+              first_offload_chunk.store(it.tokens.size(), std::memory_order_release);
             pos[static_cast<size_t>(it.slot)] += static_cast<int>(it.tokens.size());
             if (it.want_logits) {
               it.logits.assign(64, 0.0f);
@@ -2079,7 +2082,7 @@ int main(int argc, char** argv) {
         void set_kv_evict_callback(std::function<int(int)> cb) override { evict_cb = std::move(cb); }
         uint64_t release_prefill_workspace() override {
           std::lock_guard<std::mutex> lk(mu);
-          ++ws_release_calls;
+          ws_release_calls.fetch_add(1, std::memory_order_acq_rel);
           return 1'800'000'000ULL;
         }
         vx::serve::BackendStats stats() const override { return {}; }
@@ -2141,9 +2144,10 @@ int main(int argc, char** argv) {
       rb.req2_ready.store(true);
       rb.cv.notify_all();
       check(sk_dec->wait_ok() && sk_long->wait_ok(), "PASS 24: interleaved offloading requests must complete");
-      check(rb.first_offload_chunk >= 1024 && rb.first_offload_chunk <= 2048 && (rb.first_offload_chunk % 64) == 0,
+      const size_t foc = rb.first_offload_chunk.load(std::memory_order_acquire);
+      check(foc >= 1024 && foc <= 2048 && (foc % 64) == 0,
             "PASS 24: hitless offloading interleaved prefill must bound chunk to page-aligned 1024..2048 tokens");
-      check(rb.ws_release_calls >= 1,
+      check(rb.ws_release_calls.load(std::memory_order_acquire) >= 1,
             "PASS 24: scheduler must lend back S4 prefill workspace when prefill drains");
 
       // Multi-turn sub-page prefix hit (160 tokens -> 200 tokens) + 64-token page chunk hit (first_offload_chunk -> 2200 tokens)
@@ -2161,13 +2165,13 @@ int main(int argc, char** argv) {
       auto sk_chunk_hit = std::make_shared<CaptureUsageSink>();
       vx::serve::GenRequest rq_chunk_hit{};
       rq_chunk_hit.prompt.assign(2200, 19);
-      for (size_t i = rb.first_offload_chunk; i < 2200; ++i) rq_chunk_hit.prompt[i] = 31;
+      for (size_t i = foc; i < 2200; ++i) rq_chunk_hit.prompt[i] = 31;
       rq_chunk_hit.max_tokens = 1;
       rq_chunk_hit.reuse = true;
       rq_chunk_hit.sink = sk_chunk_hit;
       (void)rsched.submit(std::move(rq_chunk_hit));
       check(sk_chunk_hit->wait_ok() &&
-            sk_chunk_hit->usage.reused == static_cast<int>(rb.first_offload_chunk) &&
+            sk_chunk_hit->usage.reused == static_cast<int>(foc) &&
             sk_chunk_hit->usage.reuse_kind == "radix",
             "PASS 24: RadixPrefixCache must hit intermediate 64-token page boundary from chunked prefill");
 
@@ -2178,7 +2182,7 @@ int main(int argc, char** argv) {
       rsched.stop();
       std::printf("PASS 24 TP+EP/PP (p2p %.0f GB/s), K=64->%d reps / %zu stages, RadixPrefixCache (hits=%llu), & hitless chunk=%zu verified\n",
                   min_p2p, dp64.n_rep, split64.stages.size(),
-                  static_cast<unsigned long long>(rst.radix_hits), rb.first_offload_chunk);
+                  static_cast<unsigned long long>(rst.radix_hits), foc);
     }
 
     // PASS 25: Type-name uniqueness, GGUF truncated Q2_0 vs Q1_0 bounds disambiguation, and bind_qwen4exp metadata validation
@@ -2493,9 +2497,9 @@ int main(int argc, char** argv) {
         }
         manifest_ok += "]\n";
 
-        auto write_str = [](const fs::path& p, const std::string& s) {
-          std::ofstream f(p, std::ios::binary | std::ios::trunc);
-          f.write(s.data(), static_cast<std::streamsize>(s.size()));
+        auto write_str = [](const fs::path& fp, const std::string& txt) {
+          std::ofstream f(fp, std::ios::binary | std::ios::trunc);
+          f.write(txt.data(), static_cast<std::streamsize>(txt.size()));
         };
         {
           std::ofstream bf(mtp_root / "all_mtp.bin", std::ios::binary | std::ios::trunc);
@@ -3169,15 +3173,15 @@ int main(int argc, char** argv) {
       auto add_clique_pairs = [](PlanIn& pin, const std::vector<int>& devs, double bi_gbs) {
         for (size_t i = 0; i < devs.size(); ++i)
           for (size_t j = i + 1; j < devs.size(); ++j) {
-            PairTopologyInfo p;
-            p.dev_a = devs[i];
-            p.dev_b = devs[j];
-            p.topo = bi_gbs >= 50.0 ? PairTopo::NvLink : PairTopo::Pix;
-            p.p2p_supported = true;
-            p.p2p_atomic_supported = (bi_gbs >= 50.0);
-            p.nvlink_active = (bi_gbs >= 50.0);
-            p.p2p_bi_gbs = bi_gbs;
-            pin.topo_pairs.push_back(p);
+            PairTopologyInfo pair_info;
+            pair_info.dev_a = devs[i];
+            pair_info.dev_b = devs[j];
+            pair_info.topo = bi_gbs >= 50.0 ? PairTopo::NvLink : PairTopo::Pix;
+            pair_info.p2p_supported = true;
+            pair_info.p2p_atomic_supported = (bi_gbs >= 50.0);
+            pair_info.nvlink_active = (bi_gbs >= 50.0);
+            pair_info.p2p_bi_gbs = bi_gbs;
+            pin.topo_pairs.push_back(pair_info);
           }
       };
 
@@ -3270,10 +3274,10 @@ int main(int argc, char** argv) {
         auto link_clq = [&](const std::vector<int>& ds) {
           for (size_t i = 0; i < ds.size(); ++i)
             for (size_t j = i + 1; j < ds.size(); ++j) {
-              PairTopologyInfo p;
-              p.dev_a = ds[i]; p.dev_b = ds[j]; p.topo = PairTopo::NvLink;
-              p.p2p_supported = true; p.nvlink_active = true; p.p2p_bi_gbs = 85.0;
-              pairs.push_back(p);
+              PairTopologyInfo pair_info;
+              pair_info.dev_a = ds[i]; pair_info.dev_b = ds[j]; pair_info.topo = PairTopo::NvLink;
+              pair_info.p2p_supported = true; pair_info.nvlink_active = true; pair_info.p2p_bi_gbs = 85.0;
+              pairs.push_back(pair_info);
             }
         };
         link_clq({0, 1, 2, 3});
@@ -3347,6 +3351,83 @@ int main(int argc, char** argv) {
       }
 
       std::puts("PASS 33 Multi-island NVLink clique planner, K=8 dense TP parity, Dual-TP+EP, Hybrid S4/StageGroup, and DP island grouping verified");
+    }
+
+    // PASS 34: Audit Round 2 regressions — BPE >64-byte piece, GBNF reversed repetition & indirect nullable
+    // left-recursion & JSON schema out-of-range integer bounds, and GGUF known-type byte-size overflow rejection.
+    {
+      // 34.1: Tokenizer BPE >64-byte piece (must not truncate at 64B stack buffer)
+      {
+        vx::serve::VocabData vd;
+        vd.model = "gpt2";
+        vd.pre = "qwen35";
+        uint32_t extra = 0;
+        for (uint32_t b = 0; b < 256; ++b) {
+          const bool printable = (b >= 0x21 && b <= 0x7E) || (b >= 0xA1 && b <= 0xAC) || (b >= 0xAE);
+          const uint32_t cp = printable ? b : (256 + extra++);
+          std::string u8;
+          if (cp < 0x80) {
+            u8.push_back(static_cast<char>(cp));
+          } else {
+            u8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            u8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+          }
+          vd.tokens.push_back(std::move(u8));
+          vd.types.push_back(vx::serve::kTokNormal);
+        }
+        vd.tokens.emplace_back("aa");
+        vd.types.push_back(vx::serve::kTokNormal);
+        vd.tokens.emplace_back("aaaa");
+        vd.types.push_back(vx::serve::kTokNormal);
+        vd.merges = {"a a", "aa aa"};
+        vx::serve::Tokenizer tok(std::move(vd));
+        const std::string long_a(100, 'a');  // 100 bytes > 64 bytes -> 25 x "aaaa" tokens
+        const auto ids = tok.encode(long_a, false);
+        check(ids.size() == 25, "PASS 34.1: BPE >64B piece must merge cleanly into 25 'aaaa' tokens");
+        check(tok.decode(ids) == long_a, "PASS 34.1: BPE >64B piece must round-trip losslessly");
+      }
+
+      // 34.2: GBNF reversed repetition {5,2}, indirect nullable left-recursion, and JSON schema minimum: 2e16
+      {
+        auto trie = vx::serve::build_vocab_trie({"a", "b", "x", "0", "1", "2", "{" , "}"});
+        auto expect_grammar_err = [&](const std::string& gbnf, const char* msg) {
+          bool threw = false;
+          try {
+            vx::serve::GrammarSpec gs;
+            gs.gbnf = gbnf;
+            (void)vx::serve::make_grammar(gs, trie);
+          } catch (const std::exception&) {
+            threw = true;
+          }
+          check(threw, msg);
+        };
+        expect_grammar_err("root ::= \"a\"{5,2}\n", "PASS 34.2: GBNF must reject reversed repetition {5,2}");
+        expect_grammar_err("root ::= a b\na ::= \"\" | a\nb ::= \"x\"\n",
+                           "PASS 34.2: GBNF must reject indirect nullable left-recursion");
+        bool schema_threw = false;
+        try {
+          (void)vx::serve::json_schema_to_gbnf(R"({"type":"integer","minimum":2e16})");
+        } catch (const std::exception&) {
+          schema_threw = true;
+        }
+        check(schema_threw, "PASS 34.2: json_schema_to_gbnf must reject out-of-range integer minimum 2e16");
+      }
+
+      // 34.3: GGUF known-type byte-size overflow must fail parse (never fall back to gap)
+      {
+        ScopedTempFile tmp_ovf("gguf_ovf");
+        // F32 (type 0) with dims (1ULL<<61) x 2 -> n_elems = 1ULL<<62, n_elems * 4 overflows uint64_t!
+        write_test_gguf(tmp_ovf.path, {TestKv::str("general.architecture", "qwen4exp")},
+                        {{"bad.weight", {uint64_t{1} << 61, uint64_t{2}}, 0u, 0u}}, 64u);
+        bool ovf_rejected = false;
+        try {
+          (void)vx::gguf::ModelFiles::open(tmp_ovf.path);
+        } catch (const vx::Error&) {
+          ovf_rejected = true;
+        }
+        check(ovf_rejected, "PASS 34.3: GGUF reader must reject known-type uint64 byte-size overflow");
+      }
+      std::puts("PASS 34 Round 2 regressions (BPE >64B, GBNF {5,2}/nullable-LR/schema-bounds, GGUF overflow) verified");
     }
 
 #if defined(VX_HAVE_CUDA)

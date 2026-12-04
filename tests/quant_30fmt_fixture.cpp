@@ -953,6 +953,13 @@ void test_independent_golden_vectors(CheckState& ck) {
       }
     }
     verify_golden("GGML_NVFP4", T_GGML_NVFP4, raw, exp, 0.0f);
+    // Regression: UE4M3 half-scale must treat bit-7-masked zero/NaN codes (0x00, 0x7f, 0x80, 0xff) as 0.0f.
+    ck.check(vx::quant::nvfp::ue4m3_to_f32_half(0x00u) == 0.0f &&
+             vx::quant::nvfp::ue4m3_to_f32_half(0x7fu) == 0.0f &&
+             vx::quant::nvfp::ue4m3_to_f32_half(0x80u) == 0.0f &&
+             vx::quant::nvfp::ue4m3_to_f32_half(0xffu) == 0.0f,
+             std::format("ue4m3_to_f32_half NaN/zero handling (0xff={:.6f})",
+                         vx::quant::nvfp::ue4m3_to_f32_half(0xffu)));
   }
 
   // Q1_0 (id 41, 128 elems, 18 B): fp16 d + 16B bitset (bit ? +d : -d)
@@ -1535,6 +1542,142 @@ int main() {
       }
       ck.check(inv == 0 && worst < 1e-4,
                std::format("NL3 type {}: inv={}, worst={:.2e}", nl_type, inv, worst));
+
+      // Non-zero row0 = 4 with distinct groups in g_mat / u_mat (compared against independent row0=0 group-1 reference)
+      {
+        std::vector<float> g4_b(4 * nl_cols), u4_b(4 * nl_cols);
+        for (auto& v : g4_b) v = -0.35f * xnd(rng);
+        for (auto& v : u4_b) v = 0.25f * xnd(rng);
+        std::vector<uint8_t> g_grp_b(static_cast<size_t>(gb)), u_grp_b(static_cast<size_t>(gb));
+        if (is_nl4) {
+          quant::nl4::quantize_group4_nl4(static_cast<int>(nl_type), g4_b.data(), g_grp_b.data());
+          quant::nl4::quantize_group4_nl4(static_cast<int>(nl_type), u4_b.data(), u_grp_b.data());
+        } else {
+          quant::nl3::quantize_group4_nl3(static_cast<int>(nl_type), g4_b.data(), g_grp_b.data());
+          quant::nl3::quantize_group4_nl3(static_cast<int>(nl_type), u4_b.data(), u_grp_b.data());
+        }
+        // Group 0 uses g_grp, groups 1.. use g_grp_b so ignoring row0 = 4 produces a clear mismatch
+        for (int grp = 1; grp < nl_nn / 4; ++grp) {
+          std::memcpy(g_mat.data() + static_cast<size_t>(grp) * gb, g_grp_b.data(), static_cast<size_t>(gb));
+          std::memcpy(u_mat.data() + static_cast<size_t>(grp) * gb, u_grp_b.data(), static_cast<size_t>(gb));
+        }
+        const int sub_nn = 8;
+        GuWeights gw_ref_b = gw;
+        gw_ref_b.gate = g_mat.data() + gb;
+        gw_ref_b.up = u_mat.data() + gb;
+        gw_ref_b.gate_mat = g_mat.data() + gb;
+        gw_ref_b.up_mat = u_mat.data() + gb;
+        gw_ref_b.row0 = 0;
+        std::vector<float> ref_off(static_cast<size_t>(R) * sub_nn);
+        chunk_gate_up(Isa::Scalar, gw_ref_b, sub_nn, nl_cols, x_nl.data(), nl_cols, R, ref_off.data(), sub_nn, Accum::F64);
+        bool finite_off = true;
+        double diff_from_grp0 = 0.0;
+        for (int t = 0; t < R; ++t) {
+          for (int n = 0; n < sub_nn; ++n) {
+            const float rv = ref_off[static_cast<size_t>(t) * sub_nn + n];
+            const float g0 = ref[static_cast<size_t>(t) * nl_nn + n];
+            if (!std::isfinite(rv) || !std::isfinite(g0)) finite_off = false;
+            else diff_from_grp0 = std::max(diff_from_grp0, std::fabs(static_cast<double>(rv) - static_cast<double>(g0)));
+          }
+        }
+        GuWeights gw_off = gw;
+        gw_off.row0 = 4;
+        double worst_off = 0.0;
+        for (Isa isa : test_isas) {
+          std::vector<float> y_off(static_cast<size_t>(R) * sub_nn);
+          chunk_gate_up(isa, gw_off, sub_nn, nl_cols, x_nl.data(), nl_cols, R, y_off.data(), sub_nn, Accum::F32);
+          for (size_t i = 0; i < ref_off.size(); ++i) {
+            if (!std::isfinite(y_off[i])) {
+              finite_off = false;
+            } else {
+              worst_off = std::max(worst_off, std::fabs(static_cast<double>(y_off[i]) - static_cast<double>(ref_off[i])) /
+                                                  (std::fabs(static_cast<double>(ref_off[i])) + 1e-3));
+            }
+          }
+        }
+        ck.check(finite_off && diff_from_grp0 > 1e-3 && worst_off < 1e-4,
+                 std::format("NL type {} row0=4 finite={} diff0={:.2e} worst={:.2e}", nl_type, finite_off, diff_from_grp0, worst_off));
+      }
+    }
+
+    // L4 formats (48..50) through chunk_gate_up with valid canonical->lane matrices & independent canonical reference
+    for (uint32_t l4_type : {48u, 49u, 50u}) {
+      const int bt = kern::lane::base(static_cast<int>(l4_type));
+      const size_t rb = static_cast<size_t>(10 * kern::lane::block_bytes(bt));
+      const int l4_rows = 12;
+      std::vector<uint8_t> canon_g, canon_u;
+      build_synthetic_matrix(static_cast<uint32_t>(bt), l4_rows, nl_cols, rng, canon_g);
+      build_synthetic_matrix(static_cast<uint32_t>(bt), l4_rows, nl_cols, rng, canon_u);
+      std::vector<uint8_t> g_l4(static_cast<size_t>(l4_rows) * rb), u_l4(static_cast<size_t>(l4_rows) * rb);
+      for (int grp = 0; grp < l4_rows / 4; ++grp) {
+        const size_t off = static_cast<size_t>(grp) * 4 * rb;
+        kern::lane::to_lane_group(bt, canon_g.data() + off, rb, g_l4.data() + off);
+        kern::lane::to_lane_group(bt, canon_u.data() + off, rb, u_l4.data() + off);
+      }
+      const int sub_nn = 8;
+      // Independent canonical reference for rows [4, 4 + sub_nn) with row0 = 0
+      GuWeights gw_canon{};
+      gw_canon.type = static_cast<uint32_t>(bt);
+      gw_canon.rb = rb;
+      gw_canon.gate = canon_g.data() + 4 * rb;
+      gw_canon.up = canon_u.data() + 4 * rb;
+      gw_canon.row0 = 0;
+      std::vector<float> ref_l4(static_cast<size_t>(R) * sub_nn);
+      chunk_gate_up(Isa::Scalar, gw_canon, sub_nn, nl_cols, x_nl.data(), nl_cols, R, ref_l4.data(), sub_nn, Accum::F64);
+
+      GuWeights gw_l4{};
+      gw_l4.type = l4_type;
+      gw_l4.rb = rb;
+      gw_l4.gate = g_l4.data() + 4 * rb;
+      gw_l4.up = u_l4.data() + 4 * rb;
+      gw_l4.gate_mat = g_l4.data();
+      gw_l4.up_mat = u_l4.data();
+      gw_l4.row0 = 4;  // chunk base already offset to row 4; must NOT double-offset
+      bool finite_l4 = true;
+      for (float rv : ref_l4) {
+        if (!std::isfinite(rv)) finite_l4 = false;
+      }
+      double worst_l4 = 0.0;
+      for (Isa isa : test_isas) {
+        std::vector<float> y_l4(static_cast<size_t>(R) * sub_nn);
+        chunk_gate_up(isa, gw_l4, sub_nn, nl_cols, x_nl.data(), nl_cols, R, y_l4.data(), sub_nn, Accum::F32);
+        for (size_t i = 0; i < ref_l4.size(); ++i) {
+          if (!std::isfinite(y_l4[i])) {
+            finite_l4 = false;
+          } else {
+            worst_l4 = std::max(worst_l4, std::fabs(static_cast<double>(y_l4[i]) - static_cast<double>(ref_l4[i])) /
+                                              (std::fabs(static_cast<double>(ref_l4[i])) + 1e-3));
+          }
+        }
+      }
+      ck.check(finite_l4 && worst_l4 < 1e-4,
+               std::format("L4 type {} row0=4 finite={} worst={:.2e}", l4_type, finite_l4, worst_l4));
+    }
+
+    // Invalid dimension guards for L4 (48..50), NL3 (51..53), NL4 (56..57) across all active ISAs
+    {
+      std::vector<float> y_bad(static_cast<size_t>(R) * 16, 0.0f);
+      auto expect_vx_err = [&](auto&& fn, const char* label) {
+        bool threw = false;
+        try {
+          fn();
+        } catch (const vx::Error& e) {
+          threw = (std::string(e.what()).find("cpu_kernels:") != std::string::npos);
+        }
+        ck.check(threw, label);
+      };
+      for (Isa isa : test_isas) {
+        for (uint32_t bad_t : {48u, 51u, 56u}) {
+          GuWeights gwb{};
+          gwb.type = bad_t;
+          expect_vx_err([&] { chunk_gate_up(isa, gwb, 8, 512, x_nl.data(), 512, 1, y_bad.data(), 8, Accum::F32); }, "chunk_gate_up ncols!=2560 throws");
+          expect_vx_err([&] { chunk_gate_up(isa, gwb, 6, 2560, x_nl.data(), 2560, 1, y_bad.data(), 6, Accum::F32); }, "chunk_gate_up nn%4!=0 throws");
+          expect_vx_err([&] { chunk_gate_up(isa, gwb, 0, 2560, x_nl.data(), 2560, 1, y_bad.data(), 8, Accum::F32); }, "chunk_gate_up nn<=0 throws");
+          expect_vx_err([&] { chunk_gate_up_q8(isa, gwb, 8, 512, x_nl.data(), 512, 1, y_bad.data(), 8); }, "chunk_gate_up_q8 ncols!=2560 throws");
+          expect_vx_err([&] { chunk_gate_up_q8(isa, gwb, 6, 2560, x_nl.data(), 2560, 1, y_bad.data(), 6); }, "chunk_gate_up_q8 nn%4!=0 throws");
+          expect_vx_err([&] { chunk_gate_up_q8(isa, gwb, 0, 2560, x_nl.data(), 2560, 1, y_bad.data(), 8); }, "chunk_gate_up_q8 nn<=0 throws");
+        }
+      }
     }
   }
 

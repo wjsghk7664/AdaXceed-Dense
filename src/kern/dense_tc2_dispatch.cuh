@@ -68,14 +68,13 @@ struct Tc2AutotuneState {
   float tc16816_us_fmt[kNumTc2Fmts][kNumShapeClasses][3] = {};
 };
 
-inline Tc2AutotuneState& tc2_autotune_state(int dev = -1) {
+inline std::mutex& tc2_autotune_mutex() {
   static std::mutex mu;
+  return mu;
+}
+
+inline Tc2AutotuneState& tc2_autotune_state_locked(int dev) {
   static Tc2AutotuneState states[64];
-  if (dev < 0) {
-    dev = 0;
-    (void)cudaGetDevice(&dev);
-  }
-  std::lock_guard<std::mutex> g(mu);
   auto& st = states[static_cast<unsigned>(dev) % 64u];
   if (st.cc_major == 0) {
     const auto traits = vx::gpu::device_arch_traits(dev);
@@ -83,6 +82,15 @@ inline Tc2AutotuneState& tc2_autotune_state(int dev = -1) {
     st.cc_minor = traits.cc % 10;
   }
   return st;
+}
+
+inline Tc2AutotuneState tc2_autotune_state(int dev = -1) {
+  if (dev < 0) {
+    dev = 0;
+    (void)cudaGetDevice(&dev);
+  }
+  std::lock_guard<std::mutex> g(tc2_autotune_mutex());
+  return tc2_autotune_state_locked(dev);
 }
 
 inline int tc2_shape_class(int K, int M) {
@@ -476,30 +484,46 @@ inline void tc2_maybe_autotune(cudaStream_t st, Registry* reg = nullptr, const C
                                uint32_t fmt_mask = 0xFu) {
   int dev = 0;
   VX_CK(cudaGetDevice(&dev));
-  auto& state = tc2_autotune_state(dev);
   const auto arch_traits = vx::gpu::device_arch_traits(dev);
   const int cc = arch_traits.cc;
   const char* env = std::getenv("VX_AUTOTUNE_TC2");
   const bool run_tune = (cc >= 70) && (env ? (env[0] != '0') : (cc >= 75));
-  if (!run_tune) {
-    state.done = true;
-    return;
-  }
   const uint32_t cap_mask = (cc >= 75 && tc2_16816::enabled() && tc2_16816::compiled_sm75())
                                 ? ((1u << kNumTc2Fmts) - 1u)
                                 : 0x1u;
   const uint32_t eff_mask = (fmt_mask & cap_mask);
-  if ((eff_mask & ~state.tried_mask) != 0u) {
-    (void)load_tc2_autotune_cache(dev, cc, state);
+  uint32_t todo = 0u;
+  Tc2AutotuneState state{};
+  {
+    std::lock_guard<std::mutex> lk(tc2_autotune_mutex());
+    auto& shared = tc2_autotune_state_locked(dev);
+    if (!run_tune) {
+      shared.done = true;
+      return;
+    }
+    if ((eff_mask & ~shared.tried_mask) != 0u) {
+      (void)load_tc2_autotune_cache(dev, cc, shared);
+    }
+    todo = eff_mask & ~shared.tried_mask;
+    if (todo == 0u) {
+      shared.done = ((shared.tried_mask & cap_mask) == cap_mask);
+      const bool was_active = shared.active;
+      if (was_active && reg && card) {
+        // release lock before recording into registry
+        state = shared;
+      } else {
+        return;
+      }
+    } else {
+      shared.tried_mask |= todo;
+      shared.done = ((shared.tried_mask & cap_mask) == cap_mask);
+      state = shared;
+    }
   }
-  const uint32_t todo = eff_mask & ~state.tried_mask;
   if (todo == 0u) {
-    state.done = ((state.tried_mask & cap_mask) == cap_mask);
     if (state.active && reg && card) record_tc2_autotune_into_registry(*reg, *card, dev);
     return;
   }
-  state.tried_mask |= todo;
-  state.done = ((state.tried_mask & cap_mask) == cap_mask);
 
   constexpr int kShapes[kNumShapeClasses][2] = {
       {6144, 2560},
@@ -522,17 +546,32 @@ inline void tc2_maybe_autotune(cudaStream_t st, Registry* reg = nullptr, const C
   (void)cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev);
   const size_t flush_bytes = std::max<size_t>(8ULL << 20, 2ULL * static_cast<size_t>(std::max(0, l2_bytes)));
 
-  uint8_t* d_buf = nullptr;
-  if (cudaMalloc(reinterpret_cast<void**>(&d_buf), max_w_bytes + max_x_bytes + max_y_bytes + 512) != cudaSuccess) {
+  constexpr int kMaxEvents = 4 * 3 * 5 * 2;
+  struct TuneGuard {
+    uint8_t* d_buf = nullptr;
+    uint8_t* d_l2_flush = nullptr;
+    cudaEvent_t ev_pool[kMaxEvents]{};
+    cudaEvent_t t_start = nullptr;
+    cudaEvent_t t_end = nullptr;
+    ~TuneGuard() {
+      for (int i = 0; i < kMaxEvents; ++i)
+        if (ev_pool[i]) (void)cudaEventDestroy(ev_pool[i]);
+      if (t_start) (void)cudaEventDestroy(t_start);
+      if (t_end) (void)cudaEventDestroy(t_end);
+      if (d_l2_flush) (void)cudaFree(d_l2_flush);
+      if (d_buf) (void)cudaFree(d_buf);
+    }
+  } tg;
+  if (cudaMalloc(reinterpret_cast<void**>(&tg.d_buf), max_w_bytes + max_x_bytes + max_y_bytes + 512) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }
-  uint8_t* d_l2_flush = nullptr;
-  if (cudaMalloc(reinterpret_cast<void**>(&d_l2_flush), flush_bytes) != cudaSuccess) {
-    cudaFree(d_buf);
+  if (cudaMalloc(reinterpret_cast<void**>(&tg.d_l2_flush), flush_bytes) != cudaSuccess) {
     (void)cudaGetLastError();
     return;
   }
+  uint8_t* const d_buf = tg.d_buf;
+  uint8_t* const d_l2_flush = tg.d_l2_flush;
 
   uint32_t rng = 0x9e3779b9u;
   auto next_u32 = [&]() -> uint32_t {
@@ -561,12 +600,12 @@ inline void tc2_maybe_autotune(cudaStream_t st, Registry* reg = nullptr, const C
 
   const int timed_iters = 5;
   // Max 4 candidates x 3 buckets x 5 timed iterations = 60 start/stop event pairs per shape.
-  constexpr int kMaxEvents = 4 * 3 * 5 * 2;
-  cudaEvent_t ev_pool[kMaxEvents]{};
+  cudaEvent_t* const ev_pool = tg.ev_pool;
   for (int i = 0; i < kMaxEvents; ++i) VX_CK(cudaEventCreate(&ev_pool[i]));
-  cudaEvent_t t_start = nullptr, t_end = nullptr;
-  VX_CK(cudaEventCreate(&t_start));
-  VX_CK(cudaEventCreate(&t_end));
+  VX_CK(cudaEventCreate(&tg.t_start));
+  VX_CK(cudaEventCreate(&tg.t_end));
+  cudaEvent_t const t_start = tg.t_start;
+  cudaEvent_t const t_end = tg.t_end;
   VX_CK(cudaEventRecord(t_start, st));
 
   constexpr size_t kSeedBlocks = 64;
@@ -876,12 +915,30 @@ inline void tc2_maybe_autotune(cudaStream_t st, Registry* reg = nullptr, const C
   VX_CK(cudaEventSynchronize(t_end));
   float total_ms = 0.f;
   VX_CK(cudaEventElapsedTime(&total_ms, t_start, t_end));
-  for (int i = 0; i < kMaxEvents; ++i) cudaEventDestroy(ev_pool[i]);
-  cudaEventDestroy(t_start);
-  cudaEventDestroy(t_end);
-  cudaFree(d_l2_flush);
-  cudaFree(d_buf);
   state.active = true;
+  {
+    std::lock_guard<std::mutex> lk(tc2_autotune_mutex());
+    auto& shared = tc2_autotune_state_locked(dev);
+    for (int fi = 0; fi < kNumTc2Fmts; ++fi) {
+      if (!(todo & (1u << static_cast<unsigned>(fi)))) continue;
+      for (int sc = 0; sc < kNumShapeClasses; ++sc) {
+        for (int b = 0; b < 3; ++b) {
+          shared.win_fmt[fi][sc][b] = state.win_fmt[fi][sc][b];
+          shared.best_us_fmt[fi][sc][b] = state.best_us_fmt[fi][sc][b];
+          shared.gemv_us_fmt[fi][sc][b] = state.gemv_us_fmt[fi][sc][b];
+          shared.tc16816_us_fmt[fi][sc][b] = state.tc16816_us_fmt[fi][sc][b];
+          if (fi == 0) {
+            shared.win[sc][b] = state.win[sc][b];
+            shared.best_us[sc][b] = state.best_us[sc][b];
+            shared.gemv_us[sc][b] = state.gemv_us[sc][b];
+          }
+        }
+      }
+      shared.tuned_mask |= (1u << static_cast<unsigned>(fi));
+    }
+    shared.active = true;
+    state = shared;
+  }
   save_tc2_autotune_cache(dev, cc, state);
   if (reg && card) record_tc2_autotune_into_registry(*reg, *card, dev);
 

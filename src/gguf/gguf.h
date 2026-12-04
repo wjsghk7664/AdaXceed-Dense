@@ -2,6 +2,7 @@
 // GGUF reader (format v3): metadata key/values and tensor table of a model split over shards.
 // Our own implementation (no gguf-py / ggml). Files are memory-mapped read-only; parsing touches
 // only the headers, tensor data is reached through the mapping when it is loaded.
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>

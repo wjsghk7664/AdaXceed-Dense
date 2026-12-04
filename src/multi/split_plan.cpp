@@ -23,6 +23,18 @@
 namespace vx::multi {
 namespace {
 
+int64_t llround_clamped(double v) {
+  if (!std::isfinite(v)) {
+    return (v > 0.0) ? std::numeric_limits<int64_t>::max()
+                     : (v < 0.0 ? std::numeric_limits<int64_t>::min() : 0);
+  }
+  constexpr double kLo = -9223372036854774784.0;
+  constexpr double kHi =  9223372036854774784.0;
+  if (v <= kLo) return std::numeric_limits<int64_t>::min();
+  if (v >= kHi) return std::numeric_limits<int64_t>::max();
+  return static_cast<int64_t>(std::llround(v));
+}
+
 double interp(const std::vector<std::pair<double, double>>& c, double f) {
   if (c.empty()) return f;
   if (f <= c.front().first) return c.front().second;
@@ -30,9 +42,34 @@ double interp(const std::vector<std::pair<double, double>>& c, double f) {
     if (f <= c[i].first) {
       const auto& [x0, y0] = c[i - 1];
       const auto& [x1, y1] = c[i];
+      if (x1 == x0) return y1;
       return y0 + (y1 - y0) * (f - x0) / (x1 - x0);
     }
   return c.back().second;
+}
+
+int parse_int_strict(const std::string& s, const char* what) {
+  size_t pos = 0;
+  int v = 0;
+  try {
+    v = std::stoi(s, &pos);
+  } catch (const std::exception&) {
+    fail("s7: invalid integer '{}' for {}", s, what);
+  }
+  if (pos != s.size()) fail("s7: invalid integer '{}' for {}", s, what);
+  return v;
+}
+
+double parse_double_strict(const std::string& s, const char* what) {
+  size_t pos = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(s, &pos);
+  } catch (const std::exception&) {
+    fail("s7: invalid number '{}' for {}", s, what);
+  }
+  if (pos != s.size() || !std::isfinite(v)) fail("s7: invalid number '{}' for {}", s, what);
+  return v;
 }
 
 std::vector<std::string> split_str(const std::string& s, char ch) {
@@ -99,12 +136,26 @@ std::vector<int> int_list(const std::string& s) {
     }
     return out;
   }
+  constexpr int kMaxListId = 65535;
+  constexpr size_t kMaxListCount = 4096;
   for (const auto& part : split_str(s, ',')) {
     if (part.empty()) continue;
     const size_t d = part.find('-');
-    if (d == std::string::npos) out.push_back(std::stoi(part));
-    else
-      for (int i = std::stoi(part.substr(0, d)); i <= std::stoi(part.substr(d + 1)); ++i) out.push_back(i);
+    if (d == std::string::npos) {
+      const int id = parse_int_strict(part, "device/cpu list");
+      if (id < 0 || id > kMaxListId) fail("s7: invalid device/cpu id '{}'", part);
+      if (out.size() >= kMaxListCount) fail("s7: device/cpu list exceeds maximum size ({})", kMaxListCount);
+      out.push_back(id);
+    } else {
+      if (part.find('-', d + 1) != std::string::npos) fail("s7: invalid integer range '{}'", part);
+      const int lo = parse_int_strict(part.substr(0, d), "range start");
+      const int hi = parse_int_strict(part.substr(d + 1), "range end");
+      if (lo < 0 || hi < lo || hi > kMaxListId) fail("s7: invalid integer range '{}'", part);
+      const size_t span = static_cast<size_t>(hi - lo) + 1u;
+      if (span > kMaxListCount || out.size() > kMaxListCount - span)
+        fail("s7: device/cpu list exceeds maximum size ({})", kMaxListCount);
+      for (int i = lo; i <= hi; ++i) out.push_back(i);
+    }
   }
   return out;
 }
@@ -117,10 +168,8 @@ std::vector<double> explicit_stage_ram(const std::map<std::string, std::string>&
     fail("--stage-expert-ram-gb: provide one nonnegative GB cap per listed stage/card");
   std::vector<double> caps;
   for (const auto& part : parts) {
-    size_t parsed = 0;
-    const double cap = std::stod(part, &parsed);
-    if (parsed != part.size() || !std::isfinite(cap) || cap < 0 ||
-        cap >= static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9)
+    const double cap = parse_double_strict(part, "--stage-expert-ram-gb");
+    if (cap < 0.0 || cap > 1e6)
       fail("--stage-expert-ram-gb: invalid explicit GB cap");
     caps.push_back(cap);
   }
@@ -160,8 +209,8 @@ StagePlan stage_cost(const PlanIn& in, int c, int a, int b, bool last, double* m
   }
   if (a <= in.ple_layer && in.ple_layer < b) state += in.ple_history_bytes;
   const uint64_t base_fixed = (!in.spec_stage_bytes.empty())
-                                  ? static_cast<uint64_t>(std::llround(static_cast<double>(in.per_card_fixed) *
-                                                                       (last ? (1000.0 / 2300.0) : (850.0 / 2300.0))))
+                                  ? static_cast<uint64_t>(std::max<int64_t>(0, llround_clamped(static_cast<double>(in.per_card_fixed) *
+                                                                               (last ? (1000.0 / 2300.0) : (850.0 / 2300.0)))))
                                   : in.per_card_fixed;
   const uint64_t card_fixed = (cd.vram > 0)
                                   ? std::min<uint64_t>(base_fixed, std::max<uint64_t>(std::min<uint64_t>(384000000ull, cd.vram / 3), cd.vram / 4))
@@ -416,20 +465,29 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
           card.vram, stage.fixed + stage.dense + stage.state + stage.tree + stage.mtp + stage.workspace + stage.expert_vram);
       integrated_used += c_used;
     }
+    auto sat_add_u64 = [](uint64_t a, uint64_t b) -> uint64_t {
+      return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
+    };
     ledger.dense += stage.dense;
     ledger.mtp_bytes += stage.mtp;
     ledger.workspace_bytes += stage.fixed + stage.tree + stage.workspace;
-    placement.expert_vram += stage.expert_vram;
+    placement.expert_vram = std::min(ledger.routed_expert, sat_add_u64(placement.expert_vram, stage.expert_vram));
     const uint64_t nonresident = stage.expert_total - stage.expert_vram;
     const double stage_ram = in.expert_ram_caps_gb.empty() ? cfg.expert_ram_gb : in.expert_ram_caps_gb.at(static_cast<size_t>(stage.card));
-    if (stage_ram < 0) {
+    if (!std::isfinite(stage_ram) || stage_ram < 0.0) {
       auto_nonresident += nonresident;
     } else {
-      const uint64_t req_b = static_cast<uint64_t>(stage_ram * 1e9);
-      requested_explicit_ram += req_b;
+      const double scaled = stage_ram * 1e9;
+      const uint64_t req_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : static_cast<uint64_t>(scaled);
+      requested_explicit_ram = sat_add_u64(requested_explicit_ram, req_b);
       explicit_ram += std::min(nonresident, req_b);
     }
   }
+  auto sat_add = [](uint64_t a, uint64_t b) -> uint64_t {
+    return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max() : a + b;
+  };
   placement.mtp = ledger.mtp_bytes ? plan::MtpMode::Body : plan::MtpMode::Off;
   const uint64_t eff_ram_res = (ledger.ram_total > 0)
                                    ? std::min<uint64_t>(ledger.ram_reserved,
@@ -444,8 +502,8 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
                                 ? std::min(ledger.token_embd, ram_have - eff_ram_res - ledger.host_fixed)
                                 : 0;
   const uint64_t host_base_need = eff_ram_res + ledger.host_fixed + embd_ram + placement.kv_ram + placement.state_ram;
-  const uint64_t avail_for_exp_and_ple =
-      ram_have > host_base_need + requested_explicit_ram ? ram_have - host_base_need - requested_explicit_ram : 0;
+  const uint64_t base_plus_req = sat_add(host_base_need, requested_explicit_ram);
+  const uint64_t avail_for_exp_and_ple = ram_have > base_plus_req ? ram_have - base_plus_req : 0;
   if (cfg.ple_row_cache) {
     const uint64_t avail_exp = avail_for_exp_and_ple > placement.ple_ram ? avail_for_exp_and_ple - placement.ple_ram : 0;
     placement.expert_ram = explicit_ram + std::min(auto_nonresident, avail_exp);
@@ -460,7 +518,7 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
     const uint64_t rem_after_exp = avail_for_exp_and_ple > auto_taken ? avail_for_exp_and_ple - auto_taken : 0;
     placement.ple_ram = std::min(ledger.ple_table, rem_after_exp);
   }
-  const uint64_t host_fixed_need = host_base_need + placement.ple_ram;
+  const uint64_t host_fixed_need = sat_add(host_base_need, placement.ple_ram);
   auto status = plan::classify(ledger, placement, cfg.policy);
   status.cards = std::move(ids);
   if (integrated_used > 0 && status.budget.ram_have > stage_ram_have) {
@@ -470,10 +528,11 @@ void evaluate_startup_budget(const PlanIn& in, PlanOut& out) {
       status.feasible = false;
     }
   }
-  if (host_fixed_need + requested_explicit_ram > ram_have) {
+  const uint64_t fixed_plus_req = sat_add(host_fixed_need, requested_explicit_ram);
+  if (fixed_plus_req > ram_have) {
     status.feasible = false;
     status.budget.fits = false;
-    status.budget.ram_need = host_fixed_need + requested_explicit_ram;
+    status.budget.ram_need = fixed_plus_req;
     status.guidance.push_back("explicit stage expert RAM pool caps exceed available host RAM");
   }
   if (!cfg.runtime_options_supported || (status.budget.ssd_expert && !cfg.expert_ssd_supported)) {
@@ -583,8 +642,8 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
     std::stable_sort(rank_idx.begin(), rank_idx.end(), [&](size_t ia, size_t ib) {
       const CardIn& ca = in.cards[static_cast<size_t>(raw_order[ia])];
       const CardIn& cb = in.cards[static_cast<size_t>(raw_order[ib])];
-      const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
+      const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
       return std::make_tuple(ca.vram, la, sa) > std::make_tuple(cb.vram, lb, sb);
     });
     rank_idx.resize(static_cast<size_t>(NL));
@@ -825,6 +884,8 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
   in.kv_heads = mb.hp.n_head_kv;
   in.hc_count = mb.hp.hc_count;
   in.vocab = mb.hp.n_vocab;
+  in.vd = (mb.hp.ssm_dt_rank > 0) ? (mb.hp.ssm_inner / mb.hp.ssm_dt_rank) : 0;
+  in.hd = mb.hp.key_length;
   in.layers.assign(static_cast<size_t>(NL), {});
   for (int l = 0; l < NL; ++l) in.layers[static_cast<size_t>(l)].qsa = mb.kinds[static_cast<size_t>(l)] == model::LayerKind::QSA;
   const char* env_shc_in = std::getenv("VX_TP_SHARD_HC");
@@ -845,12 +906,12 @@ PlanIn plan_input(const gguf::ModelFiles& mf, const model::ModelBinding& mb, con
     return false;
   };
   for (const auto& t : mb.tensors) {
-    if (t.category == model::Category::RoutedExpert && t.layer >= 0) in.layers[static_cast<size_t>(t.layer)].experts += t.info->nbytes;
+    if (t.category == model::Category::RoutedExpert && t.layer >= 0 && t.layer < NL) in.layers[static_cast<size_t>(t.layer)].experts += t.info->nbytes;
     else if (t.category == model::Category::Dense) {
-      if (t.layer >= 0) {
+      if (t.layer >= 0 && t.layer < NL) {
         in.layers[static_cast<size_t>(t.layer)].dense += t.info->nbytes;
         if (is_tp_sharded_dense(t.info->name)) in.layers[static_cast<size_t>(t.layer)].dense_sharded += t.info->nbytes;
-      } else {
+      } else if (t.layer < 0) {
         in.head_bytes += t.info->nbytes;
       }
     }
@@ -896,9 +957,9 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
                                  get("disable", ""), options.count("disable") != 0);
   }
   if (!base) {
-    cfg.expert_vram_gb = std::stod(get("expert-vram-gb", std::to_string(cfg.expert_vram_gb)));
-    cfg.expert_ram_gb = std::stod(get("expert-ram-gb", std::to_string(cfg.expert_ram_gb)));
-    cfg.ple_cache_gb = std::stod(get("ple-cache-gb", std::to_string(cfg.ple_cache_gb)));
+    cfg.expert_vram_gb = parse_double_strict(get("expert-vram-gb", std::to_string(cfg.expert_vram_gb)), "--expert-vram-gb");
+    cfg.expert_ram_gb = parse_double_strict(get("expert-ram-gb", std::to_string(cfg.expert_ram_gb)), "--expert-ram-gb");
+    cfg.ple_cache_gb = parse_double_strict(get("ple-cache-gb", std::to_string(cfg.ple_cache_gb)), "--ple-cache-gb");
     cfg.ple_direct = get("ple-direct", cfg.ple_direct ? "1" : "0") != "0";
     if (options.count("mode")) {
       const std::string m = get("mode", "default");
@@ -929,10 +990,10 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       const size_t equals = text.find('=');
       s3[text.substr(0, equals)] = equals == std::string::npos ? "1" : text.substr(equals + 1);
     }
-  const double vram_gb = s3.count("vram_gb") ? std::stod(s3.at("vram_gb")) : cfg.expert_vram_gb;
-  const double ram_gb = s3.count("ram_gb") ? std::stod(s3.at("ram_gb")) : cfg.expert_ram_gb;
+  const double vram_gb = s3.count("vram_gb") ? parse_double_strict(s3.at("vram_gb"), "s3:vram_gb") : cfg.expert_vram_gb;
+  const double ram_gb = s3.count("ram_gb") ? parse_double_strict(s3.at("ram_gb"), "s3:ram_gb") : cfg.expert_ram_gb;
   auto valid_gb = [](double value) {
-    return std::isfinite(value) && (value < 0 || value <= static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9);
+    return std::isfinite(value) && (value < 0.0 || value <= 1e6);
   };
   if (!valid_gb(vram_gb) || !valid_gb(ram_gb) || !valid_gb(cfg.ple_cache_gb) || cfg.ple_cache_gb < 0)
     fail("s7: invalid configured startup memory budget");
@@ -961,8 +1022,8 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   // Match the existing vx plan what-if RAM input; a run's real memory comes from the same platform inventory.
   // Integrated/unified-memory stage allocations are deducted per candidate in evaluate_startup_budget().
   if (options.count("ram") || options.count("what-if")) {
-    const double gib = std::stod(get("ram", "64"));
-    if (!std::isfinite(gib) || gib < 0 || gib > static_cast<double>(std::numeric_limits<uint64_t>::max()) / (1ull << 30))
+    const double gib = parse_double_strict(get("ram", "64"), "--ram");
+    if (!std::isfinite(gib) || gib < 0.0 || gib > 1e6)
       fail("s7: invalid startup --ram GiB");
     budget.ledger.ram_total = static_cast<uint64_t>(gib * (1ull << 30));
   } else {
@@ -987,10 +1048,10 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
       budget.policy.storage = plan::Storage::Ssd;
     else if (storage.kind == platform::StorageKind::Hdd) budget.policy.storage = plan::Storage::HddOnly;
   }
-  const double margin = std::stod(get("plan-margin-gb", "0.5"));
+  const double margin = parse_double_strict(get("plan-margin-gb", "0.5"), "--plan-margin-gb");
   if (!valid_gb(margin) || margin < 0) fail("s7: invalid startup plan margin");
   budget.policy.margin = static_cast<uint64_t>(margin * 1e9);
-  budget.policy.hit_threshold = std::stod(get("plan-hit-threshold", "0.8"));
+  budget.policy.hit_threshold = parse_double_strict(get("plan-hit-threshold", "0.8"), "--plan-hit-threshold");
   if (!std::isfinite(budget.policy.hit_threshold) || budget.policy.hit_threshold < 0 || budget.policy.hit_threshold > 1)
     fail("s7: startup hit threshold must be in [0,1]");
   budget.expert_ram_gb = ram_gb;
@@ -1008,7 +1069,7 @@ void configure_startup_budget(PlanIn& in, const gguf::ModelFiles& mf, const mode
   const bool s4_enabled = cfg.prefill_allowed && std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s4") == cfg.tracks_off.end();
   in.per_card_workspace = s4_enabled && cfg.prefill_workspace_bytes >= 0 ? static_cast<uint64_t>(cfg.prefill_workspace_bytes) : 0;
   if (s3.count("reserve_gb")) {
-    const double reserve = std::stod(s3.at("reserve_gb"));
+    const double reserve = parse_double_strict(s3.at("reserve_gb"), "s3:reserve_gb");
     if (!valid_gb(reserve) || reserve < 0) fail("s7: invalid configured S3 workspace reserve");
     in.per_card_workspace = static_cast<uint64_t>(reserve * 1e9);  // existing S3 override replaces its default S4 reserve
   }
@@ -1084,7 +1145,11 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   const bool tp_dense_on =
       (!env_tpd || !*env_tpd || std::atoi(env_tpd) != 0) &&
       in.k_heads > 0 && in.k_heads % K == 0 && in.v_heads > 0 && in.v_heads % K == 0 &&
-      in.q_heads > 0 && in.q_heads % K == 0 && (!shc_p || (in.hc_count > 0 && in.hc_count % K == 0)) &&
+      in.q_heads > 0 && in.q_heads % K == 0 &&
+      in.kv_heads > 0 && (in.kv_heads % K == 0 || K % in.kv_heads == 0) &&
+      (!in.vd || ((in.k_heads / K) * in.vd) % 256 == 0) &&
+      (!in.hd || ((in.q_heads / K) * in.hd) % 256 == 0) &&
+      (!shc_p || (in.hc_count > 0 && in.hc_count % K == 0)) &&
       (!has_head || (in.vocab > 0 && in.vocab % K == 0 && (in.vocab / K) % 4 == 0));
   const bool has_ple = (in.ple_layer >= layer_begin && in.ple_layer < layer_end);
   uint64_t dense_repl = has_ple ? in.ple_bytes : 0;
@@ -1124,7 +1189,8 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   const uint64_t head_per_rank =
       has_head ? (tp_dense_on ? ((in.head_bytes + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K)) : in.head_bytes)
                : 0ull;
-  const uint64_t slice_experts = (experts_all + static_cast<uint64_t>(K) - 1) / static_cast<uint64_t>(K);
+  const uint64_t slice_experts_base = experts_all / static_cast<uint64_t>(K);
+  const uint64_t slice_experts_rem = experts_all % static_cast<uint64_t>(K);
   const double raw_p2p = min_order_p2p_bi_gbs(in, order);
   double min_card_link = 1e9;
   for (int ci : order) {
@@ -1208,7 +1274,7 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         st.mtp = terminal ? in.mtp_last_bytes : 0ull;
       }
     }
-    st.expert_total = slice_experts;
+    st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
     const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
     if (held >= cd.vram) {
       out.fits = false;
@@ -1218,10 +1284,15 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
       return out;
     }
     uint64_t avail_exp = cd.vram - held;
-    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size() &&
-        in.expert_vram_caps_gb[static_cast<size_t>(c_idx)] >= 0.0) {
-      avail_exp = std::min<uint64_t>(
-          avail_exp, static_cast<uint64_t>(in.expert_vram_caps_gb[static_cast<size_t>(c_idx)] * 1e9));
+    if (static_cast<size_t>(c_idx) < in.expert_vram_caps_gb.size()) {
+      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(c_idx)];
+      if (std::isfinite(cap) && cap >= 0.0) {
+        const double scaled = cap * 1e9;
+        const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : static_cast<uint64_t>(scaled);
+        avail_exp = std::min<uint64_t>(avail_exp, cap_b);
+      }
     }
     st.expert_vram = std::min<uint64_t>(avail_exp, st.expert_total);
     st.resident = st.expert_total > 0 ? static_cast<double>(st.expert_vram) / static_cast<double>(st.expert_total) : 1.0;
@@ -1242,7 +1313,9 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
 }
 
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
-  return plan_tp_ep_range(in, order, 0, static_cast<int>(in.layers.size()), true, true);
+  PlanOut out = plan_tp_ep_range(in, order, 0, static_cast<int>(in.layers.size()), true, true);
+  if (out.fits) evaluate_startup_budget(in, out);
+  return out;
 }
 
 std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool) {
@@ -1323,7 +1396,7 @@ std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::v
     uint64_t sum_v = 0;
     for (int c : isl) sum_v += in.cards[static_cast<size_t>(c)].vram;
     const double p2p = min_order_p2p_bi_gbs(in, isl);
-    return std::make_tuple(isl.size(), sum_v, static_cast<int64_t>(std::llround(p2p * 10.0)),
+    return std::make_tuple(isl.size(), sum_v, llround_clamped(p2p * 10.0),
                            isl.empty() ? 0 : -isl.front());
   };
   std::stable_sort(islands.begin(), islands.end(), [&](const auto& a, const auto& b) {
@@ -1504,6 +1577,7 @@ PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, con
       best.stages.insert(best.stages.end(), p1.stages.begin(), p1.stages.end());
     }
   }
+  if (best.fits) evaluate_startup_budget(in, best);
   return best;
 }
 
@@ -1550,6 +1624,7 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
       best.stages.insert(best.stages.end(), p_suf.stages.begin(), p_suf.stages.end());
     }
   }
+  if (best.fits) evaluate_startup_budget(in, best);
   return best;
 }
 
@@ -1607,6 +1682,7 @@ PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& p
       }
     }
   }
+  if (best.fits) evaluate_startup_budget(in, best);
   return best;
 }
 
@@ -1621,12 +1697,12 @@ bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cu
   if (!c_full) return cand.token_ms < cur.token_ms;
   // Both fit 100% in VRAM: compare effective token_ms (0.25 ms bucket), then fewer macro-stages,
   // then lower max macro-stage latency (better L1 balance), then fewer cards, then exact token_ms.
-  const int64_t c_ms = static_cast<int64_t>(std::llround(cand.token_ms * 4.0));
-  const int64_t b_ms = static_cast<int64_t>(std::llround(cur.token_ms * 4.0));
+  const int64_t c_ms = llround_clamped(cand.token_ms * 4.0);
+  const int64_t b_ms = llround_clamped(cur.token_ms * 4.0);
   const size_t c_ng = plan_num_groups(cand);
   const size_t b_ng = plan_num_groups(cur);
-  const int64_t c_mx = static_cast<int64_t>(std::llround(plan_max_group_ms(cand) * 10.0));
-  const int64_t b_mx = static_cast<int64_t>(std::llround(plan_max_group_ms(cur) * 10.0));
+  const int64_t c_mx = llround_clamped(plan_max_group_ms(cand) * 10.0);
+  const int64_t b_mx = llround_clamped(plan_max_group_ms(cur) * 10.0);
   (void)in;
   return std::make_tuple(c_ms, c_ng, c_mx, cand.stages.size(), cand.token_ms) <
          std::make_tuple(b_ms, b_ng, b_mx, cur.stages.size(), cur.token_ms);
@@ -1715,10 +1791,10 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       std::stable_sort(by_perf.begin(), by_perf.end(), [&](int a, int b) {
         const auto& ca = in.cards[static_cast<size_t>(a)];
         const auto& cb = in.cards[static_cast<size_t>(b)];
-        return std::make_tuple(ca.vram, static_cast<int64_t>(std::llround(ca.link_gbs * 10)),
-                               static_cast<int64_t>(std::llround(ca.speed * 100))) >
-               std::make_tuple(cb.vram, static_cast<int64_t>(std::llround(cb.link_gbs * 10)),
-                               static_cast<int64_t>(std::llround(cb.speed * 100)));
+        return std::make_tuple(ca.vram, llround_clamped(ca.link_gbs * 10.0),
+                               llround_clamped(ca.speed * 100.0)) >
+               std::make_tuple(cb.vram, llround_clamped(cb.link_gbs * 10.0),
+                               llround_clamped(cb.speed * 100.0));
       });
       for (size_t K : {size_t{4}, size_t{2}}) {
         if (by_perf.size() < K) continue;
@@ -1777,10 +1853,10 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     std::stable_sort(rem.begin(), rem.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      return std::make_tuple(ca.vram, static_cast<int64_t>(std::llround(ca.link_gbs * 10)),
-                             static_cast<int64_t>(std::llround(ca.speed * 100))) >
-             std::make_tuple(cb.vram, static_cast<int64_t>(std::llround(cb.link_gbs * 10)),
-                             static_cast<int64_t>(std::llround(cb.speed * 100)));
+      return std::make_tuple(ca.vram, llround_clamped(ca.link_gbs * 10.0),
+                             llround_clamped(ca.speed * 100.0)) >
+             std::make_tuple(cb.vram, llround_clamped(cb.link_gbs * 10.0),
+                             llround_clamped(cb.speed * 100.0));
     });
     return rem;
   };
@@ -1899,9 +1975,9 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
   const double rank_ms = fin ? (p.token_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
   const double off_rank_st_ms = fin ? (max_st_ms + 0.65 * settle_stall_ms) : std::numeric_limits<double>::max();
   const int64_t ms_bucket = !fin ? std::numeric_limits<int64_t>::max()
-                                 : static_cast<int64_t>(std::llround(rank_ms * 4.0));
+                                 : llround_clamped(rank_ms * 4.0);
   const int64_t off_max_st_bucket = (!full && fin)
-                                        ? static_cast<int64_t>(std::llround(off_rank_st_ms * 20.0))
+                                        ? llround_clamped(off_rank_st_ms * 20.0)
                                         : 0;
   int starved_stages = 0;
   if (full && p.stages.size() >= 2) {
@@ -1929,7 +2005,7 @@ auto unified_plan_sort_key(const PlanIn& in, const PlanOut& p, const std::map<in
                                        ? static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10)
                                        : -static_cast<int64_t>(in.cards[static_cast<size_t>(p.stages.front().card)].vram >> 10))
                                 : 0;
-  const int64_t imb_bucket = fin ? static_cast<int64_t>(std::llround(plan_imbalance_score(in, p) * 100.0))
+  const int64_t imb_bucket = fin ? llround_clamped(plan_imbalance_score(in, p) * 100.0)
                                  : std::numeric_limits<int64_t>::max();
   const double exact_ms = rank_ms;
   return std::make_tuple(fits ? 0 : 1, full ? 0 : 1, adj_same, tail_shared, starved_stages, ms_bucket,
@@ -1963,8 +2039,8 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
     std::stable_sort(by_vram.begin(), by_vram.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
+      const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
       return std::make_tuple(ca.vram, la, sa) > std::make_tuple(cb.vram, lb, sb);
     });
     const int max_k = in.layers.empty() ? n : std::min(n, static_cast<int>(in.layers.size()));
@@ -1994,8 +2070,8 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
     std::stable_sort(ord_speed.begin(), ord_speed.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
-      const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
+      const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
       return std::make_tuple(sa, ca.vram, la) < std::make_tuple(sb, cb.vram, lb);
     });
 
@@ -2004,8 +2080,8 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
     std::stable_sort(ord_vram.begin(), ord_vram.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
-      const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
+      const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
       return std::make_tuple(ca.vram, sa, la) < std::make_tuple(cb.vram, sb, lb);
     });
 
@@ -2014,8 +2090,8 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
     std::stable_sort(ord_vram_desc.begin(), ord_vram_desc.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
-      const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
+      const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
       return std::make_tuple(-static_cast<int64_t>(ca.vram >> 10), sa, la) <
              std::make_tuple(-static_cast<int64_t>(cb.vram >> 10), sb, lb);
     });
@@ -2063,8 +2139,8 @@ std::vector<PlanOut> plan_candidates(const PlanIn& in, int keep) {
     std::stable_sort(ord_link.begin(), ord_link.end(), [&](int a, int b) {
       const auto& ca = in.cards[static_cast<size_t>(a)];
       const auto& cb = in.cards[static_cast<size_t>(b)];
-      const int64_t la = std::llround(eff_link(ca) * 1e4), lb = std::llround(eff_link(cb) * 1e4);
-      const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
+      const int64_t la = llround_clamped(eff_link(ca) * 1e4), lb = llround_clamped(eff_link(cb) * 1e4);
+      const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
       return std::make_tuple(la, sa, ca.vram) < std::make_tuple(lb, sb, cb.vram);
     });
 
@@ -2146,8 +2222,8 @@ std::vector<int> select_auto_stages(const PlanIn& in) {
   std::stable_sort(out.begin(), out.end(), [&](int a, int b) {
     const auto& ca = in.cards[static_cast<size_t>(a)];
     const auto& cb = in.cards[static_cast<size_t>(b)];
-    const int64_t sa = std::llround(ca.speed * 1e4), sb = std::llround(cb.speed * 1e4);
-    const int64_t la = std::llround(ca.link_gbs * 1e4), lb = std::llround(cb.link_gbs * 1e4);
+    const int64_t sa = llround_clamped(ca.speed * 1e4), sb = llround_clamped(cb.speed * 1e4);
+    const int64_t la = llround_clamped(ca.link_gbs * 1e4), lb = llround_clamped(cb.link_gbs * 1e4);
     return std::make_tuple(ca.vram, sa, la) > std::make_tuple(cb.vram, sb, lb);
   });
   return out;
@@ -2221,10 +2297,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   std::vector<double> sim_link_gbs;
   if (const char* el = std::getenv("VX_SIM_STAGE_LINK_GBS"); el && *el) {
     for (const auto& tok : split_str(el, ','))
-      if (!tok.empty()) sim_link_gbs.push_back(std::stod(tok));
+      if (!tok.empty()) sim_link_gbs.push_back(parse_double_strict(tok, "VX_SIM_STAGE_LINK_GBS"));
   } else if (const char* el1 = std::getenv("VX_SIM_LINK_GBS"); el1 && *el1) {
     for (const auto& tok : split_str(el1, ','))
-      if (!tok.empty()) sim_link_gbs.push_back(std::stod(tok));
+      if (!tok.empty()) sim_link_gbs.push_back(parse_double_strict(tok, "VX_SIM_LINK_GBS"));
   }
   const bool quiet_preselect = o.count("vx_quiet_preselect") > 0;
   std::vector<uint64_t> card_vram_by_idx(static_cast<size_t>(n), 0);
@@ -2240,6 +2316,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         drv_model = g.driver_model;
       }
     if (!v) fail("--stages: no CUDA device {}", d);
+    const uint64_t raw_v = v;
     const int share = std::max(1, dev_share_cnt[d]);
     if (share > 1) v /= static_cast<uint64_t>(share);
     const uint64_t sim_v = gpu::sim_vram_bytes_for_device(idx, v);
@@ -2251,11 +2328,12 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
     } else {
 #if defined(_WIN32)
-      if (drv_model != "tcc") {
-        v = std::min<uint64_t>(v, gpu::wddm_proc_cap_bytes(v, false) / static_cast<uint64_t>(share));
+      if (drv_model != "TCC") {
+        v = std::min<uint64_t>(v, gpu::wddm_proc_cap_bytes(raw_v, false) / static_cast<uint64_t>(share));
         wddm_stage_by_idx[static_cast<size_t>(idx)] = true;
       }
 #else
+      (void)raw_v;
       (void)drv_model;
 #endif
     }
@@ -2411,11 +2489,11 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
       pair_scope.reset(&mtopo.pairs);
       for (size_t i = 0; i < cards.size(); ++i) {
-        cards[i].upstream_group = mtopo.upstream_group[i];
-        cards[i].upstream_cap_gbs = mtopo.upstream_cap_gbs[i];
-        cards[i].nvlink = mtopo.has_nvlink[i];
+        if (i < mtopo.upstream_group.size()) cards[i].upstream_group = mtopo.upstream_group[i];
+        if (i < mtopo.upstream_cap_gbs.size()) cards[i].upstream_cap_gbs = mtopo.upstream_cap_gbs[i];
+        if (i < mtopo.has_nvlink.size()) cards[i].nvlink = mtopo.has_nvlink[i];
         cards[i].p2p_bw_gbs = 0.0;
-        cards[i].topo_note = mtopo.topo_notes[i];
+        if (i < mtopo.topo_notes.size()) cards[i].topo_note = mtopo.topo_notes[i];
       }
     }
     double host_dram_bw_gbs = pc.base.cached_cpu_bw_gbs;
@@ -2451,8 +2529,8 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     const auto vram_caps = split_str(get("stage-expert-vram-gb", ""), '/');
     for (size_t k = 0; !in.startup_budget->expert_vram_track_override && k < vram_caps.size() && k < in.cards.size(); ++k)
       if (!vram_caps[k].empty()) {
-        const double cap = std::stod(vram_caps[k]);
-        if (!std::isfinite(cap) || (cap >= 0 && cap > static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9))
+        const double cap = parse_double_strict(vram_caps[k], "--stage-expert-vram-gb");
+        if (cap > 1e6)
           fail("s7: invalid per-stage expert VRAM cap");
         in.expert_vram_caps_gb[k] = cap;
       }
@@ -2469,7 +2547,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       if (n < 3) fail("--parallel hybrid requires at least 3 cards, got {}", n);
       const int tp_w = (n >= 5) ? 4 : (n - 1);
       const int n_prefix = n - tp_w;
-      const int per_prefix = std::max(1, mb.hp.n_layer / n);
+      if (mb.hp.n_layer <= n_prefix)
+        fail("--parallel hybrid fallback requires at least {} layers for {} prefix stages + terminal TP+EP group, got {}",
+             n_prefix + 1, n_prefix, mb.hp.n_layer);
+      const int per_prefix = std::clamp(mb.hp.n_layer / n, 1, (mb.hp.n_layer - 1) / n_prefix);
       int cur = 0;
       for (int k = 0; k < n_prefix; ++k) {
         ranges.emplace_back(cur, cur + per_prefix);
@@ -2640,7 +2721,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       const std::string grps_s = split.substr(at_pos + 1);
       std::vector<int> bounds{0};
       for (const auto& tok : split_str(cuts_s, ',')) {
-        if (!tok.empty()) bounds.push_back(std::stoi(tok));
+        if (!tok.empty()) bounds.push_back(parse_int_strict(tok, "--split"));
       }
       bounds.push_back(mb.hp.n_layer);
       std::vector<int> gsizes;
@@ -2648,8 +2729,9 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       bool any_tp = false;
       for (const auto& tok : split_str(grps_s, '+')) {
         if (tok.empty()) continue;
-        const int gw = std::stoi(tok);
-        if (gw < 1) fail("--parallel hybrid --split '{}': invalid group size {}", split, gw);
+        const int gw = parse_int_strict(tok, "--split group size");
+        if (gw < 1 || gw > n || sum_g > n - gw)
+          fail("--parallel hybrid --split '{}': invalid group size {}", split, gw);
         if (gw > 1) any_tp = true;
         gsizes.push_back(gw);
         sum_g += gw;
@@ -2675,7 +2757,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
         std::stringstream ss(split);
         std::string tok;
         while (std::getline(ss, tok, ',')) {
-          if (!tok.empty()) bounds.push_back(std::stoi(tok));
+          if (!tok.empty()) bounds.push_back(parse_int_strict(tok, "--split"));
         }
       }
       const int n_prefix = static_cast<int>(bounds.size()) - 1;
@@ -2706,7 +2788,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     s.layer_end = ranges[k].second;
     if (card_idx < cpus.size()) s.s3_cpus = cpus[card_idx];
     if (card_idx < lcpus.size()) s.load_cpus = int_list(lcpus[card_idx]);
-    if (card_idx < vram.size() && !vram[card_idx].empty()) s.expert_vram_gb = std::stod(vram[card_idx]);
+    if (card_idx < vram.size() && !vram[card_idx].empty()) {
+      s.expert_vram_gb = parse_double_strict(vram[card_idx], "--stage-expert-vram-gb");
+      if (s.expert_vram_gb > 1e6) fail("--stage-expert-vram-gb {}: expected <= 1000000", s.expert_vram_gb);
+    }
     if (!stage_ram.empty()) s.expert_ram_gb = stage_ram[card_idx];
     pc.stages.push_back(s);
   }
@@ -2724,8 +2809,10 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
                               : -1;
     }
   }
-  pc.load_gap_s = std::stod(get("stage-load-gap", "0"));
-  pc.stop_gap_s = std::stod(get("stage-stop-gap", "0"));
+  pc.load_gap_s = parse_double_strict(get("stage-load-gap", "0"), "--stage-load-gap");
+  pc.stop_gap_s = parse_double_strict(get("stage-stop-gap", "0"), "--stage-stop-gap");
+  if (pc.load_gap_s < 0.0 || pc.load_gap_s > 86400.0) fail("--stage-load-gap {}: expected in [0, 86400]", pc.load_gap_s);
+  if (pc.stop_gap_s < 0.0 || pc.stop_gap_s > 86400.0) fail("--stage-stop-gap {}: expected in [0, 86400]", pc.stop_gap_s);
   pc.link = get("stage-link", prefer_host_link ? "host" : "auto");
   return pc;
 }
@@ -2735,7 +2822,7 @@ std::vector<std::pair<int, int>> parse_split(const std::string& s, int n_layer, 
   if (!s.empty()) {
     std::stringstream ss(s);
     std::string t;
-    while (std::getline(ss, t, ',')) b.push_back(std::stoi(t));
+    while (std::getline(ss, t, ',')) b.push_back(parse_int_strict(t, "--split"));
   }
   b.push_back(n_layer);
   if (static_cast<int>(b.size()) != n_stages + 1)
@@ -2756,9 +2843,15 @@ void probe_gpus(Result& r, const Options& o) { probe_gpus_driver_fallback(r, o);
 void measure_device_bandwidth(int, double& h2d_gbs, double& d2h_gbs, double& hbm_gbs) {
   h2d_gbs = d2h_gbs = hbm_gbs = 0.0;
 }
-MultiGpuProbe probe_multi_topology(const std::vector<int>&, const std::vector<GpuInfo>&,
+MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vector<GpuInfo>&,
                                    const std::vector<double>&) {
-  return {};
+  MultiGpuProbe out;
+  const size_t n = devs.size();
+  out.upstream_group.assign(n, -1);
+  out.upstream_cap_gbs.assign(n, 0.0);
+  out.has_nvlink.assign(n, false);
+  out.topo_notes.assign(n, "");
+  return out;
 }
 }  // namespace vx::probe
 namespace vx::spec::internal {

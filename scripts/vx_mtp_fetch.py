@@ -15,6 +15,7 @@ import concurrent.futures
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import threading
@@ -85,7 +86,17 @@ class NonRetryableFetchError(RuntimeError):
 
 
 def is_pinned_target(repo: str, rev: str) -> bool:
-    return repo == DEFAULT_REPO and rev.lower().startswith(DEFAULT_REV)
+    return repo.lower() == DEFAULT_REPO.lower() and rev.lower().startswith(DEFAULT_REV)
+
+
+def _validated_port(parsed: urllib.parse.SplitResult, url: str, label: str) -> Optional[int]:
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise NonRetryableFetchError(f"invalid port in {label}: {url!r}: {e}") from e
+    if port is not None and not (1 <= port <= 65535):
+        raise NonRetryableFetchError(f"out-of-range port in {label}: {url!r}")
+    return port
 
 
 def is_loopback_base_url(base_url: str) -> bool:
@@ -93,16 +104,69 @@ def is_loopback_base_url(base_url: str) -> bool:
         return False
     try:
         parsed = urllib.parse.urlsplit(base_url)
+        port = parsed.port
     except Exception:
         return False
-    if parsed.scheme != "http":
+    if parsed.scheme.lower() != "http":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port is not None and not (1 <= port <= 65535):
         return False
     host = (parsed.hostname or "").lower()
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+def validate_fetch_url(url: str, label: str = "URL") -> None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except Exception as e:
+        raise NonRetryableFetchError(f"invalid {label}: {url!r}: {e}") from e
+    if parsed.username is not None or parsed.password is not None:
+        raise NonRetryableFetchError(f"refusing {label} with embedded userinfo credentials: {url!r}")
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        if not parsed.hostname:
+            raise NonRetryableFetchError(f"missing hostname in {label}: {url!r}")
+        _validated_port(parsed, url, label)
+        return
+    if scheme == "http" and is_loopback_base_url(url):
+        return
+    raise NonRetryableFetchError(
+        f"refusing unsupported or insecure {label} scheme/host {url!r} (only https:// or loopback http:// is allowed)"
+    )
+
+
+def validate_shard_path(shard: object) -> str:
+    if not isinstance(shard, str) or not shard:
+        raise NonRetryableFetchError(f"invalid shard path in index: {shard!r}")
+    if shard.startswith("/") or any(ch in shard for ch in ("\\", "?", "#")) or any(ord(ch) < 32 for ch in shard):
+        raise NonRetryableFetchError(f"unsafe shard path in index: {shard!r}")
+    segs = shard.split("/")
+    if any(seg in ("", ".", "..") for seg in segs):
+        raise NonRetryableFetchError(f"path traversal in shard name: {shard!r}")
+    return shard
+
+
+def verify_content_range(r, req_start: int, req_end_excl: int, what: str) -> None:
+    req_end_incl = req_end_excl - 1
+    cr = r.headers.get("Content-Range") if hasattr(r, "headers") and r.headers is not None else None
+    if not cr:
+        raise NonRetryableFetchError(f"missing Content-Range header on HTTP 206 for {what}")
+    m = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", cr.strip())
+    if not m:
+        raise NonRetryableFetchError(f"malformed Content-Range {cr!r} for {what}")
+    got_start, got_end = int(m.group(1)), int(m.group(2))
+    if got_start != req_start or got_end != req_end_incl:
+        raise NonRetryableFetchError(
+            f"Content-Range mismatch for {what}: got bytes {got_start}-{got_end}, expected {req_start}-{req_end_incl}"
+        )
+
+
 def hf_url(base_url: str, repo: str, rev: str, path: str) -> str:
     root = (base_url or DEFAULT_BASE_URL).rstrip("/")
+    validate_fetch_url(root, "base URL")
+    validate_shard_path(path)
     return "{root}/{repo}/resolve/{rev}/{path}".format(
         root=root,
         repo=urllib.parse.quote(repo, safe="/"),
@@ -111,8 +175,83 @@ def hf_url(base_url: str, repo: str, rev: str, path: str) -> str:
     )
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization on cross-origin redirects, restrict schemes, and block HTTPS downgrades."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        try:
+            orig = urllib.parse.urlsplit(req.full_url)
+            raw_dest = urllib.parse.urlsplit(newurl)
+            if raw_dest.scheme and not raw_dest.hostname:
+                raise NonRetryableFetchError(
+                    f"refusing redirect without hostname: {newurl!r}"
+                )
+            resolved = urllib.parse.urljoin(req.full_url, newurl)
+            dest = urllib.parse.urlsplit(resolved)
+        except ValueError as e:
+            raise NonRetryableFetchError(
+                f"malformed redirect URL {newurl!r}: {e}"
+            ) from e
+        orig_scheme = orig.scheme.lower()
+        dest_scheme = dest.scheme.lower()
+        if dest_scheme not in ("https", "http"):
+            raise NonRetryableFetchError(
+                f"refusing redirect to unsupported scheme {dest_scheme or 'unknown'!r}"
+            )
+        if orig_scheme == "https" and dest_scheme != "https":
+            raise NonRetryableFetchError(
+                f"refusing insecure HTTPS->{dest_scheme or 'unknown'} redirect"
+            )
+        if dest.username is not None or dest.password is not None:
+            raise NonRetryableFetchError(
+                f"refusing redirect containing embedded userinfo credentials: {resolved!r}"
+            )
+        if not dest.hostname:
+            raise NonRetryableFetchError(
+                f"refusing redirect without hostname: {resolved!r}"
+            )
+        orig_port = _validated_port(orig, req.full_url, "origin URL") or (443 if orig_scheme == "https" else 80)
+        dest_port = _validated_port(dest, resolved, "redirect URL") or (443 if dest_scheme == "https" else 80)
+        if dest_scheme == "http" and not is_loopback_base_url(resolved):
+            raise NonRetryableFetchError(
+                f"refusing redirect to non-loopback plaintext HTTP host {dest.hostname!r}"
+            )
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            same_origin = (
+                orig_scheme == dest_scheme
+                and (orig.hostname or "").lower() == (dest.hostname or "").lower()
+                and orig_port == dest_port
+            )
+            if not same_origin:
+                for k in [k for k in list(new_req.headers) if k.lower() == "authorization"]:
+                    del new_req.headers[k]
+                for k in [k for k in list(new_req.unredirected_hdrs) if k.lower() == "authorization"]:
+                    del new_req.unredirected_hdrs[k]
+        return new_req
+
+
+def _build_safe_opener() -> urllib.request.OpenerDirector:
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        _SafeRedirectHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+_HTTP_OPENER = _build_safe_opener()
+
+
 def http_get(url: str, start: Optional[int] = None, end_excl: Optional[int] = None,
              token: Optional[str] = None, retries: int = 8):
+    validate_fetch_url(url, "request URL")
     headers = {"User-Agent": "voltaxceed-mtp-fetch/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -122,9 +261,11 @@ def http_get(url: str, start: Optional[int] = None, end_excl: Optional[int] = No
     for attempt in range(retries):
         try:
             req = urllib.request.Request(url, headers=headers)
-            return urllib.request.urlopen(req, timeout=60)
+            return _HTTP_OPENER.open(req, timeout=60)
+        except NonRetryableFetchError:
+            raise
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 404):
+            if e.code in (400, 401, 403, 404, 410, 416):
                 raise NonRetryableFetchError(f"HTTP {e.code} on {url}: {e}") from e
             last_err = e
             if attempt + 1 >= retries:
@@ -142,20 +283,42 @@ def http_get(url: str, start: Optional[int] = None, end_excl: Optional[int] = No
     raise RuntimeError(f"GET failed after {retries} retries: {url}: {last_err}")
 
 
+def read_exact(r, n: int, what: str) -> bytes:
+    chunks = []
+    got = 0
+    while got < n:
+        buf = r.read(n - got)
+        if not buf:
+            raise RuntimeError(f"unexpected EOF reading {what}: got {got} of {n} bytes")
+        chunks.append(buf)
+        got += len(buf)
+    return b"".join(chunks)
+
+
 def fetch_shard_header(base_url: str, repo: str, rev: str, shard: str,
                        token: Optional[str]) -> Tuple[int, dict]:
+    shard = validate_shard_path(shard)
     url = hf_url(base_url, repo, rev, shard)
     with http_get(url, 0, 8, token) as r:
         if r.status == 200:
             raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
-        raw8 = r.read(8)
+        if r.status != 206:
+            raise NonRetryableFetchError(f"unexpected HTTP status {r.status} for header length Range on {shard} (expected 206)")
+        verify_content_range(r, 0, 8, f"{shard} header length")
+        raw8 = read_exact(r, 8, f"{shard} header length")
     (hdr_len,) = struct.unpack("<Q", raw8)
-    if hdr_len > 64 * 1024 * 1024:
+    if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
         raise NonRetryableFetchError(f"implausible safetensors header length {hdr_len} in {shard}")
     with http_get(url, 8, 8 + hdr_len, token) as r:
         if r.status == 200:
             raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
-        hdr = json.loads(r.read(hdr_len).decode("utf-8"))
+        if r.status != 206:
+            raise NonRetryableFetchError(f"unexpected HTTP status {r.status} for header JSON Range on {shard} (expected 206)")
+        verify_content_range(r, 8, 8 + hdr_len, f"{shard} header JSON")
+        hdr_raw = read_exact(r, hdr_len, f"{shard} header JSON")
+        hdr = json.loads(hdr_raw.decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise NonRetryableFetchError(f"safetensors header in {shard} is not a JSON object")
     return 8 + hdr_len, hdr
 
 
@@ -233,7 +396,11 @@ def verify_shards_dir(hf_dir: Path, repo: str, rev: str, prefix: str, enforce_pi
     for _, shard in wanted:
         if shard in shard_headers:
             continue
-        sp = resolve_confined_file(hf_dir, shard, shard)
+        try:
+            sp = resolve_confined_file(hf_dir, shard, shard)
+        except Exception as e:
+            print(f"[verify-shards] unsafe shard path {shard!r}: {e}", file=sys.stderr)
+            return 1
         if not sp.is_file():
             print(f"[verify-shards] missing shard file: {sp}", file=sys.stderr)
             return 1
@@ -241,12 +408,19 @@ def verify_shards_dir(hf_dir: Path, repo: str, rev: str, prefix: str, enforce_pi
         if fsz < 8:
             print(f"[verify-shards] truncated shard file: {sp}", file=sys.stderr)
             return 1
-        with sp.open("rb") as f:
-            (hdr_len,) = struct.unpack("<Q", f.read(8))
-            if hdr_len > 64 * 1024 * 1024 or 8 + hdr_len > fsz:
-                print(f"[verify-shards] invalid header length {hdr_len} in {sp}", file=sys.stderr)
+        try:
+            with sp.open("rb") as f:
+                (hdr_len,) = struct.unpack("<Q", f.read(8))
+                if hdr_len == 0 or hdr_len > 64 * 1024 * 1024 or 8 + hdr_len > fsz:
+                    print(f"[verify-shards] invalid header length {hdr_len} in {sp}", file=sys.stderr)
+                    return 1
+                hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+            if not isinstance(hdr, dict):
+                print(f"[verify-shards] header JSON in {sp} is not an object", file=sys.stderr)
                 return 1
-            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        except Exception as e:
+            print(f"[verify-shards] failed reading shard header {sp}: {e}", file=sys.stderr)
+            return 1
         shard_headers[shard] = (8 + hdr_len, hdr, fsz)
 
     ok = 0
@@ -254,17 +428,27 @@ def verify_shards_dir(hf_dir: Path, repo: str, rev: str, prefix: str, enforce_pi
     total_bytes = 0
     for name, shard in wanted:
         data_base, hdr, fsz = shard_headers[shard]
-        if name not in hdr:
+        if name not in hdr or not isinstance(hdr[name], dict):
             print(f"  FAIL {name}: missing from shard header {shard}", file=sys.stderr)
             bad += 1
             continue
         meta = hdr[name]
         dtype = meta.get("dtype", "")
         shape = meta.get("shape", [])
-        off0, off1 = meta.get("data_offsets", [0, 0])
-        nbytes = off1 - off0
-        elems = shape_numel(shape, name)
-        if dtype != "BF16" or off0 < 0 or nbytes != elems * 2 or data_base + off1 > fsz:
+        offsets = meta.get("data_offsets")
+        try:
+            if not isinstance(offsets, list) or len(offsets) != 2:
+                raise ValueError(f"invalid data_offsets {offsets!r}")
+            off0, off1 = offsets
+            if not isinstance(off0, int) or not isinstance(off1, int):
+                raise TypeError(f"non-integer data_offsets {offsets!r}")
+            nbytes = off1 - off0
+            elems = shape_numel(shape, name)
+        except Exception as e:
+            print(f"  FAIL {name}: malformed metadata ({e})", file=sys.stderr)
+            bad += 1
+            continue
+        if dtype != "BF16" or off0 < 0 or off1 <= off0 or nbytes != elems * 2 or data_base + off1 > fsz:
             print(f"  FAIL {name}: invalid BF16 slice metadata (dtype={dtype}, shape={shape}, offsets={[off0, off1]})",
                   file=sys.stderr)
             bad += 1
@@ -289,7 +473,12 @@ def verify_shards_dir(hf_dir: Path, repo: str, rev: str, prefix: str, enforce_pi
     return 0 if (bad == 0 and ok > 0) else 1
 
 
-def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
+def verify_manifest_dir(
+    out_dir: Path,
+    custom_hashes_ok: bool,
+    expected_repo: str = DEFAULT_REPO,
+    expected_rev: str = DEFAULT_REV,
+) -> int:
     if not out_dir.is_dir():
         print(f"[verify-manifest] directory does not exist: {out_dir}", file=sys.stderr)
         return 1
@@ -298,7 +487,7 @@ def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
         print(f"[verify-manifest] no manifest*.json found in {out_dir}", file=sys.stderr)
         return 1
 
-    use_pinned = False
+    use_pinned = is_pinned_target(expected_repo, expected_rev) and not custom_hashes_ok
     entries: List[dict] = []
     for mp in mans:
         try:
@@ -307,13 +496,24 @@ def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
             print(f"[verify-manifest] invalid JSON in {mp}: {e}", file=sys.stderr)
             return 1
         if isinstance(doc, dict):
-            repo = str(doc.get("repo", DEFAULT_REPO))
-            rev = str(doc.get("rev", DEFAULT_REV))
-            if is_pinned_target(repo, rev) and not custom_hashes_ok:
+            raw_repo = doc.get("repo", expected_repo)
+            raw_rev = doc.get("rev", expected_rev)
+            if not isinstance(raw_repo, str) or not isinstance(raw_rev, str):
+                print(f"[verify-manifest] non-string repo/rev in {mp}", file=sys.stderr)
+                return 1
+            if use_pinned and not is_pinned_target(raw_repo, raw_rev):
+                print(
+                    f"[verify-manifest] unexpected manifest repo/rev ({raw_repo!r} @ {raw_rev!r}) "
+                    f"for pinned {DEFAULT_REV} verification in {mp}",
+                    file=sys.stderr,
+                )
+                return 1
+            if not use_pinned and is_pinned_target(raw_repo, raw_rev) and not custom_hashes_ok:
                 use_pinned = True
             items = doc.get("tensors", [])
         elif isinstance(doc, list):
-            use_pinned = not custom_hashes_ok
+            if not custom_hashes_ok:
+                use_pinned = True
             items = doc
         else:
             print(f"[verify-manifest] malformed manifest root in {mp}", file=sys.stderr)
@@ -331,8 +531,13 @@ def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
         print(f"[verify-manifest] manifest tensor list is empty in {out_dir}", file=sys.stderr)
         return 1
 
+    entry_names = [str(e.get("name", "")) for e in entries]
+    if len(set(entry_names)) != len(entry_names):
+        print(f"[verify-manifest] duplicate tensor entries in manifest(s) under {out_dir}", file=sys.stderr)
+        return 1
+
     if use_pinned:
-        seen_names = {str(e.get("name", "")) for e in entries}
+        seen_names = set(entry_names)
         expected_names = set(PINNED_DE4B8E4D_SHA256.keys())
         if seen_names != expected_names:
             missing = sorted(expected_names - seen_names)
@@ -358,9 +563,14 @@ def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
             print(f"  FAIL {name}: missing file {fp}", file=sys.stderr)
             bad += 1
             continue
-        offset = int(entry.get("offset", 0))
-        has_offset = "offset" in entry
-        want_nbytes: Optional[int] = int(entry["nbytes"]) if "nbytes" in entry else None
+        try:
+            offset = int(entry.get("offset", 0))
+            has_offset = "offset" in entry
+            want_nbytes: Optional[int] = int(entry["nbytes"]) if "nbytes" in entry else None
+        except (ValueError, TypeError) as e:
+            print(f"  FAIL {name}: malformed offset/nbytes ({e})", file=sys.stderr)
+            bad += 1
+            continue
         if "shape" in entry:
             try:
                 shape_bytes = shape_numel(entry["shape"], name) * 2
@@ -376,10 +586,14 @@ def verify_manifest_dir(out_dir: Path, custom_hashes_ok: bool) -> int:
             want_nbytes = shape_bytes
         fsz = fp.stat().st_size
         if want_nbytes is not None:
-            if offset < 0 or offset + want_nbytes > fsz or (not has_offset and fsz != want_nbytes):
+            if offset < 0 or want_nbytes < 0 or offset + want_nbytes > fsz or (not has_offset and fsz != want_nbytes):
                 print(f"  FAIL {name}: file size {fsz} B mismatches expected {want_nbytes} B", file=sys.stderr)
                 bad += 1
                 continue
+        elif offset < 0 or offset > fsz:
+            print(f"  FAIL {name}: offset {offset} outside file size {fsz}", file=sys.stderr)
+            bad += 1
+            continue
         got = sha256_file_stream(fp, offset=offset, length=want_nbytes).lower()
         want = PINNED_DE4B8E4D_SHA256.get(name, "") if use_pinned else rec_sha
         if len(want) != 64 or got != want or (len(rec_sha) == 64 and got != rec_sha):
@@ -418,7 +632,16 @@ def load_known_sha256(out: Path, repo: str, rev: str, enforce_pinned: bool) -> D
 
 def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional[str]) -> str:
     expected = end_excl - start
-    tmp = dst.with_suffix(dst.suffix + ".part")
+    if expected < 0:
+        raise NonRetryableFetchError(f"negative byte range [{start}, {end_excl}) for {dst.name}")
+    tmp_raw = dst.with_suffix(dst.suffix + ".part")
+    if tmp_raw.is_symlink():
+        raise NonRetryableFetchError(f"refusing symlink temporary file {tmp_raw}")
+    tmp = resolve_confined_file(dst.parent, tmp_raw.name, tmp_raw.name)
+    if expected == 0:
+        tmp.write_bytes(b"")
+        os.replace(tmp, dst)
+        return hashlib.sha256().hexdigest()
     done = tmp.stat().st_size if tmp.exists() else 0
     if done > expected:
         tmp.unlink()
@@ -441,19 +664,40 @@ def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional
                     raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
                 if r.status != 206:
                     raise RuntimeError(f"unexpected HTTP status {r.status} for Range request (expected 206)")
+                verify_content_range(r, start + done, end_excl, dst.name)
                 with tmp.open(mode) as f:
-                    while True:
-                        buf = r.read(4 * 1024 * 1024)
+                    while done < expected:
+                        want_now = min(4 * 1024 * 1024, expected - done)
+                        buf = r.read(want_now)
                         if not buf:
                             break
+                        if len(buf) > expected - done:
+                            f.close()
+                            if tmp.exists():
+                                tmp.unlink()
+                            raise NonRetryableFetchError(f"server sent oversized response on {dst.name}")
                         f.write(buf)
                         h.update(buf)
                         done += len(buf)
+                    if done == expected:
+                        extra = r.read(1)
+                        if extra:
+                            f.close()
+                            if tmp.exists():
+                                tmp.unlink()
+                            raise NonRetryableFetchError(f"server sent extra bytes beyond requested range on {dst.name}")
             mode = "ab"
+            if done < expected:
+                if attempt >= max_retries:
+                    raise RuntimeError(f"premature EOF after {max_retries} retries on {dst.name} ({done}/{expected})")
+                wait = min(16, 2 ** attempt)
+                attempt += 1
+                print(f"  [resume {attempt}/{max_retries} at {done}/{expected}] premature EOF -> sleep {wait}s", flush=True)
+                time.sleep(wait)
         except NonRetryableFetchError:
             raise
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403, 404):
+            if e.code in (400, 401, 403, 404, 410, 416):
                 raise NonRetryableFetchError(f"HTTP {e.code} on {url}: {e}") from e
             if attempt >= max_retries:
                 raise RuntimeError(f"range fetch failed after {max_retries} retries on {dst.name}: {e}") from e
@@ -472,7 +716,7 @@ def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional
             mode = "ab"
     if done != expected:
         raise RuntimeError(f"short read on {dst.name}: {done} != {expected}")
-    tmp.replace(dst)
+    os.replace(tmp, dst)
     return h.hexdigest()
 
 
@@ -518,10 +762,20 @@ def main() -> int:
 
     if args.verify_manifest:
         custom_ok = bool(args.skip_pinned_hash_check or loopback)
-        return verify_manifest_dir(Path(args.verify_manifest), custom_hashes_ok=custom_ok)
+        return verify_manifest_dir(
+            Path(args.verify_manifest),
+            custom_hashes_ok=custom_ok,
+            expected_repo=args.repo,
+            expected_rev=args.rev,
+        )
 
     if args.skip_pinned_hash_check and not loopback and is_pinned_target(args.repo, args.rev):
         ap.error("--skip-pinned-hash-check requires a loopback --base-url when fetching a pinned revision")
+
+    try:
+        validate_fetch_url(args.base_url, "--base-url")
+    except NonRetryableFetchError as e:
+        ap.error(str(e))
 
     out_arg = args.out if args.out else args.out_pos
     if args.out and args.out_pos and Path(args.out) != Path(args.out_pos):
@@ -531,8 +785,13 @@ def main() -> int:
     if args.conns < 1:
         ap.error("--conns must be >= 1")
 
-    k_str, n_str = args.part.split("/")
-    k, n = int(k_str), int(n_str)
+    parts = args.part.split("/")
+    if len(parts) != 2:
+        ap.error("--part must have form k/n (e.g. 0/1)")
+    try:
+        k, n = int(parts[0]), int(parts[1])
+    except ValueError:
+        ap.error("--part must contain integer k/n (e.g. 0/1)")
     if not (0 <= k < n):
         ap.error("--part must satisfy 0 <= k < n")
 
@@ -547,10 +806,16 @@ def main() -> int:
 
     idx_url = hf_url(args.base_url, args.repo, args.rev, "model.safetensors.index.json")
     print(f"[index] {idx_url}", flush=True)
+    max_index_bytes = 64 * 1024 * 1024
     with http_get(idx_url, token=token) as r:
-        idx = json.loads(r.read().decode("utf-8"))
+        raw_idx = r.read(max_index_bytes + 1)
+        if len(raw_idx) > max_index_bytes:
+            raise NonRetryableFetchError(f"model.safetensors.index.json exceeds {max_index_bytes} bytes limit")
+        idx = json.loads(raw_idx.decode("utf-8"))
+    if not isinstance(idx, dict) or not isinstance(idx.get("weight_map"), dict):
+        raise NonRetryableFetchError("model.safetensors.index.json missing valid weight_map object")
     wmap: Dict[str, str] = idx["weight_map"]
-    wanted = sorted((t, s) for t, s in wmap.items() if t.startswith(args.prefix))
+    wanted = sorted((t, validate_shard_path(s)) for t, s in wmap.items() if t.startswith(args.prefix))
     print(f"[index] {len(wanted)} tensors matching {args.prefix!r} across "
           f"{len({s for _, s in wanted})} shard(s)", flush=True)
 
@@ -570,20 +835,40 @@ def main() -> int:
         headers[s] = fetch_shard_header(args.base_url, args.repo, args.rev, s, token)
 
     manifest: List[dict] = []
+    seen_files = set()
     total = 0
     for name, shard in wanted:
-        safe_base = name.replace("/", "_").replace("\\", "_")
+        safe_base = "".join("_" if (ch in '/\\<>:"|?*' or ord(ch) < 32) else ch for ch in name)
         if not safe_base or ".." in safe_base or os.path.basename(safe_base) != safe_base:
             raise NonRetryableFetchError(f"unsafe tensor filename derived from {name!r}: {safe_base!r}")
+        out_file = safe_base + ".bin"
+        if out_file.lower() in seen_files:
+            raise NonRetryableFetchError(f"colliding output filename {out_file!r} for tensor {name!r}")
+        seen_files.add(out_file.lower())
         data_base, hdr = headers[shard]
+        if name not in hdr or not isinstance(hdr[name], dict):
+            raise NonRetryableFetchError(f"tensor {name!r} missing from shard header {shard}")
         meta = hdr[name]
-        off0, off1 = meta["data_offsets"]
+        dtype = meta.get("dtype")
+        shape = meta.get("shape")
+        offsets = meta.get("data_offsets")
+        if dtype != "BF16":
+            raise NonRetryableFetchError(f"tensor {name!r} has unsupported dtype {dtype!r} (expected 'BF16')")
+        if (not isinstance(offsets, list) or len(offsets) != 2 or
+                not isinstance(offsets[0], int) or not isinstance(offsets[1], int)):
+            raise NonRetryableFetchError(f"tensor {name!r} has invalid data_offsets {offsets!r}")
+        off0, off1 = offsets
         nbytes = off1 - off0
+        elems = shape_numel(shape, name)
+        if off0 < 0 or off1 <= off0 or nbytes != elems * 2:
+            raise NonRetryableFetchError(
+                f"tensor {name!r} has invalid BF16 byte slice offsets={offsets!r} for shape={shape!r}"
+            )
         total += nbytes
         manifest.append({
-            "name": name, "shard": shard, "dtype": meta["dtype"], "shape": meta["shape"],
+            "name": name, "shard": shard, "dtype": dtype, "shape": shape,
             "byte_start": data_base + off0, "byte_end": data_base + off1, "nbytes": nbytes,
-            "file": safe_base + ".bin",
+            "file": out_file,
         })
     print(f"[plan] total {total / 1e9:.3f} GB ({total:,} B); part {k}/{n}", flush=True)
     if args.dry_run:
@@ -600,6 +885,9 @@ def main() -> int:
     def fetch_one(idx_and_m: Tuple[int, dict]) -> int:
         i, m = idx_and_m
         dst = out / m["file"]
+        if dst.is_symlink():
+            raise NonRetryableFetchError(f"refusing symlink output file {dst}")
+        dst = resolve_confined_file(out, m["file"], m["name"])
         expected_sha = known_sha.get(m["name"])
         if enforce_pinned and expected_sha is None:
             raise NonRetryableFetchError(f"missing pinned digest for {m['name']!r}")
@@ -647,7 +935,15 @@ def main() -> int:
         if not enforce_pinned:
             mf_doc["custom_hashes"] = True
     mf_doc["tensors"] = mine
-    mf_path.write_text(json.dumps(mf_doc, indent=2) + "\n", encoding="utf-8")
+    if mf_path.is_symlink():
+        raise NonRetryableFetchError(f"refusing symlink manifest file {mf_path}")
+    mf_path = resolve_confined_file(out, mf_path.name, mf_path.name)
+    tmp_mf = mf_path.with_suffix(".json.tmp")
+    if tmp_mf.is_symlink():
+        raise NonRetryableFetchError(f"refusing symlink temporary file {tmp_mf}")
+    tmp_mf = resolve_confined_file(out, tmp_mf.name, tmp_mf.name)
+    tmp_mf.write_text(json.dumps(mf_doc, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_mf, mf_path)
     el = max(1e-3, time.time() - t0)
     print(f"[done] part {k}/{n}: fetched {done_bytes/1e6:.1f} MB in {el:.1f}s -> {mf_path}", flush=True)
     return 0

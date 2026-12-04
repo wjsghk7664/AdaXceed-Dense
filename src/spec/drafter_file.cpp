@@ -6,20 +6,23 @@
 #include "spec/drafter_file.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <sstream>
+#include <tuple>
 #include <vector>
 
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/parallel.h"
-#include <cctype>
 #include "quant/dequant.h"
 #include "serve/sha256.h"
 
@@ -248,7 +251,12 @@ void quantize_row(uint32_t type, const float* x, uint8_t* out, int64_t n) {
       for (int64_t i = 0; i < n; ++i) {
         uint32_t u;
         std::memcpy(&u, &x[i], 4);
-        const uint16_t b = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        uint16_t b;
+        if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+          b = static_cast<uint16_t>((u >> 16) | 0x0040u);  // preserve quiet NaN instead of overflowing into -0.0f
+        } else {
+          b = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+        }
         std::memcpy(out + 2 * i, &b, 2);
       }
       return;
@@ -296,8 +304,10 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
     const std::string fn = ent.path().filename().string();
     if (fn.rfind("manifest", 0) != 0 || ent.path().extension() != ".json") continue;
     std::ifstream f(ent.path());
+    if (!f) fail("drafter: cannot open {}", ent.path().string());
     std::stringstream ss;
     ss << f.rdbuf();
+    if (f.bad()) fail("drafter: failed reading {}", ent.path().string());
     const std::string s = ss.str();
     // minimal scan of [{"name": ..., "shape": [..], ..., "sha256": ...}, ...] (our fetch tool's output)
     size_t p = 0;
@@ -379,6 +389,8 @@ std::vector<SrcTensor> read_manifests(const fs::path& dir) {
     uint64_t elems = 1;
     for (int64_t d : t.shape) elems *= static_cast<uint64_t>(d);
     const std::string rel_bin = !t.file.empty() ? t.file : (t.name + ".bin");
+    if (t.offset > std::numeric_limits<uint64_t>::max() - elems * 2)
+      fail("drafter: manifest entry {} offset {} + bytes {} overflows uint64", t.name, t.offset, elems * 2);
     by_file[rel_bin].emplace_back(t.offset, t.offset + elems * 2, t.has_offset, t.name);
   }
   for (auto& [fn, spans] : by_file) {
@@ -695,11 +707,23 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
   const gguf::TensorInfo* ht = r.head ? main_head(main) : nullptr;
   size_t head_out = 0;
   if (ht) {
+    if (ht->shape.empty() || ht->shape[0] == 0) fail("drafter: invalid draft_head shape");
     head_out = w.tensors().size();
     w.tensor("draft_head", r.head, {ht->shape[0], ht->n_elems / ht->shape[0]});
   }
   fs::create_directories(out.parent_path().empty() ? fs::path(".") : out.parent_path());
-  const fs::path tmp = out.string() + ".part";
+  fs::path tmp = out;
+  tmp += ".part";
+  struct PartGuard {
+    fs::path p;
+    bool keep = false;
+    ~PartGuard() {
+      if (!keep) {
+        std::error_code ec;
+        fs::remove(p, ec);
+      }
+    }
+  } part_guard{tmp, false};
   std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
   if (!f) fail("drafter: cannot write {}", tmp.string());
   w.write_header(f);
@@ -825,6 +849,7 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
   f.close();
   if (!f) fail("drafter: write of {} failed", tmp.string());
   fs::rename(tmp, out);
+  part_guard.keep = true;
   rep.bytes = w.total();
   rep.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   return rep;

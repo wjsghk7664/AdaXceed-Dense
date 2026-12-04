@@ -197,20 +197,24 @@ struct KvPagePool {
   void release_slot(int req, int from_page, UploadBtFn&& upload_bt_fn) {
     if (!enabled || req < 0 || req >= static_cast<int>(slot_pages.size())) return;
     auto& sp = slot_pages[static_cast<size_t>(req)];
-    bool changed = false;
     const int limit = std::min<int>(max_pages, static_cast<int>(sp.size()));
-    for (int p = std::max(0, from_page); p < limit; ++p) {
-      const int32_t phys = sp[static_cast<size_t>(p)];
-      if (phys >= 0) {
-        unref_page(phys);
-        sp[static_cast<size_t>(p)] = -1;
-        changed = true;
-      }
+    const int start_p = std::max(0, from_page);
+    std::vector<int32_t> to_unref;
+    for (int p = start_p; p < limit; ++p) {
+      if (sp[static_cast<size_t>(p)] >= 0) to_unref.push_back(sp[static_cast<size_t>(p)]);
     }
-    if (changed) {
-      rebuild_host_slot_bt(req);
+    if (to_unref.empty()) return;
+    const std::vector<int32_t> prev_sp = sp;
+    for (int p = start_p; p < limit; ++p) sp[static_cast<size_t>(p)] = -1;
+    rebuild_host_slot_bt(req);
+    try {
       upload_bt_fn(req);
+    } catch (...) {
+      sp = prev_sp;
+      rebuild_host_slot_bt(req);
+      throw;
     }
+    for (int32_t phys : to_unref) unref_page(phys);
   }
 
   int free_page_count() const noexcept { return enabled ? static_cast<int>(free_pages.size()) : 0; }
@@ -250,17 +254,20 @@ struct KvPagePool {
     if (sp.size() < static_cast<size_t>(max_pages)) sp.resize(static_cast<size_t>(max_pages), -1);
     const std::vector<int32_t> prev_sp = sp;
     const int n = std::min<int>(static_cast<int>(phys_pages.size()), max_pages);
+    for (int p = 0; p < n; ++p) {
+      const int32_t phys = phys_pages[static_cast<size_t>(p)];
+      if (phys < 0 || phys >= usable_pages || static_cast<size_t>(phys) >= ref_count.size() ||
+          ref_count[static_cast<size_t>(phys)] <= 0)
+        fail("gpu: install_pages received invalid or unreferenced physical page {} at slot index {}", phys, p);
+    }
     std::vector<int32_t> retained;
     retained.reserve(static_cast<size_t>(n));
     std::vector<int32_t> next_sp(static_cast<size_t>(max_pages), -1);
     for (int p = 0; p < n; ++p) {
       const int32_t phys = phys_pages[static_cast<size_t>(p)];
-      if (phys >= 0 && phys < usable_pages && static_cast<size_t>(phys) < ref_count.size() &&
-          ref_count[static_cast<size_t>(phys)] > 0) {
-        ++ref_count[static_cast<size_t>(phys)];
-        retained.push_back(phys);
-        next_sp[static_cast<size_t>(p)] = phys;
-      }
+      ++ref_count[static_cast<size_t>(phys)];
+      retained.push_back(phys);
+      next_sp[static_cast<size_t>(p)] = phys;
     }
     sp = std::move(next_sp);
     rebuild_host_slot_bt(req);

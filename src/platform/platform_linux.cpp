@@ -77,27 +77,33 @@ std::atomic<uint64_t> g_prefetch_claimed{0};
 
 // ---- MappedFile --------------------------------------------------------------------------------
 MappedFile::MappedFile(const fs::path& p) : path_(p) {
-  const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+  struct FdGuard {
+    int fd = -1;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+    int release() { int r = fd; fd = -1; return r; }
+  };
+  FdGuard fd_guard{::open(p.c_str(), O_RDONLY | O_CLOEXEC)};
+  const int fd = fd_guard.fd;
   if (fd < 0) fail("cannot open {}", p.string());
   struct stat st {};
-  if (::fstat(fd, &st) != 0) {
-    ::close(fd);
-    fail("cannot stat {}", p.string());
-  }
+  if (::fstat(fd, &st) != 0) fail("cannot stat {}", p.string());
   size_ = static_cast<uint64_t>(st.st_size);
   if (size_ > 0) {
     void* m = ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0);
-    if (m == MAP_FAILED) {
-      ::close(fd);
-      fail("cannot map {}", p.string());
-    }
+    if (m == MAP_FAILED) fail("cannot map {}", p.string());
     data_ = static_cast<const uint8_t*>(m);
+    struct MapRollback {
+      MappedFile* self;
+      bool armed = true;
+      ~MapRollback() { if (armed) self->close(); }
+    } rollback{this};
     const char* pf_env = std::getenv("VX_MMAP_PREFETCH");
     const int pf_mode = (pf_env && *pf_env) ? std::atoi(pf_env) : 1;
     if (pf_mode != 0 && size_ >= (64ull << 20)) {
       ::madvise(m, size_, MADV_SEQUENTIAL);
       (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
-      const uint64_t avail = memory_info().available;
+      uint64_t avail = 0;
+      try { avail = memory_info().available; } catch (...) { avail = 0; }
       constexpr uint64_t kHeadroom = 8ull << 30;
       uint64_t pf_len = 0;
       if (pf_mode >= 2) {
@@ -109,6 +115,7 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
           const uint64_t take = std::min(size_, budget - prev);
           if (g_prefetch_claimed.compare_exchange_weak(prev, prev + take, std::memory_order_relaxed)) {
             pf_len = take;
+            prefetch_claimed_ = take;
             break;
           }
         }
@@ -118,35 +125,47 @@ MappedFile::MappedFile(const fs::path& p) : path_(p) {
         const uint64_t first = std::min(pf_len, kInlineBytes);
         (void)::posix_fadvise(fd, 0, static_cast<off_t>(first), POSIX_FADV_WILLNEED);
         if (pf_len > first) {
-          const int dfd = ::dup(fd);
-          if (dfd >= 0) {
-            (void)::fcntl(dfd, F_SETFD, FD_CLOEXEC);
+          FdGuard dfd_guard{::dup(fd)};
+          if (dfd_guard.fd >= 0) {
+            (void)::fcntl(dfd_guard.fd, F_SETFD, FD_CLOEXEC);
             const uint64_t total_pf = pf_len;
-            std::thread([dfd, first, total_pf]() {
-              constexpr uint64_t kChunk = 256ull << 20;
-              for (uint64_t off = first; off < total_pf; off += kChunk) {
-                const uint64_t n = std::min(kChunk, total_pf - off);
-                (void)::posix_fadvise(dfd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_WILLNEED);
-              }
-              ::close(dfd);
-            }).detach();
+            try {
+              const int dfd = dfd_guard.fd;
+              std::thread t([dfd, first, total_pf]() {
+                constexpr uint64_t kChunk = 256ull << 20;
+                for (uint64_t off = first; off < total_pf; off += kChunk) {
+                  const uint64_t n = std::min(kChunk, total_pf - off);
+                  (void)::posix_fadvise(dfd, static_cast<off_t>(off), static_cast<off_t>(n), POSIX_FADV_WILLNEED);
+                }
+                ::close(dfd);
+              });
+              dfd_guard.release();
+              t.detach();
+            } catch (...) {
+              // Best-effort prefetch: dfd_guard closes dfd cleanly; fall back to inline advise.
+              (void)::posix_fadvise(fd, static_cast<off_t>(first), static_cast<off_t>(pf_len - first), POSIX_FADV_WILLNEED);
+            }
           } else {
             (void)::posix_fadvise(fd, static_cast<off_t>(first), static_cast<off_t>(pf_len - first), POSIX_FADV_WILLNEED);
           }
         }
       }
     }
+    rollback.armed = false;
   }
-  ::close(fd);
 }
 
 void MappedFile::close() {
-  if (data_) {
+  if (prefetch_claimed_ > 0) {
+    const uint64_t drop = prefetch_claimed_;
+    prefetch_claimed_ = 0;
     uint64_t prev = g_prefetch_claimed.load(std::memory_order_relaxed);
     while (prev > 0) {
-      const uint64_t next = (prev > size_) ? (prev - size_) : 0;
+      const uint64_t next = (prev > drop) ? (prev - drop) : 0;
       if (g_prefetch_claimed.compare_exchange_weak(prev, next, std::memory_order_relaxed)) break;
     }
+  }
+  if (data_) {
     ::munmap(const_cast<uint8_t*>(data_), size_);
   }
   data_ = nullptr;
@@ -156,7 +175,12 @@ void MappedFile::close() {
 MappedFile::~MappedFile() { close(); }
 void MappedFile::drop_cache(bool whole_file) const {
   if (!data_ || size_ == 0) return;
-  if (whole_file || keep_ranges_.empty()) {
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  if (!whole_file) {
+    std::lock_guard<std::mutex> lk(keep_mu_);
+    ranges = keep_ranges_;
+  }
+  if (whole_file || ranges.empty()) {
     ::madvise(const_cast<uint8_t*>(data_), size_, MADV_DONTNEED);
     if (!whole_file) return;
     const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -165,7 +189,6 @@ void MappedFile::drop_cache(bool whole_file) const {
     ::close(fd);
     return;
   }
-  auto ranges = keep_ranges_;
   std::sort(ranges.begin(), ranges.end());
   uint64_t cur = 0;
   for (const auto& [b, e] : ranges) {
@@ -177,23 +200,31 @@ void MappedFile::drop_cache(bool whole_file) const {
 void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   if (!data_ || offset >= size_ || length == 0) return;
   constexpr uint64_t kPage = 4096;
+  const uint64_t clamped_len = std::min(length, size_ - offset);
+  const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = std::min(size_, (offset + length + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
-    keep_ranges_.emplace_back(b, e);
+    {
+      std::lock_guard<std::mutex> lk(keep_mu_);
+      keep_ranges_.emplace_back(b, e);
+    }
     ::madvise(const_cast<uint8_t*>(data_ + b), e - b, MADV_WILLNEED);
   }
 }
 MappedFile::MappedFile(MappedFile&& o) noexcept { *this = std::move(o); }
 MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
   if (this != &o) {
+    std::scoped_lock lk(keep_mu_, o.keep_mu_);
     close();
     data_ = o.data_;
     size_ = o.size_;
+    prefetch_claimed_ = o.prefetch_claimed_;
     path_ = std::move(o.path_);
     keep_ranges_ = std::move(o.keep_ranges_);
     o.data_ = nullptr;
     o.size_ = 0;
+    o.prefetch_claimed_ = 0;
   }
   return *this;
 }
@@ -234,14 +265,15 @@ DirectFile& DirectFile::operator=(DirectFile&& o) noexcept {
 uint64_t DirectFile::read(uint64_t off, uint64_t len, void* buf) const {
   uint64_t done = 0;
   while (done < len) {
-    const uint64_t want = len - done;
+    const uint64_t want = std::min<uint64_t>(len - done, 1ull << 30);
     const ssize_t r = ::pread(static_cast<int>(fd_), static_cast<uint8_t*>(buf) + done, want, static_cast<off_t>(off + done));
     if (r < 0) {
       if (errno == EINTR) continue;
       fail("direct read of {} bytes at {} failed (errno {})", len, off, errno);
     }
+    if (r == 0) break;  // EOF
     done += static_cast<uint64_t>(r);
-    if (static_cast<uint64_t>(r) < want) break;  // short read = end of file (the next offset would be unaligned)
+    if ((done % align()) != 0) break;  // short read at EOF (next offset would be unaligned for O_DIRECT)
   }
   return done;
 }
@@ -568,6 +600,7 @@ StorageInfo storage_for(const fs::path& p) {
 
 // ---- threads / OS ------------------------------------------------------------------------------
 bool pin_current_thread(const LogicalCpu& cpu) {
+  if (cpu.id < 0 || cpu.id >= CPU_SETSIZE) return false;
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu.id, &set);
@@ -611,14 +644,23 @@ fs::path cache_dir() {
   std::error_code ec;
   fs::path base = fs::temp_directory_path(ec);
   if (ec || base.empty()) base = "/tmp";
-  const uid_t uid = ::getuid();
+  const uid_t uid = ::geteuid();
   const fs::path p = base / ("voltaxceed-" + std::to_string(static_cast<unsigned long>(uid)));
   (void)::mkdir(p.c_str(), 0700);
   struct stat st {};
   if (::lstat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode) && !S_ISLNK(st.st_mode) && st.st_uid == uid) {
     (void)::chmod(p.c_str(), 0700);
+    return p;
   }
-  return p;
+  static std::mutex fallback_mu;
+  static fs::path fallback_dir;
+  std::lock_guard<std::mutex> lk(fallback_mu);
+  if (fallback_dir.empty()) {
+    std::string tmpl = (base / ("voltaxceed-" + std::to_string(static_cast<unsigned long>(uid)) + "-XXXXXX")).string();
+    if (char* created = ::mkdtemp(tmpl.data())) fallback_dir = fs::path(created);
+    else fail("cannot create private cache directory under {}", base.string());
+  }
+  return fallback_dir;
 }
 
 }  // namespace vx::platform

@@ -93,6 +93,7 @@ class Api {
   // The prompt a chat body renders to (tests, vx chat --show-prompt).
   std::string render_chat(const std::string& body) const;
   const std::string& model_id() const;
+  bool sleeping() const;
 
  private:
   struct Impl;

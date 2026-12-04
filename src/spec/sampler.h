@@ -6,6 +6,7 @@
 // Probabilities are doubles summed in token-id order, so the same logits and state give the same bits on every run.
 // Temperature 0 is greedy: the distribution is a point mass on the argmax of the masked, penalised logits (ties: the
 // lower token id, as the GPU argmax).
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>

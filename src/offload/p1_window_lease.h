@@ -1,6 +1,7 @@
 #pragma once
 // Conservative P1 replacement set: Ready VRAM table entries after victim selection.
 // Newly landed entries are excluded until the next leased window. S3 only; tier P1 is rejected.
+#include <cstddef>
 #include <stdexcept>
 #include <vector>
 #include "offload/market_dyn.h"

@@ -120,7 +120,7 @@
       for (int l = 0; l < NL; ++l) want[static_cast<size_t>(cls_of_layer[l])] += sc->expected_landings(l);
     // grade 2: the most valuable experts outside VRAM (in RAM) that beat their class's rent by a margin (hysteresis)
     std::vector<std::pair<double, size_t>> g2c;
-    const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::min(sc->g2_budget(), gpu::kMaxG2);
+    const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::clamp(sc->g2_budget(), 0, gpu::kMaxG2);
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
     if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight) {  // single mode: also the margin when the budget is 0
@@ -177,8 +177,8 @@
       }
       for (const auto& g : g2c) want[static_cast<size_t>(cls_of_layer[g.second / E])] += 1;
     }
-    if (allow_land)
-      for (int c = 0; c < ncls; ++c) want[c] = std::min(gpu::kMaxVic, want[c] + cfg.victims_extra);
+    for (int c = 0; c < ncls; ++c)
+      want[c] = std::min(gpu::kMaxVic, allow_land ? (want[c] + cfg.victims_extra) : want[c]);
     if (tier_fill_only)
       for (int c = 0; c < ncls; ++c) want[c] = std::min(want[c], free_c[static_cast<size_t>(c)]);
     if (fixed) std::fill(want.begin(), want.end(), 0);  // fixed placement for the per-path checks and reproducible mode
@@ -273,6 +273,7 @@
     std::fill(want_given.begin(), want_given.end(), 0);
     for (const Victim& v : vic) {
       const int c = v.cls;
+      if (want_given[static_cast<size_t>(c)] >= gpu::kMaxVic) continue;
       const int i = want_given[static_cast<size_t>(c)]++;
       ctl->vic_ptr[c][i] = v.ptr;
       ctl->vic_slot[c][i] = v.slot;
@@ -544,12 +545,26 @@
     }
   }
 
-  void flush_deferred() {
-    wait_async_after();
-    if (pre.live && std::uncaught_exceptions() > 0) {
-      pre_cancel_window();
-      if (pre.live) pre_wait();
+  void quiesce_for_unload() noexcept {
+    try { (void)pre_quiesce_capture(); } catch (...) {}
+    if (pre.live) {
+      try { pre_cancel_window(); } catch (...) {}
+      pre.live = false;
+      pre_cancelled = false;
+      close_cpu_window();
+      try { release_p1_after_sync(); } catch (...) {}
+      if (drain_owner) {
+        try { drain_owner->abort_unlaunched_sources(); } catch (...) {}
+      }
     }
+    try { flush_deferred_body(); } catch (...) {}
+  }
+  void flush_deferred() {
+    if (std::uncaught_exceptions() > 0) {
+      quiesce_for_unload();
+      return;
+    }
+    wait_async_after();
     if (pre.live) fail("s3: flush_deferred while the pre-launched window {} waits for its join", pre.epoch);
     flush_deferred_body();
   }
@@ -636,8 +651,16 @@
           acc.pre_refill_us += (t2 - t1) * 1e6;
         }
       } catch (...) {
-        std::lock_guard<std::mutex> lk(pre.mu);
-        if (!pre.err) pre.err = std::current_exception();
+        bool cancel_queued_before = false;
+        {
+          std::lock_guard<std::mutex> lk(pre.mu);
+          if (!pre.err) pre.err = std::current_exception();
+          if (do_after && pre.q_before) {
+            pre.q_before = false;
+            cancel_queued_before = true;
+          }
+        }
+        if (cancel_queued_before) pre.done.store(true, std::memory_order_release);
       }
       if (do_after) pre.after_done.store(true, std::memory_order_release);
       if (do_before) pre.done.store(true, std::memory_order_release);
@@ -663,9 +686,9 @@
     pre.cv.notify_all();
     pre.async_after = true;
   }
-  void wait_async_after() const {
+  std::exception_ptr wait_async_after_nothrow() const noexcept {
     auto* self = const_cast<Impl*>(this);
-    if (!self->pre.async_after) return;
+    if (!self->pre.async_after) return nullptr;
     while (!self->pre.after_done.load(std::memory_order_acquire)) std::this_thread::yield();
     self->pre.async_after = false;
     std::exception_ptr err;
@@ -674,7 +697,10 @@
       err = self->pre.err;
       self->pre.err = nullptr;
     }
-    if (err) std::rethrow_exception(err);
+    return err;
+  }
+  void wait_async_after() const {
+    if (std::exception_ptr err = wait_async_after_nothrow()) std::rethrow_exception(err);
   }
   void pre_begin(uint32_t epoch) { pre_begin_impl(epoch, false, 0, 0); }
   bool pre_after_on() const { return cfg.pre_launch == 3 && pre_launch_on(); }
@@ -697,7 +723,7 @@
       pre.live = true;
       return;
     }
-    if (has_after) wait_async_after();
+    wait_async_after();
     if (!pre.thr.joinable()) pre.thr = std::thread([this] { pre_loop(); });
     pre.need.store(false, std::memory_order_relaxed);
     pre.done.store(false, std::memory_order_relaxed);
@@ -717,30 +743,34 @@
     pre.cv.notify_all();
     pre.live = true;
   }
-  void pre_wait() {  // owner: end the helper's refill wait (woken at once) and wait for the job
-    wait_async_after();
+  std::exception_ptr pre_wait_nothrow() noexcept {  // owner: end the helper's refill wait and wait for both after & before
     {
       std::lock_guard<std::mutex> lk(pre.mu);
       pre.need.store(true, std::memory_order_release);
     }
     pre.cv.notify_all();
+    std::exception_ptr first_err = wait_async_after_nothrow();
     while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
     pre.live = false;
+    std::exception_ptr second_err;
+    {
+      std::lock_guard<std::mutex> lk(pre.mu);
+      second_err = pre.err;
+      pre.err = nullptr;
+    }
+    return first_err ? first_err : second_err;
+  }
+  void pre_wait() {
+    if (std::exception_ptr err = pre_wait_nothrow()) std::rethrow_exception(err);
   }
   void pre_join(uint32_t epoch) {
     if (!pre.live) fail("s3: pre_join without pre_begin");
     const double t0 = st_now_s();
     const bool late = !pre.after_done.load(std::memory_order_acquire) || !pre.done.load(std::memory_order_acquire);
-    pre_wait();
+    std::exception_ptr err = pre_wait_nothrow();
     acc.pre_join_us += (st_now_s() - t0) * 1e6;
     ++acc.pre_jobs;
     acc.pre_late += late ? 1 : 0;
-    std::exception_ptr err;
-    {
-      std::lock_guard<std::mutex> lk(pre.mu);
-      err = pre.err;
-      pre.err = nullptr;
-    }
     if (err) std::rethrow_exception(err);
     if (pre.epoch != epoch) fail("s3: the pre-launched window {} joined as window {}", pre.epoch, epoch);
     if (vx_s7_opt_on()) {
@@ -751,10 +781,19 @@
       }
     }
   }
-  void pre_stop() {
+  void pre_stop() noexcept {
     if (!pre.thr.joinable()) return;
-    wait_async_after();
-    if (pre.live) pre_wait();
+    if (pre.live) {
+      if (std::exception_ptr err = pre_wait_nothrow()) {
+        try { std::rethrow_exception(err); }
+        catch (const std::exception& e) { std::fprintf(stderr, "s3: pre_stop absorbed async error: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "s3: pre_stop absorbed unknown async error\n"); }
+      }
+    } else if (std::exception_ptr err = wait_async_after_nothrow()) {
+      try { std::rethrow_exception(err); }
+      catch (const std::exception& e) { std::fprintf(stderr, "s3: pre_stop absorbed async_after error: %s\n", e.what()); }
+      catch (...) { std::fprintf(stderr, "s3: pre_stop absorbed unknown async_after error\n"); }
+    }
     {
       std::lock_guard<std::mutex> lk(pre.mu);
       pre.stop = true;
@@ -1348,20 +1387,26 @@
       if (std::atomic_ref<uint32_t>(const_cast<uint32_t&>(r.ready)).load(std::memory_order_acquire) != 1) continue;
       const auto t = r.token;
       if (!drain_owner->close_after_sync(t)) {
-        const View hv{sh_host, lay};
-        const auto* h = hv.hdr(static_cast<int>(t.area));
-        const uint64_t cl = std::atomic_ref<uint64_t>(*hv.claim(static_cast<int>(t.area))).load(std::memory_order_acquire);
-        const uint64_t fn = std::atomic_ref<uint64_t>(*hv.fin(static_cast<int>(t.area))).load(std::memory_order_acquire);
         const auto poll = drain_owner->poll(t);
         const auto ld32 = [](const uint32_t& value) { return std::atomic_ref<uint32_t>(const_cast<uint32_t&>(value)).load(std::memory_order_acquire); };
         const auto ld64 = [](const uint64_t& value) { return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(value)).load(std::memory_order_acquire); };
-        fail("s3: stale CPU publication during stopped-GPU close: record[l={},engine={},owner={},epoch={},gl={},pub={},area={},gen={},units={}] "
-             "receipt[ready={},close={},cached_gen={},claimed={},retired={},finished={},fault={},publisher_fault={},poll={}] "
-             "area[pub={},epoch={},layer={},gen={},units={},close={},claim_pub={},claim_low={},fin_pub={},fin_low={}]",
-             l, t.id.engine, t.id.owner_generation, t.id.epoch, t.id.global_layer, t.id.publication, t.area, t.id.area_generation, t.expected_units,
-             ld32(r.ready), ld32(r.close_request), ld64(r.completed_generation), ld32(r.claimed), ld32(r.retired), ld32(r.finished), ld32(r.fault), ld32(r.publisher_fault), static_cast<uint32_t>(poll.state),
-             ld32(h->prog), h->epoch, h->layer, h->area_generation, h->n_units, ld32(h->close_request),
-             static_cast<uint32_t>(cl >> 32), static_cast<uint32_t>(cl), static_cast<uint32_t>(fn >> 32), static_cast<uint32_t>(fn));
+        if (t.area < static_cast<uint32_t>(kAreas)) {
+          const View hv{sh_host, lay};
+          const auto* h = hv.hdr(static_cast<int>(t.area));
+          const uint64_t cl = std::atomic_ref<uint64_t>(*hv.claim(static_cast<int>(t.area))).load(std::memory_order_acquire);
+          const uint64_t fn = std::atomic_ref<uint64_t>(*hv.fin(static_cast<int>(t.area))).load(std::memory_order_acquire);
+          fail("s3: stale CPU publication during stopped-GPU close: record[l={},engine={},owner={},epoch={},gl={},pub={},area={},gen={},units={}] "
+               "receipt[ready={},close={},cached_gen={},claimed={},retired={},finished={},fault={},publisher_fault={},poll={}] "
+               "area[pub={},epoch={},layer={},gen={},units={},close={},claim_pub={},claim_low={},fin_pub={},fin_low={}]",
+               l, t.id.engine, t.id.owner_generation, t.id.epoch, t.id.global_layer, t.id.publication, t.area, t.id.area_generation, t.expected_units,
+               ld32(r.ready), ld32(r.close_request), ld64(r.completed_generation), ld32(r.claimed), ld32(r.retired), ld32(r.finished), ld32(r.fault), ld32(r.publisher_fault), static_cast<uint32_t>(poll.state),
+               ld32(h->prog), h->epoch, h->layer, h->area_generation, h->n_units, ld32(h->close_request),
+               static_cast<uint32_t>(cl >> 32), static_cast<uint32_t>(cl), static_cast<uint32_t>(fn >> 32), static_cast<uint32_t>(fn));
+        }
+        fail("s3: stale CPU publication during stopped-GPU close (invalid area {} >= {}): record[l={},engine={},owner={},epoch={},gl={},pub={},gen={},units={}] "
+             "receipt[ready={},close={},cached_gen={},claimed={},retired={},finished={},fault={},publisher_fault={},poll={}]",
+             t.area, kAreas, l, t.id.engine, t.id.owner_generation, t.id.epoch, t.id.global_layer, t.id.publication, t.id.area_generation, t.expected_units,
+             ld32(r.ready), ld32(r.close_request), ld64(r.completed_generation), ld32(r.claimed), ld32(r.retired), ld32(r.finished), ld32(r.fault), ld32(r.publisher_fault), static_cast<uint32_t>(poll.state));
       }
       tokens.push_back(t);
     }
@@ -1714,8 +1759,19 @@ MoeStage::Placement MoeStage::placement() const {
   return p;
 }
 void MoeStage::hold(bool on) {
-  impl_->wait_async_after();
+  impl_->pre_quiesce();
+  const int prev = impl_->held;
   impl_->held = std::max(0, impl_->held + (on ? 1 : -1));
+  if (prev == 0 && impl_->held > 0 && impl_->pre.live && !impl_->pre_cancelled) {
+    impl_->pre_cancel_window();
+    if (impl_->pre_cancelled) {
+      if (impl_->mk) impl_->mk->take_pending_patches();
+      impl_->upload_full_table();
+      impl_->release_p1_after_sync();
+      if (impl_->drain_owner) impl_->drain_owner->abort_unlaunched_sources();
+      impl_->pre_redo_window();
+    }
+  }
 }
 bool MoeStage::ws_lend_enabled() const { return impl_->cfg.ws_lend; }
 void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints) {
@@ -1723,21 +1779,15 @@ void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, con
   impl_->ws_lend(regions, hints);
 }
 void MoeStage::ws_reclaim() {
-  impl_->wait_async_after();
   impl_->ws_reclaim();
 }
 void MoeStage::ws_uncarve() {
-  impl_->wait_async_after();
   impl_->ws_uncarve();
 }
 void MoeStage::window_tail(cudaStream_t st, const void* hdr) { impl_->window_tail(st, hdr); }
 void MoeStage::window_end(cudaStream_t st) { impl_->window_end(st); }
 void MoeStage::before_launch(uint32_t epoch, int rows) {
   impl_->wait_async_after();
-  if (impl_->all_vram_static_fast()) {
-    impl_->acc.cells += static_cast<uint64_t>(std::max(0, rows)) * static_cast<uint64_t>(impl_->NL * impl_->NU);
-    return;
-  }
   if (impl_->pre.live && Impl::vx_s7_opt_on()) {
     impl_->pre_join(epoch);
     if (impl_->sc && rows > 0) {
@@ -1746,11 +1796,16 @@ void MoeStage::before_launch(uint32_t epoch, int rows) {
     }
     return;
   }
+  if (impl_->all_vram_static_fast()) {
+    impl_->acc.cells += static_cast<uint64_t>(std::max(0, rows)) * static_cast<uint64_t>(impl_->NL * impl_->NU);
+    return;
+  }
   if (impl_->sc && rows > 0) impl_->sc->set_rows(rows);  // split_model: the window's row bucket (no-op when off)
   impl_->before_launch(epoch);
 }
 void MoeStage::after_sync(uint32_t epoch, double window_us) { impl_->after_sync(epoch, window_us); }
 void MoeStage::flush_deferred() { impl_->flush_deferred(); }
+void MoeStage::quiesce_for_unload() noexcept { impl_->quiesce_for_unload(); }
 bool MoeStage::pre_launch() const { return impl_->pre_launch_on(); }
 void MoeStage::pre_begin(uint32_t epoch) {
   impl_->pre_begin(epoch);
@@ -1779,14 +1834,15 @@ exec::LayerDrainIdentity MoeStage::layer_drain_identity() const {
   return impl_->drain_owner ? impl_->drain_owner->identity() : exec::LayerDrainIdentity{};
 }
 exec::DrainState MoeStage::poll_side() const {
-  impl_->wait_async_after();
+  impl_->pre_quiesce();
   const cudaError_t result = cudaStreamQuery(impl_->side);
   if (result == cudaErrorNotReady) return exec::DrainState::Pending;
   VX_CK(result);
-  if (impl_->refill) {
-    const cudaError_t refill_result = cudaStreamQuery(impl_->refill);
-    if (refill_result == cudaErrorNotReady) return exec::DrainState::Pending;
-    VX_CK(refill_result);
+  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
+    if (!st) continue;
+    const cudaError_t q = cudaStreamQuery(st);
+    if (q == cudaErrorNotReady) return exec::DrainState::Pending;
+    VX_CK(q);
   }
   if (!impl_->wb_q.empty()) {  // s3:excl write-backs end here too (the tier's drain snapshot counts them)
     impl_->poll_writeback(false);
@@ -1834,11 +1890,11 @@ std::string MoeStage::load_report() const {
   return s;
 }
 std::string MoeStage::status() const {
-  impl_->wait_async_after();
+  impl_->pre_quiesce();
   return impl_->status();
 }
 StageReport MoeStage::report() const {
-  impl_->wait_async_after();
+  impl_->pre_quiesce();
   StageReport r = impl_->acc;
   r.a6_lean_captured = impl_->a6_lean_captured;
   r.a6_generic_captured = impl_->a6_generic_captured;
@@ -1885,7 +1941,10 @@ SsdRegime MoeStage::regime() const {
   r.expert_gb = static_cast<double>(s.prepared_total_experts) / 1e9;
   r.vram_gb = static_cast<double>(s.vram_expert_bytes) / 1e9;
   r.l2_gb = r.tier ? static_cast<double>(s.cfg.tier->l2_bytes() + s.cfg.tier->os_standby_l2_bytes()) / 1e9 : 0.0;
-  r.ram_gb = static_cast<double>(s.ram_expert_bytes) / 1e9 + r.l2_gb;  // with a tier: its L1 arena + L2 cache
+  // Note: s.ram_expert_bytes (from ExpertTier::ram_bytes()) already includes explicit unpinned l2_bytes();
+  // add only os_standby_l2_bytes() here so explicit L2 is never double-counted.
+  const uint64_t os_l2_bytes = r.tier ? s.cfg.tier->os_standby_l2_bytes() : 0ull;
+  r.ram_gb = static_cast<double>(s.ram_expert_bytes + os_l2_bytes) / 1e9;
   // Without exclusive VRAM/RAM partitioning, VRAM residents duplicate RAM residents so unique capacity equals RAM alone
   const double unique = !r.tier ? r.expert_gb : r.excl ? r.vram_gb + r.ram_gb - static_cast<double>(s.excl_seed_bytes) / 1e9 : r.ram_gb;
   r.unique_gb = std::min(r.expert_gb, unique);

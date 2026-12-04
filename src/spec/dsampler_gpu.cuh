@@ -404,6 +404,8 @@ __global__ void __launch_bounds__(kBlock) chi_kernel(Params p, int ndraw, const 
 
 std::vector<int32_t> dsampler_chi_tokens(const DsChiArgs& a) {
   using namespace dsg;
+  if (a.draws < 0 || a.draws > kMaxCand) fail("dsampler: draws {} out of [0, {}]", a.draws, kMaxCand);
+  if (a.det.size() > static_cast<size_t>(kMaxCand)) fail("dsampler: det size {} > {}", a.det.size(), kMaxCand);
   const int V = static_cast<int>(a.target.size());
   Params p;
   p.temperature = a.temperature, p.top_k = a.top_k, p.top_p = a.top_p, p.min_p = a.min_p, p.q_min_p = a.q_min_p;
@@ -552,7 +554,15 @@ int dsampler_gpu_check(const DsCheckArgs& a) {
     std::printf("  times (vocabulary %d, median of %d): build = ds_build over R rows; walk = one request, chain of R-1 deterministic candidates (argmax, all accepted)\n",
                 V, a.reps);
     std::printf("  | sampler | R | build us | walk us | host reads (VerifyOut) | full logits rows |\n|---|---|---|---|---|---|\n");
-    cudaEvent_t e0, e1, e2;
+    cudaEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
+    struct EvGuard {
+      cudaEvent_t &a, &b, &c;
+      ~EvGuard() {
+        if (a) cudaEventDestroy(a);
+        if (b) cudaEventDestroy(b);
+        if (c) cudaEventDestroy(c);
+      }
+    } ev_guard{e0, e1, e2};
     VX_CK(cudaEventCreate(&e0));
     VX_CK(cudaEventCreate(&e1));
     VX_CK(cudaEventCreate(&e2));
@@ -628,9 +638,6 @@ int dsampler_gpu_check(const DsCheckArgs& a) {
         std::printf("  | %s | %d | %.1f | %.1f | %zu B | %.1f MB |\n", cf.name, R, median(tb), median(tw), sizeof(DeviceWalkOut),
                     static_cast<double>(R) * V * 4 / 1e6);
       }
-    cudaEventDestroy(e0);
-    cudaEventDestroy(e1);
-    cudaEventDestroy(e2);
   }
   std::printf("device sampler GPU check: %s (%d failing part%s)\n", fails ? "FAILED" : "all passed", fails, fails == 1 ? "" : "s");
   return fails;

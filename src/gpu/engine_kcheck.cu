@@ -111,12 +111,12 @@ void launch_gemv(int type, const vx::kern::GemvArgs& a, cudaStream_t s) {
 }
 
 void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                           const vx::kern::Dims& d, float* h, int cells, cudaStream_t s) {
+                           const vx::kern::Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr) {
   using namespace vx::kern;
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
-    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s);
+    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
   if (vx::kern::lane::is_lane(type)) {
-    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s);
+    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
     type = vx::kern::lane::base(type);
   }
   if (d.H / 32 % 16) {
@@ -411,8 +411,8 @@ void fill_tc2_16816_test_superblock(int fmt, uint8_t* blk, std::mt19937& rng) {
   } else if (fmt == T_NVFP4) {
     for (int b8 = 0; b8 < 8; ++b8) {
       uint8_t* p = blk + 18 * b8;
-      p[0] = static_cast<uint8_t>(0x28u + (u32() & 0x0fu) | ((u32() & 1u) ? 0x80u : 0u));
-      p[1] = static_cast<uint8_t>(0x28u + (u32() & 0x0fu) | ((u32() & 1u) ? 0x80u : 0u));
+      p[0] = static_cast<uint8_t>((0x28u + (u32() & 0x0fu)) | ((u32() & 1u) ? 0x80u : 0u));
+      p[1] = static_cast<uint8_t>((0x28u + (u32() & 0x0fu)) | ((u32() & 1u) ? 0x80u : 0u));
       for (int i = 0; i < 16; i += 4) {
         const uint32_t w = u32();
         std::memcpy(p + 2 + i, &w, 4);
@@ -1857,9 +1857,10 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       // Opt 1-B: IMMA.16832 INT8 Tensor Core vs DP4A on 16x8x32 multi-token tile loop
       if (cc_maj2 * 10 + cc_min2 >= 80) {
         int32_t *d_ia = nullptr, *d_ib = nullptr, *d_id = nullptr;
+        const size_t id_elems = static_cast<size_t>(std::max(1024, 16 * n_sms));
         VX_CK(cudaMalloc(&d_ia, 8192 * sizeof(int32_t)));
         VX_CK(cudaMalloc(&d_ib, 2048 * sizeof(int32_t)));
-        VX_CK(cudaMalloc(&d_id, 1024 * sizeof(int32_t)));
+        VX_CK(cudaMalloc(&d_id, id_elems * sizeof(int32_t)));
         VX_CK(cudaMemset(d_ia, 1, 8192 * sizeof(int32_t)));
         VX_CK(cudaMemset(d_ib, 1, 2048 * sizeof(int32_t)));
         const int blocks_imma = 2 * n_sms, k_iters = 160;
@@ -1876,8 +1877,9 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       {
         uint8_t* d_mxf4_w = nullptr;
         uint32_t* d_mxf4_o = nullptr;
+        const size_t mxf4_o_elems = static_cast<size_t>(std::max(256, 2 * n_sms));
         VX_CK(cudaMalloc(&d_mxf4_w, 8192 * 17));
-        VX_CK(cudaMalloc(&d_mxf4_o, 256 * sizeof(uint32_t)));
+        VX_CK(cudaMalloc(&d_mxf4_o, mxf4_o_elems * sizeof(uint32_t)));
         VX_CK(cudaMemset(d_mxf4_w, 0x25, 8192 * 17));
         const int n_blk_dec = 2560 * 2560 / 32;
         auto [us_dec_before, us_dec_after] = bench_ab(
@@ -2676,7 +2678,7 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
           }
         }
       }
-      const double rel_e2e = std::sqrt(num / std::max(den, 1e-30));
+      const double rel_1limb = std::sqrt(num / std::max(den, 1e-30));
 
       // Prepare grouped expert pointers/activations for this format's d_blobs (hc3::launch skips prep when !serves_ok).
       const int64_t nx_hc = static_cast<int64_t>(R_hc) * d_hc.H;
@@ -2783,10 +2785,10 @@ int kernel_check(const gguf::ModelFiles& mf, const model::ModelBinding& mb, int 
       }
       const double rel_2limb = std::sqrt(num2l / std::max(den, 1e-30));
       const bool serves_req = (gu_t == T_Q8_0) ? hc3::q8_on() : (gu_t == T_MXFP4 || gu_t == T_NVFP4) ? hc3::nvfp4_on() : hc3::iq4_q4k_on();
-      const bool ok_hc = (!serves_req || serves_ok) && sent_ok && rel_e2e < 2.0e-2 && rel_2limb < 5e-4 && rel_imma < 1e-5;
+      const bool ok_hc = (!serves_req || serves_ok) && sent_ok && rel_1limb < 2.0e-2 && rel_2limb < 5e-4 && rel_imma < 1e-5;
       ck.line(ok_hc, std::format("hc3-v4  {:6}+{:6} (R={} cells={} entries={}): 1L vs fp32 {:.2e}, 2L vs fp32 {:.2e}, imma16832 {:.2e}, sentinel {}",
                                  ggml_type_name(static_cast<uint32_t>(gu_t)), ggml_type_name(static_cast<uint32_t>(dn_t)),
-                                 R_hc, cells_hc, n_ent, rel_e2e, rel_2limb, rel_imma, sent_ok ? "ok" : "FAIL"));
+                                 R_hc, cells_hc, n_ent, rel_1limb, rel_2limb, rel_imma, sent_ok ? "ok" : "FAIL"));
       cudaFree(d_blobs);
     }
     for (void* ptr : hc_allocs) cudaFree(ptr);

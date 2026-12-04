@@ -269,10 +269,14 @@ class chat_template {
                     inputs.add_generation_prompt = false;
                     full = apply(inputs);
                 }
-                auto eos_pos_last = full.rfind(eos_token_);
-                if (eos_pos_last == prefix.size() - eos_token_.size() ||
-                      (full[full.size() - 1] == '\n' && (eos_pos_last == full.size() - eos_token_.size() - 1))) {
-                    full = full.substr(0, eos_pos_last);
+                if (!eos_token_.empty()) {
+                    auto eos_pos_last = full.rfind(eos_token_);
+                    if (eos_pos_last != std::string::npos &&
+                        ((full.size() >= eos_token_.size() && eos_pos_last == full.size() - eos_token_.size()) ||
+                         (!full.empty() && full.back() == '\n' && full.size() >= eos_token_.size() + 1 &&
+                          eos_pos_last == full.size() - eos_token_.size() - 1))) {
+                        full = full.substr(0, eos_pos_last);
+                    }
                 }
                 size_t common_prefix_length = 0;
                 for (size_t i = 0; i < prefix.size() && i < full.size(); ++i) {
@@ -409,7 +413,7 @@ class chat_template {
                 }
                 std::string role = message.at("role");
 
-                if (message.contains("tool_calls")) {
+                if (message.contains("tool_calls") && !message.at("tool_calls").is_null()) {
                     if (polyfill_object_arguments || polyfill_tool_calls) {
                         for (auto & tool_call : message.at("tool_calls")) {
                             if (tool_call["type"] == "function") {
@@ -446,7 +450,7 @@ class chat_template {
                         };
                         if (message.contains("content")) {
                             auto content = message.at("content");
-                            if (!content.is_null() && !content.empty()) {
+                            if (!content.is_null() && !(content.is_string() ? content.get<std::string>().empty() : content.empty())) {
                                 obj["content"] = content;
                             }
                         }
@@ -505,12 +509,46 @@ class chat_template {
             context->set("strftime_now", Value::callable([now](const std::shared_ptr<minja::Context> &, minja::ArgumentsValue & args) {
                 args.expectArgs("strftime_now", {1, 1}, {0, 0});
                 auto format = args.args[0].get<std::string>();
+                static constexpr size_t kMaxStrftimeFmt = 1024u;
+                static constexpr size_t kMaxStrftimeOut = 8192u;
+                if (format.size() > kMaxStrftimeFmt) {
+                    throw std::runtime_error("strftime_now format string exceeds maximum allowed length");
+                }
+                static const char kAllowedSpecs[] = "aAbBcCdDeFgGhHIjmMnprRStTuUVwWxXyYzZ%";
+                for (size_t i = 0; i < format.size(); ++i) {
+                    if (format[i] == '%') {
+                        if (i + 1 >= format.size()) {
+                            throw std::runtime_error("Invalid strftime_now format: trailing '%'");
+                        }
+                        const char sp = format[++i];
+                        bool ok = false;
+                        for (const char* p = kAllowedSpecs; *p; ++p) {
+                            if (*p == sp) { ok = true; break; }
+                        }
+                        if (!ok) {
+                            throw std::runtime_error(std::string("Unsupported strftime_now format specifier: %") + sp);
+                        }
+                    }
+                }
 
                 auto time = std::chrono::system_clock::to_time_t(now);
-                auto local_time = *std::localtime(&time);
+                std::tm local_time{};
+#if defined(_WIN32)
+                if (localtime_s(&local_time, &time) != 0) {
+                    throw std::runtime_error("strftime_now failed to convert local time");
+                }
+#else
+                if (!localtime_r(&time, &local_time)) {
+                    throw std::runtime_error("strftime_now failed to convert local time");
+                }
+#endif
                 std::ostringstream ss;
                 ss << std::put_time(&local_time, format.c_str());
-                return ss.str();
+                std::string out = ss.str();
+                if (out.size() > kMaxStrftimeOut) {
+                    throw std::runtime_error("strftime_now output exceeds maximum allowed length");
+                }
+                return out;
             }));
         }
         if (!inputs.tools.is_null()) {

@@ -1,5 +1,6 @@
 #pragma once
 // One caller adapter for the original gold-prefix TF set. No proposal generation or new target definition.
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>

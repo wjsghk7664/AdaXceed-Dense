@@ -1,5 +1,6 @@
 #include "serve/sha256.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <fstream>
@@ -84,6 +85,29 @@ std::string sha256_file(const std::filesystem::path& f) {
   while (in) {
     in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
     s.update(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(in.gcount()));
+  }
+  if (in.bad()) return "";
+  return s.hex();
+}
+
+std::string sha256_file_range(const std::filesystem::path& f, uint64_t offset, uint64_t nbytes) {
+  std::error_code ec;
+  const uint64_t fsz = std::filesystem::file_size(f, ec);
+  if (ec || offset > fsz || nbytes > fsz - offset) return "";
+  std::ifstream in(f, std::ios::binary);
+  if (!in) return "";
+  in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+  if (!in) return "";
+  Sha s;
+  std::vector<char> buf(1 << 20);
+  uint64_t rem = nbytes;
+  while (rem > 0) {
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(rem, buf.size()));
+    in.read(buf.data(), static_cast<std::streamsize>(want));
+    const size_t got = static_cast<size_t>(in.gcount());
+    if (got == 0 || in.bad()) return "";
+    s.update(reinterpret_cast<const uint8_t*>(buf.data()), got);
+    rem -= got;
   }
   return s.hex();
 }

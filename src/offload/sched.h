@@ -20,7 +20,9 @@
 // minimising max(T_cpu(k), T_link(m - k) + T_gpu) + prices (pull_async: max(T_cpu, T_link, T_gpu)), with T_cpu taking the DRAM bandwidth the DMA uses
 // (FreeToken's B_H - B_P term). Policies for comparison: FreeToken q* (m x B_P / B_H to the link, at least one fetched),
 // all-CPU, all-link (S1).
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -148,13 +150,19 @@ class Scheduler {
   void set_rows(int rows);
   int g2_budget() const { return g2_; }
   // the moving market's rent (us of critical path per VRAM byte and window): what a prefetched blob's slot costs
-  void set_rent(double us_per_byte) { rent_us_per_B_ = us_per_byte; }
+  void set_rent(double us_per_byte) {
+    rent_us_per_B_ = (std::isfinite(us_per_byte) && us_per_byte >= 0.0) ? std::min(us_per_byte, 1e9) : 0.0;
+  }
   // Next window's pricing mode (one request on one S3 engine = single) and the highest-value refill left out by the
   // g2 budget: excess value per byte above class rent x hysteresis (us of critical path per window and byte; 0 = none).
   void set_mode(bool single) { single_ = single; }
-  void set_refill_margin(double us_per_byte) { refill_margin_ = us_per_byte; }
+  void set_refill_margin(double us_per_byte) {
+    refill_margin_ = (std::isfinite(us_per_byte) && us_per_byte >= 0.0) ? std::min(us_per_byte, 1e9) : 0.0;
+  }
   // Measured CPU lane finisher sum time per item (us, EWMA), included in L0 when tcpu_model is enabled (0 = unmeasured).
-  void set_cpu_sum_us(double us) { cpu_sum_us_ = us; }
+  void set_cpu_sum_us(double us) {
+    cpu_sum_us_ = (std::isfinite(us) && us >= 0.0) ? std::min(us, 1e6) : 0.0;
+  }
   double cpu_l0_us() const { return cfg_.tcpu_model ? (cfg_.tcpu_l0_us >= 0 ? cfg_.tcpu_l0_us : 15.0 + cpu_sum_us_) : 5.0; }
   // Chunk duration used by T_cpu round modeling for layer l (uses fixed c1 override when configured).
   double cpu_chunk_us(int l) const {

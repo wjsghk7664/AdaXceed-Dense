@@ -48,7 +48,9 @@ __device__ __forceinline__ __half pf_flush(float v) {
 // [row / 8][K / 8][row % 8][8], so a warp's fragment load (8 rows x 16 bytes of one chunk) is one 128-byte line instead
 // of 8 (eliminates uncoalesced L1/TEX stalls on fragment loads). Row t's chunk
 // c is the 16-byte unit pf_x4(t, K) + 8 c; a buffer of n rows takes round8(n) x K halves. Only the addresses change.
-__host__ __device__ __forceinline__ int pf_x4(int t, int K) { return (t >> 3) * K + (t & 7); }
+__host__ __device__ __forceinline__ int64_t pf_x4(int t, int K) {
+  return static_cast<int64_t>(t >> 3) * static_cast<int64_t>(K) + static_cast<int64_t>(t & 7);
+}
 inline constexpr int64_t pf_x_rows(int64_t n) { return (n + 7) / 8 * 8; }
 
 // grid: one block per token row (n rows), 256 threads. K a multiple of 32.
@@ -1371,6 +1373,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_kernel(const
       s_x[tid] = xr, s_o[tid] = xr, s_w[tid] = 1.f;
     }
   }
+  if (ntok <= 0) return;
   if (tid < kPfTok) s_s[tid] = s_x[tid] >= 0 ? a.xs[s_x[tid]] : 0.f;
   // the lookup tables into shared memory
   PfTab tb;
@@ -1945,7 +1948,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_kernel(const
         a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
       } else {
         const float t = v * s_w[slot];
-        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
         const long long f = __float2ll_rn(t * 68719476736.f);  // 2^36: exact scaling
         atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
       }
@@ -2090,6 +2093,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_nl3_kernel(c
       s_x[tid] = xr, s_o[tid] = xr, s_w[tid] = 1.f;
     }
   }
+  if (ntok <= 0) return;
   if (tid < kPfTok) s_s[tid] = s_x[tid] >= 0 ? a.xs[s_x[tid]] : 0.f;
   __syncthreads();
   const int wr0 = SK ? static_cast<int>(blockIdx.x) * 32 : static_cast<int>(blockIdx.x) * kPfRows + warp * 32;
@@ -2229,7 +2233,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_nl3_kernel(c
         a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
       } else {
         const float t = v * s_w[slot];
-        if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+        if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
         const long long f = __float2ll_rn(t * 68719476736.f);  // 2^36: exact scaling
         atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
       }
@@ -2323,7 +2327,7 @@ __global__ void __launch_bounds__(kPfThreads, HILO ? 2 : 3) pf_gemm_nl3_kernel(c
       a.y[static_cast<int64_t>(orow) * a.ldy + row] = epilogue(a.epi, v);
     } else {
       const float t = v * s_w[slot];
-      if (fabsf(t) >= kPfFxLimit && a.flags) atomicOr(a.flags, 1u);
+      if (!(fabsf(t) < kPfFxLimit) && a.flags) atomicOr(a.flags, 1u);
       const long long f = __float2ll_rn(t * 68719476736.f);
       atomicAdd(a.yfx + static_cast<int64_t>(orow) * a.M + row, static_cast<unsigned long long>(f));
     }

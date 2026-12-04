@@ -10,41 +10,27 @@
 //   3. Full SuffixMatch parity with TP+EP-4 (full hist up to 4096 tokens, Synergy 1A/1B/1B+/1C mid-chain + 2/3 pad/burst).
 //   4. Secondary tree-leaf coverage (top-2 non-trunk leaves, g1+g2) + rich env tuning & hit-vs-miss telemetry + VX_SIDE_DEBUG.
 
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <format>
-#include <memory>
-#include <mutex>
-#include <sstream>
-#include <string>
-#include <thread>
-#include <utility>
-#include <vector>
-#ifdef __linux__
-#include <pthread.h>
-#include <sched.h>
-#endif
-
 // Included directly inside `namespace vx::spec` (no nested namespace wrapper).
+// Standard library and POSIX headers are included at file scope by src/gpu/engine.cu.
 
 inline std::vector<int> parse_side_draft_devs_env() {
   std::vector<int> devs;
   const char* e = std::getenv("VX_SIDE_DRAFT_DEVS");
   if (!e || !*e) return devs;
+  int ndev = 0;
+  if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) return devs;
   std::stringstream ss(e);
   std::string item;
   while (std::getline(ss, item, ',')) {
     const size_t b = item.find_first_not_of(" \t\r\n");
     if (b == std::string::npos) continue;
     const size_t en = item.find_last_not_of(" \t\r\n");
-    const int d = std::atoi(item.substr(b, en - b + 1).c_str());
-    if (d >= 0) devs.push_back(d);
+    const std::string tok = item.substr(b, en - b + 1);
+    char* endp = nullptr;
+    const long v = std::strtol(tok.c_str(), &endp, 10);
+    if (endp == tok.c_str() || *endp != '\0' || v < 0 || v >= ndev) continue;
+    const int d = static_cast<int>(v);
+    if (std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
   }
   return devs;
 }
@@ -199,6 +185,7 @@ struct SideDrafterPool {
     bool has_job = false;
     bool busy = false;
     bool stop = false;
+    std::atomic<bool> dead{false};
     SideJob job;
     // Active branch announcement for smart short-wait on exact match
     std::mutex act_mu;
@@ -229,10 +216,11 @@ struct SideDrafterPool {
   cudaStream_t d2h_st = nullptr;
   cudaEvent_t d2h_ev = nullptr;
   bool d2h_pending = false;
+  bool d2h_drain_failed = false;
   std::vector<SideCommitRing> rings;
   std::vector<std::unique_ptr<Worker>> workers;
 
-  std::mutex res_mu;
+  mutable std::mutex res_mu;
   std::condition_variable res_cv;
   uint64_t cur_job_id = 0;
   std::vector<SideBranchResult> cur_results;
@@ -251,9 +239,9 @@ struct SideDrafterPool {
   uint64_t stat_side_win = 0;
   uint64_t stat_side_tok = 0;
   uint64_t stat_side_rows = 0;
-  uint64_t stat_c8_win = 0;
-  uint64_t stat_c8_tok = 0;
-  uint64_t stat_c8_rows = 0;
+  uint64_t stat_main_win = 0;
+  uint64_t stat_main_tok = 0;
+  uint64_t stat_main_rows = 0;
   uint64_t debug_win_idx = 0;
 
   SideDrafterPool(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const gpu::Config& base_cfg,
@@ -277,72 +265,77 @@ struct SideDrafterPool {
         code_expq(side_env_dbl("VX_SIDE_CODE_EXPQ", 0.14)) {
     int prev_dev = 0;
     VX_CK(cudaGetDevice(&prev_dev));
-    VX_CK(cudaSetDevice(owner_dev));
-    VX_CK(cudaStreamCreateWithFlags(&d2h_st, cudaStreamNonBlocking));
-    VX_CK(cudaEventCreateWithFlags(&d2h_ev, cudaEventDisableTiming));
-    rings.resize(static_cast<size_t>(max_req_slots));
-    for (auto& r : rings) r.init(HCH);
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_restore{prev_dev};
+    try {
+      VX_CK(cudaSetDevice(owner_dev));
+      VX_CK(cudaStreamCreateWithFlags(&d2h_st, cudaStreamNonBlocking));
+      VX_CK(cudaEventCreateWithFlags(&d2h_ev, cudaEventDisableTiming));
+      rings.resize(static_cast<size_t>(max_req_slots));
+      for (auto& r : rings) r.init(HCH);
 
-    const auto cpu_groups = parse_side_cpus_env();
-    workers.reserve(devs.size());
-    std::vector<std::thread> init_threads;
-    workers.resize(devs.size());
-    std::exception_ptr init_err;
-    std::mutex err_mu;
+      const auto cpu_groups = parse_side_cpus_env();
+      workers.reserve(devs.size());
+      std::vector<std::thread> init_threads;
+      workers.resize(devs.size());
+      std::exception_ptr init_err;
+      std::mutex err_mu;
 
-    for (size_t i = 0; i < devs.size(); ++i) {
-      workers[i] = std::make_unique<Worker>();
-      workers[i]->wid = static_cast<int>(i);
-      workers[i]->cuda_dev = devs[i];
-      if (i < cpu_groups.size()) workers[i]->cpus = cpu_groups[i];
-      workers[i]->ingested_end.assign(static_cast<size_t>(max_req_slots), 0);
+      for (size_t i = 0; i < devs.size(); ++i) {
+        workers[i] = std::make_unique<Worker>();
+        workers[i]->wid = static_cast<int>(i);
+        workers[i]->cuda_dev = devs[i];
+        if (i < cpu_groups.size()) workers[i]->cpus = cpu_groups[i];
+        workers[i]->ingested_end.assign(static_cast<size_t>(max_req_slots), 0);
 
-      init_threads.emplace_back([&, i]() {
-        try {
-          pin_thread_cpus(workers[i]->cpus);
-          gpu::Config ccfg = base_cfg;
-          ccfg.device = devs[i];
-          ccfg.mtp_only_carrier = true;
-          ccfg.ep_world = 1;
-          ccfg.ep_rank = 0;
-          ccfg.layer_begin = 0;
-          ccfg.layer_end = -1;
-          ccfg.prefill_allowed = false;
-          ccfg.max_requests = max_req_slots;
-          ccfg.max_rows = std::max(base_sc.max_rows, base_sc.mtp_max_rows);
-          ccfg.spec_stage.reset();
-          ccfg.tracks_off = {"s3", "s4", "s5", "s7"};
+        init_threads.emplace_back([&, i]() {
+          try {
+            pin_thread_cpus(workers[i]->cpus);
+            gpu::Config ccfg = base_cfg;
+            ccfg.device = devs[i];
+            ccfg.mtp_only_carrier = true;
+            ccfg.ep_world = 1;
+            ccfg.ep_rank = 0;
+            ccfg.layer_begin = 0;
+            ccfg.layer_end = -1;
+            ccfg.prefill_allowed = false;
+            ccfg.max_requests = max_req_slots;
+            ccfg.max_rows = std::max(base_sc.max_rows, base_sc.mtp_max_rows);
+            ccfg.spec_stage.reset();
+            ccfg.tracks_off = {"s3", "s4", "s5", "s7"};
 
-          SpecConfig ssc = base_sc;
-          ssc.max_req = max_req_slots;
-          ssc.mtp_resident = 0;
-          ssc.draft_topk = std::max(4, base_sc.draft_topk);
-          ssc.topk_mapped = true;
-          ssc.device_sampler = false;
-          ssc.staging_slots = 1;
-          ssc.l1_pw = 0;
-          ssc.l1_pw_auto = false;
-          ssc.stage_ts = false;
-          ssc.gap_ts = false;
-          ssc.mtp_route_log.clear();
+            SpecConfig ssc = base_sc;
+            ssc.max_req = max_req_slots;
+            ssc.mtp_resident = 0;
+            ssc.draft_topk = std::max(4, base_sc.draft_topk);
+            ssc.topk_mapped = true;
+            ssc.device_sampler = false;
+            ssc.staging_slots = 1;
+            ssc.l1_pw = 0;
+            ssc.l1_pw_auto = false;
+            ssc.stage_ts = false;
+            ssc.gap_ts = false;
+            ssc.mtp_route_log.clear();
 
-          workers[i]->eng = std::make_unique<SpecEngine::Impl>(SpecEngine::Impl::SideMtpOnly{}, mf, mb, ccfg, ssc);
-        } catch (...) {
-          std::lock_guard<std::mutex> lk(err_mu);
-          if (!init_err) init_err = std::current_exception();
-        }
-      });
-    }
-    for (auto& t : init_threads) t.join();
-    VX_CK(cudaSetDevice(prev_dev));
-    if (init_err) {
+            workers[i]->eng = std::make_unique<SpecEngine::Impl>(SpecEngine::Impl::SideMtpOnly{}, mf, mb, ccfg, ssc);
+          } catch (...) {
+            std::lock_guard<std::mutex> lk(err_mu);
+            if (!init_err) init_err = std::current_exception();
+          }
+        });
+      }
+      for (auto& t : init_threads) t.join();
+      if (init_err) std::rethrow_exception(init_err);
+
+      for (size_t i = 0; i < workers.size(); ++i) {
+        Worker* w = workers[i].get();
+        w->th = std::thread([this, w]() { worker_loop(*w); });
+      }
+    } catch (...) {
       stop_and_join();
-      std::rethrow_exception(init_err);
-    }
-
-    for (size_t i = 0; i < workers.size(); ++i) {
-      Worker* w = workers[i].get();
-      w->th = std::thread([this, w]() { worker_loop(*w); });
+      throw;
     }
     std::string dlist;
     for (size_t i = 0; i < devs.size(); ++i) dlist += (i ? "," : "") + std::to_string(devs[i]);
@@ -378,18 +371,38 @@ struct SideDrafterPool {
       }
     }
     workers.clear();
+    bool dma_drained = true;
     if (d2h_ev || d2h_st) {
-      (void)cudaSetDevice(owner_dev);
-      if (d2h_ev) {
-        (void)cudaEventDestroy(d2h_ev);
+      const bool dev_ok = (cudaSetDevice(owner_dev) == cudaSuccess);
+      const bool st_ok = dev_ok && (!d2h_st || cudaStreamSynchronize(d2h_st) == cudaSuccess);
+      if (st_ok) {
+        if (d2h_ev) {
+          (void)cudaEventDestroy(d2h_ev);
+          d2h_ev = nullptr;
+        }
+        if (d2h_st) {
+          (void)cudaStreamDestroy(d2h_st);
+          d2h_st = nullptr;
+        }
+      } else {
+        dma_drained = false;
+        d2h_drain_failed = true;
+        (void)cudaGetLastError();
+        std::fprintf(stderr, "spec: SideDrafterPool owner_dev/d2h_st drain failed; retaining DMA buffers\n");
         d2h_ev = nullptr;
-      }
-      if (d2h_st) {
-        (void)cudaStreamDestroy(d2h_st);
         d2h_st = nullptr;
       }
     }
-    for (auto& r : rings) r.destroy();
+    if (dma_drained) {
+      for (auto& r : rings) r.destroy();
+    } else {
+      for (auto& r : rings) {
+        r.slab = nullptr;
+        r.HCH = 0;
+        r.ready_ev = nullptr;
+        r.reset();
+      }
+    }
     rings.clear();
     if (ok_prev) (void)cudaSetDevice(prev_dev);
   }
@@ -398,21 +411,49 @@ struct SideDrafterPool {
     cancel_flag.store(true, std::memory_order_release);
     for (auto& wp : workers) {
       std::unique_lock<std::mutex> lk(wp->mu);
-      wp->cv.wait(lk, [&] { return !wp->has_job && !wp->busy; });
+      wp->cv.wait(lk, [&] { return wp->dead || (!wp->has_job && !wp->busy); });
     }
   }
 
-  // Ensures any in-flight async D2H of C8's E->hyper into the pinned host ring has completed
-  // BEFORE C8 can launch another main window (which overwrites E->hyper in embed_kernel!)
+  // Ensures any in-flight async D2H of the main GPU's E->hyper into the pinned host ring has completed
+  // BEFORE the main GPU can launch another main window (which overwrites E->hyper in embed_kernel!)
   // and BEFORE side workers read the host ring.
   void wait_d2h() {
     if (!d2h_pending || !d2h_ev) return;
     int prev_dev = 0;
     VX_CK(cudaGetDevice(&prev_dev));
+    struct DevRestore {
+      int prev;
+      int cur;
+      ~DevRestore() { if (prev >= 0 && prev != cur) (void)cudaSetDevice(prev); }
+    } dev_restore{prev_dev, owner_dev};
     if (prev_dev != owner_dev) VX_CK(cudaSetDevice(owner_dev));
     VX_CK(cudaEventSynchronize(d2h_ev));
     d2h_pending = false;
-    if (prev_dev != owner_dev) VX_CK(cudaSetDevice(prev_dev));
+    if (prev_dev != owner_dev) {
+      VX_CK(cudaSetDevice(prev_dev));
+      dev_restore.prev = -1;
+    }
+  }
+
+  exec::DrainState query_d2h_drain() noexcept {
+    if (d2h_drain_failed) return exec::DrainState::Failed;
+    if (!d2h_st) return exec::DrainState::Complete;
+    int prev_dev = -1;
+    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    struct DevRestore {
+      int prev;
+      int cur;
+      bool active;
+      ~DevRestore() { if (active && prev != cur) (void)cudaSetDevice(prev); }
+    } restore{prev_dev, owner_dev, have_prev};
+    if (!have_prev || (prev_dev != owner_dev && cudaSetDevice(owner_dev) != cudaSuccess))
+      return exec::DrainState::Failed;
+    const cudaError_t r = cudaStreamQuery(d2h_st);
+    if (r == cudaErrorNotReady) return exec::DrainState::Pending;
+    if (r != cudaSuccess) return exec::DrainState::Failed;
+    d2h_pending = false;
+    return exec::DrainState::Complete;
   }
 
   void reset_req(int req) {
@@ -422,20 +463,28 @@ struct SideDrafterPool {
     rings[static_cast<size_t>(req)].reset();
     int prev_dev = 0;
     VX_CK(cudaGetDevice(&prev_dev));
+    struct DevRestore {
+      int prev;
+      ~DevRestore() { if (prev >= 0) (void)cudaSetDevice(prev); }
+    } dev_restore{prev_dev};
     for (auto& wp : workers) {
+      if (wp->dead.load(std::memory_order_acquire)) continue;
       wp->ingested_end[static_cast<size_t>(req)] = 0;
       auto& q = wp->eng->reqs[static_cast<size_t>(req)];
       q = {};
       q.used = true;
       q.base_req = req;
       VX_CK(cudaSetDevice(wp->cuda_dev));
-      VX_CK(cudaMemset(wp->eng->mp.raw_keys + static_cast<size_t>(req) * 4 * wp->eng->D.ix_dim, 0,
-                       sizeof(float) * 4 * wp->eng->D.ix_dim));
+      VX_CK(cudaMemsetAsync(wp->eng->mp.raw_keys + static_cast<size_t>(req) * 4 * wp->eng->D.ix_dim, 0,
+                            sizeof(float) * 4 * wp->eng->D.ix_dim, wp->eng->st));
+      wp->eng->lsa_state.invalidate(wp->eng->st);
     }
     VX_CK(cudaSetDevice(prev_dev));
+    dev_restore.prev = -1;
   }
 
   void reset_stats() {
+    std::lock_guard<std::mutex> lk(res_mu);
     stat_windows = 0;
     stat_hits = 0;
     for (auto& x : stat_hit_tag) x = 0;
@@ -448,9 +497,9 @@ struct SideDrafterPool {
     stat_side_win = 0;
     stat_side_tok = 0;
     stat_side_rows = 0;
-    stat_c8_win = 0;
-    stat_c8_tok = 0;
-    stat_c8_rows = 0;
+    stat_main_win = 0;
+    stat_main_tok = 0;
+    stat_main_rows = 0;
     debug_win_idx = 0;
   }
 
@@ -460,44 +509,48 @@ struct SideDrafterPool {
       stat_side_tok += static_cast<uint64_t>(acc_toks);
       stat_side_rows += static_cast<uint64_t>(n_rows);
     } else {
-      ++stat_c8_win;
-      stat_c8_tok += static_cast<uint64_t>(acc_toks);
-      stat_c8_rows += static_cast<uint64_t>(n_rows);
+      ++stat_main_win;
+      stat_main_tok += static_cast<uint64_t>(acc_toks);
+      stat_main_rows += static_cast<uint64_t>(n_rows);
     }
     if (debug_lvl > 0 && debug_win_idx < 15) {
       std::printf("  [SIDE_DBG w%llu] src=%s rows=%d acc=%d streak=%d next_hit=%d\n",
-                  static_cast<unsigned long long>(debug_win_idx), from_side ? "SIDE" : "C8  ", n_rows, acc_toks,
+                  static_cast<unsigned long long>(debug_win_idx), from_side ? "SIDE" : "MAIN", n_rows, acc_toks,
                   streak, next_hit ? 1 : 0);
     }
     ++debug_win_idx;
   }
 
   std::string stats_report() const {
+    std::lock_guard<std::mutex> lk(res_mu);
     if (stat_windows == 0) return {};
     const double hr = 100.0 * static_cast<double>(stat_hits) / static_cast<double>(stat_windows);
     const double avg_wait = stat_windows ? (stat_wait_us / static_cast<double>(stat_windows)) : 0.0;
     const double avg_wms = stat_worker_jobs ? (stat_worker_ms_sum / static_cast<double>(stat_worker_jobs)) : 0.0;
     const double side_tw = stat_side_win ? (static_cast<double>(stat_side_tok) / static_cast<double>(stat_side_win)) : 0.0;
     const double side_rw = stat_side_win ? (static_cast<double>(stat_side_rows) / static_cast<double>(stat_side_win)) : 0.0;
-    const double c8_tw = stat_c8_win ? (static_cast<double>(stat_c8_tok) / static_cast<double>(stat_c8_win)) : 0.0;
-    const double c8_rw = stat_c8_win ? (static_cast<double>(stat_c8_rows) / static_cast<double>(stat_c8_win)) : 0.0;
+    const double main_tw = stat_main_win ? (static_cast<double>(stat_main_tok) / static_cast<double>(stat_main_win)) : 0.0;
+    const double main_rw = stat_main_win ? (static_cast<double>(stat_main_rows) / static_cast<double>(stat_main_win)) : 0.0;
     return std::format(
         "side drafter: hits {}/{} ({:.1f} %) [g1={} g2={} g3={} part={} sec={}] miss {} (ref={}) | "
-        "side={:.3f}/{:.2f} ({}w) c8={:.3f}/{:.2f} ({}w) | avg wait {:.1f} us ({} waits) | avg worker {:.2f} ms",
+        "side={:.3f}/{:.2f} ({}w) main={:.3f}/{:.2f} ({}w) | avg wait {:.1f} us ({} waits) | avg worker {:.2f} ms",
         stat_hits, stat_windows, hr, stat_hit_tag[0], stat_hit_tag[1], stat_hit_tag[2], stat_hit_tag[3],
-        stat_hit_tag[4], stat_miss, stat_streak_refresh, side_tw, side_rw, stat_side_win, c8_tw, c8_rw, stat_c8_win,
+        stat_hit_tag[4], stat_miss, stat_streak_refresh, side_tw, side_rw, stat_side_win, main_tw, main_rw, stat_main_win,
         avg_wait, stat_waited, avg_wms);
   }
 
-  // Called on owner_dev (C8) right after verify finished (E->hyper is ready on C8).
+  // Called on owner_dev (main GPU) right after verify finished (E->hyper is ready on owner_dev).
   // Copies accepted rows asynchronously on d2h_st in parallel with commit_pipeline(); caller MUST invoke wait_d2h()
   // right after commit_pipeline() finishes so E->hyper is never overwritten before D2H completes!
-  void record_commit_from_gpu(int req, const float* d_hyper_c8, const std::vector<int>& rows,
+  void record_commit_from_gpu(int req, const float* d_hyper_main, const std::vector<int>& rows,
                               const std::vector<int>& positions, const std::vector<int32_t>& tokens,
                               bool is_prefill_chunk = false) {
-    if (req < 0 || req >= max_req_slots || rows.empty()) return;
+    if (req < 0 || req >= max_req_slots || rows.empty() || positions.size() != rows.size() || tokens.size() != rows.size()) return;
+    if (positions.front() < 0) return;
     SideCommitRing& ring = rings[static_cast<size_t>(req)];
     const int n = static_cast<int>(rows.size());
+    // Ensure no worker thread is still reading/syncing from ring before mutating entries or ring pointers.
+    wait_all_idle();
     // Wait for any previous D2H before writing/wrapping ring
     wait_d2h();
     // During long prefill (>128 tokens), sync workers before ring wraps around.
@@ -511,6 +564,11 @@ struct SideDrafterPool {
     }
     int prev_dev = 0;
     VX_CK(cudaGetDevice(&prev_dev));
+    struct DevRestore {
+      int prev;
+      int cur;
+      ~DevRestore() { if (prev >= 0 && prev != cur) (void)cudaSetDevice(prev); }
+    } dev_restore{prev_dev, owner_dev};
     if (prev_dev != owner_dev) VX_CK(cudaSetDevice(owner_dev));
 
     // Coalesce contiguous runs in BOTH source rows and destination ring slots!
@@ -518,13 +576,14 @@ struct SideDrafterPool {
     while (j < n) {
       int run = 1;
       const int p0 = positions[static_cast<size_t>(j)];
+      if (p0 < 0) { ++j; continue; }
       const int r0 = rows[static_cast<size_t>(j)];
       const int slot0 = p0 % SideCommitRing::kCap;
       while (j + run < n && rows[static_cast<size_t>(j + run)] == r0 + run &&
              positions[static_cast<size_t>(j + run)] == p0 + run && slot0 + run < SideCommitRing::kCap) {
         ++run;
       }
-      VX_CK(cudaMemcpyAsync(ring.ptr_for(p0), d_hyper_c8 + static_cast<size_t>(r0) * static_cast<size_t>(HCH),
+      VX_CK(cudaMemcpyAsync(ring.ptr_for(p0), d_hyper_main + static_cast<size_t>(r0) * static_cast<size_t>(HCH),
                             sizeof(float) * static_cast<size_t>(HCH) * static_cast<size_t>(run),
                             cudaMemcpyDeviceToHost, d2h_st));
       j += run;
@@ -544,7 +603,10 @@ struct SideDrafterPool {
     ring.ready_ev = d2h_ev;
     ring.has_ev = true;
 
-    if (prev_dev != owner_dev) VX_CK(cudaSetDevice(prev_dev));
+    if (prev_dev != owner_dev) {
+      VX_CK(cudaSetDevice(prev_dev));
+      dev_restore.prev = -1;
+    }
     if (is_prefill_chunk && ring.end_pos - ring.start_pos >= 96) {
       wait_d2h();
       sync_prefill_workers(req);
@@ -568,16 +630,20 @@ struct SideDrafterPool {
     j.prefill_sync_only = true;
     cancel_flag.store(false, std::memory_order_release);
     for (auto& wp : workers) {
+      bool queued = false;
       {
         std::lock_guard<std::mutex> lk(wp->mu);
-        wp->job = j;
-        wp->has_job = true;
+        if (!wp->dead) {
+          wp->job = j;
+          wp->has_job = true;
+          queued = true;
+        }
       }
-      wp->cv.notify_one();
+      if (queued) wp->cv.notify_one();
     }
     for (auto& wp : workers) {
       std::unique_lock<std::mutex> lk(wp->mu);
-      wp->cv.wait(lk, [&] { return !wp->has_job && !wp->busy; });
+      wp->cv.wait(lk, [&] { return wp->dead || (!wp->has_job && !wp->busy); });
     }
     ring.start_pos = std::max(ring.start_pos, ring.end_pos - 1);
   }
@@ -618,12 +684,16 @@ struct SideDrafterPool {
     cancel_flag.store(false, std::memory_order_release);
 
     for (auto& wp : workers) {
+      bool queued = false;
       {
         std::lock_guard<std::mutex> lk(wp->mu);
-        wp->job = j;
-        wp->has_job = true;
+        if (!wp->dead) {
+          wp->job = j;
+          wp->has_job = true;
+          queued = true;
+        }
       }
-      wp->cv.notify_one();
+      if (queued) wp->cv.notify_one();
     }
   }
 
@@ -652,6 +722,7 @@ struct SideDrafterPool {
 
     auto any_worker_building_exact = [&]() -> bool {
       for (auto& wp : workers) {
+        if (wp->dead.load(std::memory_order_acquire)) continue;
         std::lock_guard<std::mutex> alk(wp->act_mu);
         if (wp->active_job_id == cur_job_id && wp->done_job_id < cur_job_id) {
           if (wp->has_active_key && wp->active_key == want) return true;
@@ -662,6 +733,7 @@ struct SideDrafterPool {
 
     auto any_worker_still_advancing = [&]() -> bool {
       for (auto& wp : workers) {
+        if (wp->dead.load(std::memory_order_acquire)) continue;
         std::lock_guard<std::mutex> alk(wp->act_mu);
         if (wp->done_job_id < cur_job_id && !wp->has_active_key) return true;
       }
@@ -1084,10 +1156,14 @@ struct SideDrafterPool {
   }
 
   void set_active(Worker& w, uint64_t jid, bool valid, const SideBranchKey& key = {}) {
-    std::lock_guard<std::mutex> lk(w.act_mu);
-    w.active_job_id = jid;
-    w.has_active_key = valid;
-    if (valid) w.active_key = key;
+    {
+      std::lock_guard<std::mutex> rlk(res_mu);
+      std::lock_guard<std::mutex> lk(w.act_mu);
+      w.active_job_id = jid;
+      w.has_active_key = valid;
+      if (valid) w.active_key = key;
+    }
+    res_cv.notify_all();
   }
 
   void publish_result(uint64_t jid, SideBranchResult&& res) {
@@ -1103,7 +1179,25 @@ struct SideDrafterPool {
 
   void worker_loop(Worker& w) {
     pin_thread_cpus(w.cpus);
-    VX_CK(cudaSetDevice(w.cuda_dev));
+    auto mark_dead = [&]() noexcept {
+      {
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.dead = true;
+        w.has_job = false;
+        w.busy = false;
+      }
+      w.cv.notify_all();
+    };
+    try {
+      VX_CK(cudaSetDevice(w.cuda_dev));
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "s2 side worker %d (dev %d) cudaSetDevice error: %s\n", w.wid, w.cuda_dev, e.what());
+      mark_dead();
+      return;
+    } catch (...) {
+      mark_dead();
+      return;
+    }
     for (;;) {
       SideJob j;
       {
@@ -1127,19 +1221,19 @@ struct SideDrafterPool {
       }
       const double wms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
       {
+        std::lock_guard<std::mutex> rlk(res_mu);
         std::lock_guard<std::mutex> lk(w.act_mu);
         w.has_active_key = false;
         w.done_job_id = j.job_id;
+        if (!j.prefill_sync_only) {
+          stat_worker_ms_sum += wms;
+          ++stat_worker_jobs;
+        }
       }
       res_cv.notify_all();
       {
         std::lock_guard<std::mutex> lk(w.mu);
         w.busy = false;
-      }
-      if (!j.prefill_sync_only) {
-        std::lock_guard<std::mutex> lk(res_mu);
-        stat_worker_ms_sum += wms;
-        ++stat_worker_jobs;
       }
       w.cv.notify_all();
     }

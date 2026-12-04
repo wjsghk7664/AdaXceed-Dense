@@ -52,7 +52,10 @@
 //      (`mean TF KL <= 0.001` + greedy match on the 4 check prompts for `Precision::Exact`, or be explicitly graded
 //      under `Precision::Lossy`).
 
-#include <stdint.h>
+#include <cstdint>
+#if defined(__CUDACC__)
+#include <cuda_runtime.h>
+#endif
 
 namespace vx::gpu {
 
@@ -160,7 +163,6 @@ inline constexpr int recommended_pull_ctas(int sm_count) {
 }
 
 #if defined(__CUDACC__)
-#include <cuda_runtime.h>
 
 inline ArchTraits device_arch_traits(int dev) {
   if (dev < 0) {

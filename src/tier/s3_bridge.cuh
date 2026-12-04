@@ -32,6 +32,10 @@
 //   tier_coalesce_gap=N  max byte gap (default 65536) to coalesce same-file expert slabs into one page-aligned read
 #include <cuda_runtime.h>
 
+#include <cctype>
+#include <cerrno>
+#include <cmath>
+#include <cstdlib>
 #include <format>
 #include <map>
 #include <memory>
@@ -44,9 +48,25 @@
 
 namespace vx::tier {
 
-inline DeviceOps cuda_device_ops() {
+inline DeviceOps cuda_device_ops(int device = -1) {
+  struct ScopedDev {
+    int prev = -1;
+    bool switched = false;
+    explicit ScopedDev(int target) {
+      if (target < 0) return;
+      if (cudaGetDevice(&prev) == cudaSuccess) {
+        if (prev != target && cudaSetDevice(target) == cudaSuccess) switched = true;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    ~ScopedDev() {
+      if (switched) (void)cudaSetDevice(prev);
+    }
+  };
   DeviceOps o;
-  o.reg.reg = [](void* p, uint64_t bytes) -> uint64_t {
+  o.reg.reg = [device](void* p, uint64_t bytes) -> uint64_t {
+    ScopedDev sd(device);
     if (cudaHostRegister(p, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable) != cudaSuccess) {
       (void)cudaGetLastError();
       return 0;
@@ -54,23 +74,35 @@ inline DeviceOps cuda_device_ops() {
     void* d = nullptr;
     if (cudaHostGetDevicePointer(&d, p, 0) != cudaSuccess) {
       (void)cudaGetLastError();
-      cudaHostUnregister(p);
+      (void)cudaHostUnregister(p);
       return 0;
     }
     return reinterpret_cast<uint64_t>(d);
   };
-  o.reg.unreg = [](void* p) { cudaHostUnregister(p); };
-  o.dalloc = [](size_t n) -> uint64_t {
+  o.reg.unreg = [device](void* p) {
+    ScopedDev sd(device);
+    (void)cudaHostUnregister(p);
+  };
+  o.dalloc = [device](size_t n) -> uint64_t {
+    ScopedDev sd(device);
     void* p = nullptr;
     if (cudaMalloc(&p, n) != cudaSuccess) fail("tier: cudaMalloc of {} bytes failed", n);
-    cudaMemset(p, 0, n);
+    if (cudaMemset(p, 0, n) != cudaSuccess) {
+      (void)cudaFree(p);
+      fail("tier: cudaMemset of {} bytes failed", n);
+    }
     return reinterpret_cast<uint64_t>(p);
   };
-  o.dfree = [](uint64_t p) { cudaFree(reinterpret_cast<void*>(p)); };
-  o.h2d = [](uint64_t dst, const void* src, size_t n) {
+  o.dfree = [device](uint64_t p) {
+    ScopedDev sd(device);
+    (void)cudaFree(reinterpret_cast<void*>(p));
+  };
+  o.h2d = [device](uint64_t dst, const void* src, size_t n) {
+    ScopedDev sd(device);
     if (cudaMemcpy(reinterpret_cast<void*>(dst), src, n, cudaMemcpyHostToDevice) != cudaSuccess) fail("tier: table upload failed");
   };
-  o.d2h = [](void* dst, uint64_t src, size_t n) {
+  o.d2h = [device](void* dst, uint64_t src, size_t n) {
+    ScopedDev sd(device);
     if (cudaMemcpy(dst, reinterpret_cast<const void*>(src), n, cudaMemcpyDeviceToHost) != cudaSuccess) fail("tier: table download failed");
   };
   return o;
@@ -93,6 +125,12 @@ inline conservative_gate::Policies policies_for_s3(const gpu::Engine::Impl& e, c
 // expert budget cannot hold every expert in the model. Queried before stage lossy defaults are finalized for gate admission.
 // Estimate the static VRAM expert capacity available on >= 24 GB cards before MoeStage::alloc_device().
 // 16 GB cards return 0 so their S5 auto activation threshold is unchanged.
+inline uint64_t gb_to_bytes_checked(double gb, const char* what) {
+  if (!std::isfinite(gb) || gb < 0.0 || gb > 1e6)
+    fail("S5 tier: invalid {}={} GB (must be finite in [0, 1e6])", what, gb);
+  return static_cast<uint64_t>(gb * 1e9);
+}
+
 inline uint64_t static_vram_cap_for_s3(const gpu::Engine::Impl& e, const offload::StageConfig& sc) {
   size_t free_b = 0, total_b = 0;
   if (cudaSetDevice(e.cfg.device) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) return 0;
@@ -124,11 +162,14 @@ inline uint64_t static_vram_cap_for_s3(const gpu::Engine::Impl& e, const offload
 #else
   constexpr uint64_t post_margin = 600'000'000ULL;
 #endif
-  uint64_t budget = sc.vram_budget_gb >= 0 ? static_cast<uint64_t>(sc.vram_budget_gb * 1e9)
-                  : (free_after_dev > post_margin + 100'000'000ULL ? free_after_dev - post_margin : 0);
+  uint64_t budget = (!std::isfinite(sc.vram_budget_gb) || sc.vram_budget_gb >= 0.0)
+                        ? gb_to_bytes_checked(sc.vram_budget_gb, "vram_gb")
+                        : (free_after_dev > post_margin + 100'000'000ULL ? free_after_dev - post_margin : 0);
   if (budget + 300'000'000ULL > free_after_dev)
     budget = free_after_dev > 300'000'000ULL ? free_after_dev - 300'000'000ULL : 0;
-  const uint64_t reserve = static_cast<uint64_t>(std::max(0.0, sc.vram_reserve_gb) * 1e9);
+  const uint64_t reserve = (!std::isfinite(sc.vram_reserve_gb) || sc.vram_reserve_gb > 0.0)
+                               ? gb_to_bytes_checked(sc.vram_reserve_gb, "reserve_gb")
+                               : 0;
   const double extra_mb = sc.grow_margin_mb >= 0 ? std::max(sc.vram_reserve_extra_mb, offload::kGrowPlaceExtraMb) : sc.vram_reserve_extra_mb;
   const uint64_t extra = reserve ? static_cast<uint64_t>(std::max(0.0, extra_mb) * 1e6) : 0;
   if (reserve && budget + reserve + extra + 300'000'000ULL > free_after_dev)
@@ -145,8 +186,8 @@ inline bool wanted_for_s3(const gpu::Engine::Impl& e, const std::map<std::string
   for (const auto& w : e.L) total += static_cast<uint64_t>(w.blob) * static_cast<uint64_t>(e.D.n_expert);
   const double cap_gb = sc.ram_budget_gb;
   if (mode == "auto") {
-    if (cap_gb < 0) return false;
-    const uint64_t ram_cap = static_cast<uint64_t>(cap_gb * 1e9);
+    if (std::isfinite(cap_gb) && cap_gb < 0.0) return false;
+    const uint64_t ram_cap = gb_to_bytes_checked(cap_gb, "ram_gb");
     const uint64_t static_vram_cap = ram_cap < total ? static_vram_cap_for_s3(e, sc) : 0;
     if (ram_cap + static_vram_cap >= total) return false;
   }
@@ -165,7 +206,7 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   uint64_t total = 0;
   for (const auto& w : e.L) total += static_cast<uint64_t>(w.blob) * static_cast<uint64_t>(E);
   const double cap_gb = sc.ram_budget_gb;
-  if (cap_gb < 0) fail("tier=1 needs a RAM budget (ram_gb / --expert-ram-gb)");
+  if (!std::isfinite(cap_gb) || cap_gb < 0.0) fail("tier=1 needs a finite non-negative RAM budget (ram_gb / --expert-ram-gb)");
   // Source-owner objects are created by stage.place below. Check policies now;
   // admit_for_s3 checks actual bindings before starting service/capturing graphs.
   if (const char* error = conservative_gate::policy_error(policies_for_s3(e, sc)))
@@ -181,7 +222,7 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   // The S4 tier caller gathers source bytes into its own bounded host buffers. Its same-engine binding and
   // local source layout are checked before setup_stream; Mixed/decode riders are rejected before run_begin work.
   // Reserve those buffers inside the existing expert RAM cap only when this engine can actually use them.
-  const uint64_t cap_bytes = static_cast<uint64_t>(cap_gb * 1e9);
+  const uint64_t cap_bytes = gb_to_bytes_checked(cap_gb, "ram_gb");
   uint64_t prefill_host_bytes = 0;
   if (e.cfg.prefill_allowed)
     for (const gpu::Track* t : e.active)
@@ -223,10 +264,58 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   }
   std::vector<std::filesystem::path> files;
   for (const auto& s : shards) files.push_back(s.path);
+  auto parse_i = [](const char* k, const std::string& sv) -> int {
+    size_t pos = 0;
+    int v = 0;
+    try {
+      v = std::stoi(sv, &pos);
+    } catch (const std::exception&) {
+      fail("VX_S3 {}={}: invalid integer", k, sv);
+    }
+    if (pos != sv.size()) fail("VX_S3 {}={}: invalid integer", k, sv);
+    return v;
+  };
+  auto parse_u64 = [](const char* k, const std::string& sv) -> uint64_t {
+    size_t b = 0;
+    while (b < sv.size() && std::isspace(static_cast<unsigned char>(sv[b]))) ++b;
+    if (b >= sv.size() || sv[b] == '-') fail("VX_S3 {}={}: non-negative integer required", k, sv);
+    size_t pos = 0;
+    unsigned long long v = 0;
+    try {
+      v = std::stoull(sv.substr(b), &pos);
+    } catch (const std::exception&) {
+      fail("VX_S3 {}={}: non-negative integer required", k, sv);
+    }
+    if (pos != sv.size() - b) fail("VX_S3 {}={}: non-negative integer required", k, sv);
+    return static_cast<uint64_t>(v);
+  };
+  auto parse_d = [](const char* k, const std::string& sv) -> double {
+    size_t pos = 0;
+    double v = 0.0;
+    try {
+      v = std::stod(sv, &pos);
+    } catch (const std::exception&) {
+      fail("VX_S3 {}={}: invalid floating-point value", k, sv);
+    }
+    if (pos != sv.size() || !std::isfinite(v)) fail("VX_S3 {}={}: finite floating-point value required", k, sv);
+    return v;
+  };
   TierConfig tc;
   tc.ram_bytes = cap_bytes - prefill_host_bytes;
-  tc.l2_bytes = static_cast<uint64_t>(std::max(0.0, std::stod(get("tier_l2_gb", "0"))) * 1e9);
+  const double l2_gb = parse_d("tier_l2_gb", get("tier_l2_gb", "0"));
+  if (!std::isfinite(l2_gb) || l2_gb < 0.0 || l2_gb > 1e6)
+    fail("S5 tier: invalid tier_l2_gb={} GB (must be finite in [0, 1e6])", l2_gb);
+  tc.l2_bytes = static_cast<uint64_t>(l2_gb * 1e9);
 #if defined(_WIN32)
+  auto parse_env_double = [](const char* s, double& out) -> bool {
+    if (!s || !*s) return false;
+    errno = 0;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+  };
   const char* s_win_auto_l2 = std::getenv("VX_WIN_AUTO_L2");
   const bool win_auto_l2 = !(s_win_auto_l2 && *s_win_auto_l2 && std::atoi(s_win_auto_l2) == 0);
   if (!o.count("tier_l2_gb") && win_auto_l2) {
@@ -250,20 +339,25 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
     const uint64_t pin_avail = avail_commit > 0 ? std::min(avail_phys, avail_commit) : avail_phys;
     const uint64_t safe_phys_pin = pin_avail > 3'500'000'000ULL ? pin_avail - 3'500'000'000ULL : (pin_avail * 3) / 4;
     double pin_frac = 0.42;
-    if (const char* s_pf = std::getenv("VX_WIN_PIN_CAP_FRAC"); s_pf && *s_pf && std::atof(s_pf) > 0.05)
-      pin_frac = std::clamp(std::atof(s_pf), 0.10, 0.48);
+    if (double v = 0.0; parse_env_double(std::getenv("VX_WIN_PIN_CAP_FRAC"), v) && v > 0.05) {
+      pin_frac = std::clamp(v, 0.10, 0.48);
+    }
     uint64_t wddm_pin_cap = sys_total > 0
                                 ? std::min<uint64_t>(safe_phys_pin, static_cast<uint64_t>(pin_frac * static_cast<double>(sys_total)))
                                 : safe_phys_pin;
-    if (const char* s_pincap = std::getenv("VX_WIN_PIN_CAP_GB"); s_pincap && *s_pincap && std::atof(s_pincap) > 0) {
-      wddm_pin_cap = std::min<uint64_t>(safe_phys_pin, static_cast<uint64_t>(std::atof(s_pincap) * 1e9));
+    if (double v = 0.0; parse_env_double(std::getenv("VX_WIN_PIN_CAP_GB"), v) && v > 0.0 && v <= 1e6) {
+      wddm_pin_cap = std::min<uint64_t>(safe_phys_pin, static_cast<uint64_t>(v * 1e9));
     }
     if (tc.ram_bytes > wddm_pin_cap) {
       if (use_standby) tc.l2_bytes += tc.ram_bytes - wddm_pin_cap;
       tc.ram_bytes = wddm_pin_cap;
     }
-    if (const char* s_cl2 = std::getenv("VX_WIN_COLD_L2_GB"); s_cl2 && *s_cl2 && std::atof(s_cl2) >= 0.0) {
-      tc.l2_bytes = static_cast<uint64_t>(std::atof(s_cl2) * 1e9);
+    double cl2_gb = -1.0;
+    if (double v = 0.0; parse_env_double(std::getenv("VX_WIN_COLD_L2_GB"), v) && v >= 0.0 && v <= 1e6) {
+      cl2_gb = v;
+    }
+    if (cl2_gb >= 0.0) {
+      tc.l2_bytes = static_cast<uint64_t>(cl2_gb * 1e9);
     } else if (win_auto_l2 && tc.ram_bytes + tc.l2_bytes < total && safe_host_cap > tc.ram_bytes) {
       const uint64_t req_ram = cap_bytes;
       const uint64_t target_l2 = req_ram <= 9'000'000'000ULL ? 4'000'000'000ULL
@@ -280,10 +374,10 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   }
 #endif
   const char* s_tier_qd = std::getenv("VX_TIER_QD");
-  tc.qd = std::max(16, std::stoi(get("tier_qd", (s_tier_qd && *s_tier_qd) ? s_tier_qd : "32")));
+  tc.qd = std::clamp(parse_i("tier_qd", get("tier_qd", (s_tier_qd && *s_tier_qd) ? s_tier_qd : "32")), 16, 4096);
   const int default_tr = e.rows_cap > 8 ? std::max(80, ((e.rows_cap + 7) / 8) * 80) : 0;
-  tc.transient_per_class = std::stoi(get("tier_tr", std::to_string(default_tr)));
-  tc.service_cpu = std::stoi(get("tier_cpu", "-1"));
+  tc.transient_per_class = std::clamp(parse_i("tier_tr", get("tier_tr", std::to_string(default_tr))), 0, 4096);
+  tc.service_cpu = parse_i("tier_cpu", get("tier_cpu", "-1"));
   tc.touch_cpus = sc.cpu.p_cpus;
   tc.global_layer_begin = sc.global_layer_begin;
   const bool req_cold = get("tier_cold", "0") == "1";
@@ -295,15 +389,19 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
   tc.stats_out = get("tier_stats", "");
   tc.page_cache = get("tier_pc", "1") != "0";
   tc.page_cache_drop = get("tier_pc_drop", "0") == "1";
-  tc.idle_ms = std::stod(get("tier_idle_ms", "50"));
-  tc.idle_chunk_ms = std::stod(get("tier_idle_chunk_ms", "10"));
-  tc.bg_window_inflight = std::stoi(get("tier_bg", "4"));
-  tc.prefetch = std::stoi(get("ssd_pf", std::to_string(sc.ssd_pf))) > 0;
-  tc.pf_keep = std::max(0, std::stoi(get("ssd_pf_keep", "8")));
-  tc.pf_inflight = std::max(1, std::stoi(get("ssd_pf_inflight", "8")));
+  tc.idle_ms = parse_d("tier_idle_ms", get("tier_idle_ms", "50"));
+  if (!std::isfinite(tc.idle_ms) || tc.idle_ms < 0.0 || tc.idle_ms > 1e9)
+    fail("VX_S3 tier_idle_ms={}: finite value in [0, 1e9] ms required", tc.idle_ms);
+  tc.idle_chunk_ms = parse_d("tier_idle_chunk_ms", get("tier_idle_chunk_ms", "10"));
+  if (!std::isfinite(tc.idle_chunk_ms) || tc.idle_chunk_ms <= 0.0 || tc.idle_chunk_ms > 1e6)
+    fail("VX_S3 tier_idle_chunk_ms={}: finite value in (0, 1e6] ms required", tc.idle_chunk_ms);
+  tc.bg_window_inflight = std::clamp(parse_i("tier_bg", get("tier_bg", "4")), 0, 4096);
+  tc.prefetch = parse_i("ssd_pf", get("ssd_pf", std::to_string(sc.ssd_pf))) > 0;
+  tc.pf_keep = std::clamp(parse_i("ssd_pf_keep", get("ssd_pf_keep", "8")), 0, 4096);
+  tc.pf_inflight = std::clamp(parse_i("ssd_pf_inflight", get("ssd_pf_inflight", "8")), 1, 4096);
   tc.log = get("tier_log", "");
-  tc.guard = std::max(0, std::stoi(get("tier_guard", "64")));
-  tc.coalesce_gap = static_cast<uint64_t>(std::stoull(get("tier_coalesce_gap", "65536")));
+  tc.guard = std::clamp(parse_i("tier_guard", get("tier_guard", "64")), 0, 1000000);
+  tc.coalesce_gap = std::min<uint64_t>(parse_u64("tier_coalesce_gap", get("tier_coalesce_gap", "65536")), 32ull << 20);
   if (o.count("gds") || o.count("tier_gds")) {
     const std::string gm = o.count("gds") ? get("gds", "0") : get("tier_gds", "0");
     if (gm == "0" || gm == "off" || gm == "false") tc.gds = -1;
@@ -363,11 +461,13 @@ inline std::unique_ptr<ExpertTier> make_for_s3(gpu::Engine::Impl& e, const std::
     }
   }
   const double dflt = kind == platform::StorageKind::NVMe ? 1.35 : kind == platform::StorageKind::SataSsd ? 0.55 : 0.5;
-  tc.ssd_fallback_gbs = std::stod(get("tier_gbs", std::to_string(dflt)));
+  tc.ssd_fallback_gbs = parse_d("tier_gbs", get("tier_gbs", std::to_string(dflt)));
+  if (!std::isfinite(tc.ssd_fallback_gbs) || tc.ssd_fallback_gbs <= 0.0 || tc.ssd_fallback_gbs > 1e4)
+    fail("VX_S3 tier_gbs={}: finite value in (0, 1e4] GB/s required", tc.ssd_fallback_gbs);
   if (prefill_host_bytes)
     note += std::format("S5 prefill host bounce {} bytes reserved inside expert RAM cap {} bytes; tier RAM {} bytes. ",
                         prefill_host_bytes, cap_bytes, tc.ram_bytes);
-  auto t = std::make_unique<ExpertTier>(tc, NL, E, std::move(src), std::move(files), cuda_device_ops(), defer_pool);
+  auto t = std::make_unique<ExpertTier>(tc, NL, E, std::move(src), std::move(files), cuda_device_ops(e.cfg.device), defer_pool);
   note += std::format("S5 tier: experts {:.2f} GB, RAM budget {:.2f} GB{}, SSD {} ({:.2f} GB/s until measured){}{}{}. ",
                       static_cast<double>(total) / 1e9, static_cast<double>(tc.ram_bytes + tc.l2_bytes) / 1e9,
                       tc.l2_bytes ? std::format(" (L1 pinned {:.2f} GB + L2 RAM {:.2f} GB)", static_cast<double>(tc.ram_bytes) / 1e9,

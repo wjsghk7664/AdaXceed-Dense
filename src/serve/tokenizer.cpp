@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cstddef>
 #include <cstring>
 #include <fstream>
 
@@ -305,7 +306,9 @@ std::string read_file(const fs::path& p) {
   std::ifstream f(p, std::ios::binary);
   if (!f) fail("tokenizer: cannot open {}", p.string());
   f.seekg(0, std::ios::end);
-  const auto size = static_cast<size_t>(f.tellg());
+  const auto end_pos = f.tellg();
+  if (end_pos < 0) fail("tokenizer: cannot size {}", p.string());
+  const auto size = static_cast<size_t>(end_pos);
   f.seekg(0);
   std::string s(size, '\0');
   if (size && !f.read(s.data(), static_cast<std::streamsize>(size))) fail("tokenizer: cannot read {}", p.string());
@@ -373,17 +376,17 @@ struct Tokenizer::Impl {
       if (br == INT32_MAX) break;
       sym[best] = mg[best];
       // symbol best+1 and pair best go; the pair after them now joins best to its new right neighbour
-      std::copy(sym.begin() + static_cast<ptrdiff_t>(best + 2), sym.begin() + static_cast<ptrdiff_t>(m),
-                sym.begin() + static_cast<ptrdiff_t>(best + 1));
-      std::copy(rk.begin() + static_cast<ptrdiff_t>(best + 1), rk.begin() + static_cast<ptrdiff_t>(m - 1),
-                rk.begin() + static_cast<ptrdiff_t>(best));
-      std::copy(mg.begin() + static_cast<ptrdiff_t>(best + 1), mg.begin() + static_cast<ptrdiff_t>(m - 1),
-                mg.begin() + static_cast<ptrdiff_t>(best));
+      std::copy(sym.begin() + static_cast<std::ptrdiff_t>(best + 2), sym.begin() + static_cast<std::ptrdiff_t>(m),
+                sym.begin() + static_cast<std::ptrdiff_t>(best + 1));
+      std::copy(rk.begin() + static_cast<std::ptrdiff_t>(best + 1), rk.begin() + static_cast<std::ptrdiff_t>(m - 1),
+                rk.begin() + static_cast<std::ptrdiff_t>(best));
+      std::copy(mg.begin() + static_cast<std::ptrdiff_t>(best + 1), mg.begin() + static_cast<std::ptrdiff_t>(m - 1),
+                mg.begin() + static_cast<std::ptrdiff_t>(best));
       --m;
       if (best + 1 < m) pair(best);
       if (best > 0) pair(best - 1);
     }
-    out.insert(out.end(), sym.begin(), sym.begin() + static_cast<ptrdiff_t>(m));
+    out.insert(out.end(), sym.begin(), sym.begin() + static_cast<std::ptrdiff_t>(m));
   }
 
   // Strata _bpe_heap: the same merges in the same order in O(n log n). Symbols are a linked list; every adjacent pair with
@@ -421,8 +424,9 @@ struct Tokenizer::Impl {
       nxt[i] = k;
       if (k >= 0) {
         prv[k] = i;
+        const size_t before = heap.size();
         push(i, k);
-        std::push_heap(heap.begin(), heap.end(), CandAfter{});
+        if (heap.size() != before) std::push_heap(heap.begin(), heap.end(), CandAfter{});
       }
       if (prv[i] >= 0) {
         const size_t before = heap.size();

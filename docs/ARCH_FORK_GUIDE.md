@@ -14,8 +14,9 @@ CUDAXceed (Upstream Portable Base · CX_ARCH_PACK=portable)
 ## Golden Rules for Zero-Conflict Forks
 
 1. **Core improvements go upstream (`CUDAXceed`)**: GGUF/quant loaders, continuous-batching `serve/`, `multi/` TP+EP, `offload/`/`tier/`, `probe/`, and `ref/` verification live in `CUDAXceed`. Forks pull updates via `git merge upstream/main`.
-2. **Fork-specific optimizations live ONLY under `src/arch/<pack>/` and `profiles/<pack>/`**:
-   - `src/arch/<pack>/arch_pack.cmake` — adds arch-specific `.cpp`/`.cu` sources and default `-DCX_CUDA_ARCH=...`
+2. **Fork-specific defaults and optimizations live ONLY under `cmake/fork_default.cmake`, `src/arch/<pack>/`, and `profiles/<pack>/`**:
+   - `cmake/fork_default.cmake` — sets fork default `CX_ARCH_PACK` and `CX_CUDA_ARCH` before `enable_language(CUDA)`
+   - `src/arch/<pack>/arch_pack.cmake` — adds arch-specific `.cpp`/`.cu` sources and compile definitions/flags
    - `src/arch/<pack>/arch_decode_hooks.cuh` — specialized decode HC-TC / router / L1X kernel hooks
    - `src/arch/<pack>/arch_tc2_table.cuh` — static per-shape decode TC2 winner table
    - `src/arch/<pack>/arch_pf_gemm_hook.cuh` — specialized MoE / dense prefill Tensor-Core GEMM kernels

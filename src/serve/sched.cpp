@@ -13,6 +13,8 @@
 #include "spec/philox.h"
 #include "spec/prose.h"
 
+#include <nlohmann/json.hpp>
+
 namespace vx::serve {
 
 using Clock = std::chrono::steady_clock;
@@ -105,6 +107,7 @@ struct Scheduler::RadixNode {
 
 struct Scheduler::LaneRun {
   bool busy = false;
+  int reserved_kv_pages = 0;
   std::vector<DecodeItem> items;
   std::vector<Req*> who;
   Clock::time_point t0{};
@@ -134,7 +137,9 @@ Scheduler::Scheduler(Backend& b, const SchedConfig& c) : b_(b), c_(c) {
 Scheduler::~Scheduler() { stop(); }
 
 void Scheduler::add_replica(Backend& b) {
-  peer_replicas_.push_back(std::make_unique<Scheduler>(b, c_));
+  auto rep = std::make_unique<Scheduler>(b, c_);
+  rep->replica_tag_ = static_cast<uint64_t>(peer_replicas_.size() + 1) << 48;
+  peer_replicas_.push_back(std::move(rep));
 }
 
 uint64_t Scheduler::submit(GenRequest g) {
@@ -198,7 +203,7 @@ uint64_t Scheduler::submit_local(GenRequest g) {
     }
   }
   // Queue depth cap (adapted from BASALT src/server/service.py, MIT):
-  // reject immediately when the waiting queue is at capacity so callers receive HTTP 429 instead of unbounded latency.
+  // reject immediately when the waiting queue is at capacity so callers receive HTTP 503 instead of unbounded latency.
   const int prev_q = queued_count_.fetch_add(1, std::memory_order_acq_rel);
   if (c_.max_queue > 0 && prev_q >= c_.max_queue) {
     queued_count_.fetch_sub(1, std::memory_order_acq_rel);
@@ -219,9 +224,17 @@ uint64_t Scheduler::submit_local(GenRequest g) {
   r->prefill_path = c_.prefill_path;
   r->t_submit = Clock::now();
   inflight_.fetch_add(1, std::memory_order_relaxed);
-  uint64_t id;
+  uint64_t id = 0;
   {
     std::lock_guard lk(mu_);
+    if (stop_) {
+      queued_count_.fetch_sub(1, std::memory_order_acq_rel);
+      inflight_.fetch_sub(1, std::memory_order_relaxed);
+      Usage u_stop;
+      u_stop.error_status = 503;
+      safe_on_done(r->g.sink.get(), Finish::Cancel, u_stop, "server shutting down");
+      return 0;
+    }
     id = r->id = next_id_++;
     inbox_.push_back(std::move(r));
   }
@@ -248,12 +261,14 @@ void Scheduler::request_sleep() {
   for (auto& p : peer_replicas_) p->request_sleep();
   std::lock_guard lk(mu_);
   want_sleep_ = true;
+  want_wake_ = false;
   cv_.notify_all();
 }
 void Scheduler::request_wake() {
   for (auto& p : peer_replicas_) p->request_wake();
   std::lock_guard lk(mu_);
   want_wake_ = true;
+  want_sleep_ = false;
   cv_.notify_all();
 }
 
@@ -303,9 +318,59 @@ SchedStats Scheduler::stats() const {
   return out;
 }
 
+BackendStats Scheduler::aggregate_backend_stats() const {
+  BackendStats out = b_.stats();
+  for (const auto& p : peer_replicas_) {
+    const BackendStats ps = p->aggregate_backend_stats();
+    out.windows += ps.windows;
+    out.decode_rows += ps.decode_rows;
+    out.prefill_tokens += ps.prefill_tokens;
+    out.decode_ms += ps.decode_ms;
+    out.prefill_ms += ps.prefill_ms;
+    out.snapshots += ps.snapshots;
+    out.restores += ps.restores;
+    out.snapshot_ms += ps.snapshot_ms;
+    out.restore_ms += ps.restore_ms;
+    out.misses += ps.misses;
+    out.miss_bytes += ps.miss_bytes;
+  }
+  return out;
+}
+
 std::string Scheduler::status_json() const {
-  std::lock_guard lk(stat_mu_);
-  return status_;
+  std::string local;
+  {
+    std::lock_guard lk(stat_mu_);
+    local = status_;
+  }
+  if (peer_replicas_.empty()) return local;
+  try {
+    nlohmann::json merged = local.empty() ? nlohmann::json::object() : nlohmann::json::parse(local);
+    if (!merged.is_object()) merged = nlohmann::json::object();
+    if (!merged.contains("requests") || !merged["requests"].is_array()) merged["requests"] = nlohmann::json::array();
+    if (!merged.contains("cache") || !merged["cache"].is_array()) merged["cache"] = nlohmann::json::array();
+    int64_t rx_total = merged.value("radix_nodes", int64_t{0});
+    bool all_sleeping = merged.value("sleeping", false);
+    for (const auto& p : peer_replicas_) {
+      const std::string ps = p->status_json();
+      if (ps.empty()) continue;
+      const nlohmann::json pj = nlohmann::json::parse(ps);
+      if (!pj.is_object()) continue;
+      all_sleeping = all_sleeping && pj.value("sleeping", false);
+      rx_total += pj.value("radix_nodes", int64_t{0});
+      if (pj.contains("requests") && pj["requests"].is_array()) {
+        for (const auto& item : pj["requests"]) merged["requests"].push_back(item);
+      }
+      if (pj.contains("cache") && pj["cache"].is_array()) {
+        for (const auto& item : pj["cache"]) merged["cache"].push_back(item);
+      }
+    }
+    merged["sleeping"] = all_sleeping;
+    merged["radix_nodes"] = rx_total;
+    return merged.dump();
+  } catch (const std::exception&) {
+    return local;
+  }
 }
 
 bool Scheduler::backend_faulted() const {
@@ -352,20 +417,23 @@ void Scheduler::loop() {
       while (!inbox_.empty()) {
         queue_.push_back(std::move(inbox_.front()));
         inbox_.pop_front();
+        admit_blocked_ = false;
       }
       if (stop_) break;
       cancels.swap(cancel_ids_);
       std::swap(sleep_req, want_sleep_);
       std::swap(wake_req, want_wake_);
     }
+    if (sleep_req) sleep_pending_ = true;
+    if (wake_req) sleep_pending_ = false;
     for (uint64_t id : cancels) {
       for (auto& r : queue_)
         if (r->id == id) finish(*r, Finish::Cancel);
       for (auto& r : active_)
         if (r->id == id && r->state != Req::State::Done) {
-          if (r->lane >= 0) r->cancel_pending = true;  // Async lane in flight: it ends when that lane drains
+          if (r->lane >= 0 || any_lane_busy()) r->cancel_pending = true;  // Async lane in flight: end once lanes drain
           else {
-            if (b_.has_inflight_overlap()) {
+            if (!backend_faulted_ && b_.has_inflight_overlap()) {
               try {
                 b_.abort_inflight_overlap();
               } catch (const std::exception& e) {
@@ -432,23 +500,17 @@ void Scheduler::loop() {
       continue;
     }
     bool worked = false;
-    auto drain_lanes_quietly = [&]() {
-      for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
-        LaneRun& run = *lanes_[static_cast<size_t>(l)];
-        if (!run.busy) continue;
-        try {
-          b_.decode_wait(l);
-        } catch (const std::exception&) {
-        }
-        for (Req* r : run.who) r->lane = -1;
-        run.items.clear();
-        run.who.clear();
-        run.busy = false;
-      }
-    };
     auto handle_tick_error = [&](bool req_scoped, int target_slot, int err_status, const std::string& what) {
       std::vector<int> win_slots;
       win_slots.swap(decode_window_slots_);
+      for (const auto& lp : lanes_) {
+        if (lp && lp->busy) {
+          for (const Req* lr : lp->who) {
+            if (lr && lr->slot >= 0 && std::find(win_slots.begin(), win_slots.end(), lr->slot) == win_slots.end())
+              win_slots.push_back(lr->slot);
+          }
+        }
+      }
       if (!req_scoped) {
         std::lock_guard lk(stat_mu_);
         backend_faulted_ = true;
@@ -506,15 +568,46 @@ void Scheduler::loop() {
           if (r->state != Req::State::Done) finish(*r, Finish::Error, what, 503);
       }
       tick_prefill_id_ = 0;
+      if (backend_faulted_) {
+        std::string fmsg;
+        {
+          std::lock_guard lk(stat_mu_);
+          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+        }
+        for (auto& r : active_)
+          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      }
       std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
       if (backend_faulted_) {
+        std::string fmsg;
+        {
+          std::lock_guard lk(stat_mu_);
+          fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+        }
         for (auto& r : queue_)
-          if (r->state != Req::State::Done) finish(*r, Finish::Error, backend_fault_msg_, 503);
+          if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
         std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
       }
       worked = true;
     };
-    if (!b_.sleeping()) {
+    auto fail_on_latched_fault = [&]() {
+      if (!backend_faulted_) return;
+      std::string fmsg;
+      {
+        std::lock_guard lk(stat_mu_);
+        fmsg = backend_fault_msg_.empty() ? "backend faulted" : "backend faulted: " + backend_fault_msg_;
+      }
+      drain_lanes_quietly();
+      for (auto& r : active_)
+        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+      for (auto& r : queue_)
+        if (r->state != Req::State::Done) finish(*r, Finish::Error, fmsg, 503);
+      std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
+    };
+    if (backend_faulted_) {
+      fail_on_latched_fault();
+    } else if (!b_.sleeping()) {
       try {
         worked = tick();
       } catch (const RequestError& re) {
@@ -526,19 +619,28 @@ void Scheduler::loop() {
       } catch (const std::exception& e) {
         handle_tick_error(false, -1, 503, e.what());
       }
+      if (backend_faulted_) {
+        fail_on_latched_fault();
+        worked = true;
+      }
     }
     if (worked) idle_since = Clock::now();
     const bool idle = queue_.empty() && active_.empty();
     if (idle && !backend_faulted_ && !b_.sleeping() &&
-        (sleep_req || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
-      for (size_t i = cache_.size(); i-- > 0;)  // parked slots go with the device state
-        if (cache_[i].slot >= 0) drop_cached(i);
-      clear_radix_cache();
-      try {
-        b_.sleep();
-      } catch (const std::exception& e) {
-        latch_if_device_fault(e);
+        (sleep_pending_ || (c_.idle_sleep_s > 0 && ms_between(idle_since, Clock::now()) > 1000.0 * c_.idle_sleep_s))) {
+      sleep_pending_ = false;
+      const bool drop_pp_snaps = (b_.info().kv_bytes_per_token == 0);
+      for (size_t i = cache_.size(); i-- > 0 && !backend_faulted_;)  // parked slots (and PP snapshots cleared on sleep) go with device state
+        if (cache_[i].slot >= 0 || drop_pp_snaps) drop_cached(i);
+      if (!backend_faulted_) clear_radix_cache();
+      if (!backend_faulted_) {
+        try {
+          b_.sleep();
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+        }
       }
+      if (!b_.sleeping()) idle_since = Clock::now();
     }
     const int rx_held = radix_checkpoint_count();
     {
@@ -552,7 +654,8 @@ void Scheduler::loop() {
       JsonWriter j;
       j.begin_object().key("sleeping").value(b_.sleeping()).key("requests").begin_array();
       auto row = [&](const Req& r, const char* where) {
-        j.begin_object().key("id").value(r.id).key("state").value(where).key("slot").value(r.slot);
+        const uint64_t pub_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
+        j.begin_object().key("id").value(pub_id).key("state").value(where).key("slot").value(r.slot);
         j.key("priority").value(r.g.priority).key("prompt").value(static_cast<int64_t>(r.g.prompt.size()));
         j.key("fed").value(static_cast<int64_t>(r.fed)).key("generated").value(r.generated).end_object();
       };
@@ -570,10 +673,7 @@ void Scheduler::loop() {
       cv_.wait_for(lk, std::chrono::milliseconds(20), [&] { return stop_ || !inbox_.empty() || !cancel_ids_.empty() || want_sleep_ || want_wake_; });
     }
   }
-  try {
-    drain_lanes();
-  } catch (const std::exception&) {
-  }
+  drain_lanes_quietly();
   for (auto& r : queue_) finish(*r, Finish::Cancel);
   for (auto& r : active_)
     if (r->state != Req::State::Done) finish(*r, Finish::Cancel);
@@ -591,6 +691,7 @@ void Scheduler::loop() {
 
 int Scheduler::take_slot() {
   for (;;) {
+    if (backend_faulted_) return -1;
     const int s = b_.open();
     if (s >= 0) return s;
     size_t lru = cache_.size();  // close the least recently used parked slot
@@ -599,9 +700,12 @@ int Scheduler::take_slot() {
     if (lru == cache_.size()) return -1;
     if (radix_on_ && cache_[lru].snap < 0 &&
         static_cast<int>(cache_[lru].tokens.size()) >= c_.min_reuse_tokens) {
-      if (radix_insert(cache_[lru].tokens, cache_[lru].slot, cache_[lru].prefill_path,
-                       cache_[lru].logits, cache_[lru].shared)) {
+      const bool inserted = radix_insert(cache_[lru].tokens, cache_[lru].slot, cache_[lru].prefill_path,
+                                         cache_[lru].logits, cache_[lru].shared);
+      if (backend_faulted_) return -1;
+      if (inserted) {
         drop_cached(lru);
+        if (backend_faulted_) return -1;
         continue;
       }
     }
@@ -611,35 +715,45 @@ int Scheduler::take_slot() {
       SnapshotId snap = -1;
       try {
         snap = b_.snapshot(cache_[lru].slot);
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
         snap = -1;
       }
+      if (backend_faulted_) return -1;
       if (snap >= 0) {
-        b_.close(cache_[lru].slot);
+        const int old_slot = cache_[lru].slot;
         cache_[lru].slot = -1;
         cache_[lru].snap = snap;
+        try {
+          b_.close(old_slot);
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+        }
+        if (backend_faulted_) return -1;
         {
           std::lock_guard lk(stat_mu_);
           st_.snapshots++;
         }
         trim_cache();
+        if (backend_faulted_) return -1;
         continue;
       }
     }
     drop_cached(lru);
+    if (backend_faulted_) return -1;
   }
 }
 
 void Scheduler::drop_cached(size_t i) {
   Cached& e = cache_[i];
-  if (e.slot >= 0) {
+  if (e.slot >= 0 && !backend_faulted_) {
     try {
       b_.close(e.slot);
     } catch (const std::exception& ex) {
       latch_if_device_fault(ex);
     }
   }
-  if (e.snap >= 0) {
+  if (e.snap >= 0 && !backend_faulted_) {
     try {
       b_.drop(e.snap);
     } catch (const std::exception& ex) {
@@ -659,25 +773,28 @@ int Scheduler::pages_for_growth(size_t cur_len, size_t add_len) const {
 }
 
 int Scheduler::ensure_free_kv_pages(int need_pages) {
+  if (backend_faulted_) return 0;
   if (need_pages <= 0 || b_.kv_total_pages() < 0) return std::numeric_limits<int>::max();
   int free_p = b_.kv_free_pages();
   if (free_p < 0 || free_p >= need_pages) return free_p;
   if (radix_on_) {
-    while (free_p >= 0 && free_p < need_pages && radix_checkpoint_count() > 0) {
+    while (!backend_faulted_ && free_p >= 0 && free_p < need_pages && radix_checkpoint_count() > 0) {
       if (evict_radix_leaves(need_pages - free_p) <= 0) break;
+      if (backend_faulted_) return 0;
       free_p = b_.kv_free_pages();
     }
   }
-  while (free_p >= 0 && free_p < need_pages) {
+  while (!backend_faulted_ && free_p >= 0 && free_p < need_pages) {
     size_t lru = cache_.size();
     for (size_t i = 0; i < cache_.size(); ++i) {
       if (cache_[i].slot >= 0 && (lru == cache_.size() || cache_[i].last < cache_[lru].last)) lru = i;
     }
     if (lru == cache_.size()) break;
     drop_cached(lru);
+    if (backend_faulted_) return 0;
     free_p = b_.kv_free_pages();
   }
-  return free_p;
+  return backend_faulted_ ? 0 : free_p;
 }
 
 bool Scheduler::can_save_snapshot(size_t n_tokens, size_t n_logits) const {
@@ -734,6 +851,7 @@ void Scheduler::clear_radix_cache() {
     pinned_prefix_id_ = -1;
   }
   for (PrefixId id : ids) {
+    if (backend_faulted_) break;
     try {
       b_.drop_prefix(id);
     } catch (const std::exception& ex) {
@@ -789,7 +907,7 @@ void Scheduler::drop_radix_prefix(PrefixId id) {
       }
     }
   }
-  if (dropped_here) {
+  if (dropped_here && !backend_faulted_) {
     try {
       b_.drop_prefix(id);
     } catch (const std::exception& ex) {
@@ -798,13 +916,14 @@ void Scheduler::drop_radix_prefix(PrefixId id) {
   }
 }
 
-int Scheduler::evict_radix_leaves(int need_pages) {
+int Scheduler::evict_radix_leaves(int need_pages, int max_nodes) {
   std::lock_guard lk(radix_mu_);
-  if (!radix_root_ || radix_checkpoint_count_ <= 0) return 0;
+  if (backend_faulted_ || !radix_root_ || radix_checkpoint_count_ <= 0) return 0;
   const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
   const int want = std::max(1, need_pages);
   int freed_pages = 0;
-  while (freed_pages < want && radix_checkpoint_count_ > 0) {
+  int evicted_nodes = 0;
+  while (!backend_faulted_ && (max_nodes > 0 ? evicted_nodes < max_nodes : freed_pages < want) && radix_checkpoint_count_ > 0) {
     RadixNode* best = nullptr;
     bool best_leaf = false;
     auto pick_fn = [&](auto& self, RadixNode* n) -> void {
@@ -869,18 +988,26 @@ int Scheduler::evict_radix_leaves(int need_pages) {
       }
       n = p;
     }
+    const int before_free = b_.kv_free_pages();
     try {
       b_.drop_prefix(pid);
     } catch (const std::exception& ex) {
       latch_if_device_fault(ex);
     }
-    freed_pages += est;
+    if (backend_faulted_) break;
+    const int after_free = b_.kv_free_pages();
+    if (before_free >= 0 && after_free >= 0) {
+      freed_pages += std::max(0, after_free - before_free);
+    } else {
+      freed_pages += est;
+    }
+    ++evicted_nodes;
   }
-  return freed_pages;
+  return max_nodes > 0 ? evicted_nodes : freed_pages;
 }
 
 void Scheduler::trim_radix_cache() {
-  if (!radix_on_) return;
+  if (!radix_on_ || backend_faulted_) return;
   const uint64_t avail_b = platform::ram_probe().avail;
   const bool check_host_ram = (b_.info().snapshot_bytes > 0 || c_.ram_guard_gb > 0.0);
   const uint64_t reserve_b = c_.ram_guard_gb > 0.0
@@ -888,6 +1015,7 @@ void Scheduler::trim_radix_cache() {
                                  : (check_host_ram ? 1'500'000'000ULL : 0ULL);
   const uint64_t byte_cap = avail_b > reserve_b ? (avail_b - reserve_b) / 4u : 0ULL;
   for (;;) {
+    if (backend_faulted_) return;
     bool need_evict = false;
     {
       std::lock_guard lk(radix_mu_);
@@ -896,7 +1024,7 @@ void Scheduler::trim_radix_cache() {
                    (check_host_ram && radix_checkpoint_count_ > 0 && avail_b > 0 && b_.prefix_host_bytes() > byte_cap);
     }
     if (!need_evict) break;
-    if (evict_radix_leaves(1) <= 0) break;
+    if (evict_radix_leaves(1, 1) <= 0 || backend_faulted_) break;
   }
 }
 
@@ -968,6 +1096,7 @@ Scheduler::RadixNode* Scheduler::radix_match(const std::vector<int32_t>& prompt,
 
 bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, PrefillPath path,
                              const std::vector<float>& logits, bool shared) {
+  if (backend_faulted_) return false;
   bool added_snapshot = false;
   {
     std::lock_guard lk(radix_mu_);
@@ -1024,7 +1153,8 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     PrefixId pid = -1;
     try {
       pid = b_.save_prefix(slot);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
       pid = -1;
     }
     if (pid < 0) {
@@ -1048,7 +1178,8 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     if (cur->prefix_id >= 0) {
       try {
         b_.drop_prefix(cur->prefix_id);
-      } catch (const std::exception&) {
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
       }
       --radix_checkpoint_count_;
     }
@@ -1061,7 +1192,7 @@ bool Scheduler::radix_insert(const std::vector<int32_t>& tokens, int slot, Prefi
     added_snapshot = true;
   }
   if (added_snapshot) {
-    trim_radix_cache();
+    if (!backend_faulted_) trim_radix_cache();
     std::lock_guard lk(stat_mu_);
     st_.snapshots++;
   }
@@ -1076,6 +1207,7 @@ void Scheduler::trim_cache() {
                                  : (check_host_ram ? 1'500'000'000ULL : 0ULL);
   const uint64_t snap_byte_cap = avail_b > reserve_b ? (avail_b - reserve_b) / 4u : 0ULL;
   for (;;) {
+    if (backend_faulted_) return;
     int parked = 0, snaps = 0;
     uint64_t snap_bytes = 0;
     for (const auto& e : cache_) {
@@ -1098,7 +1230,9 @@ void Scheduler::trim_cache() {
       // shared system prompts go last: an unshared entry is evicted first
       if (lru == cache_.size() || (e.shared < cache_[lru].shared) || (e.shared == cache_[lru].shared && e.last < cache_[lru].last)) lru = i;
     }
+    if (lru == cache_.size()) return;
     drop_cached(lru);
+    if (backend_faulted_) return;
   }
 }
 
@@ -1138,25 +1272,32 @@ void Scheduler::lookup_reuse(Req& r) {
         if (radix_len == p.size()) logits = rnode->logits;
         pinned_prefix_id_ = pid;
       }
-      const int s = take_slot();
-      if (s < 0) {
-        std::lock_guard lk(radix_mu_);
-        pinned_prefix_id_ = -1;
-        return;  // no slot: stays queued
-      }
+      int s = -1;
       bool restored = false;
-      try {
-        restored = b_.restore_prefix(pid, s);
-      } catch (const std::exception&) {
-        restored = false;
-      }
       {
-        std::lock_guard lk(radix_mu_);
-        pinned_prefix_id_ = -1;
+        struct PinGuard {
+          std::recursive_mutex& mu;
+          PrefixId& pin;
+          ~PinGuard() {
+            std::lock_guard lk(mu);
+            pin = -1;
+          }
+        } pin_guard{radix_mu_, pinned_prefix_id_};
+        s = take_slot();
+        if (s < 0) return;  // no slot: stays queued
+        try {
+          restored = b_.restore_prefix(pid, s);
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+          restored = false;
+        }
       }
       if (!restored) {
-        try { b_.close(s); } catch (const std::exception&) {}
+        if (!backend_faulted_) {
+          try { b_.close(s); } catch (const std::exception& e) { latch_if_device_fault(e); }
+        }
         drop_radix_prefix(pid);
+        if (backend_faulted_) return;
         // take_slot() may have evicted or shifted cache_ entries; recompute before fallback lookup.
         best = find_best_cache();
       } else {
@@ -1194,17 +1335,21 @@ void Scheduler::lookup_reuse(Req& r) {
         bool restored = false;
         try {
           restored = b_.restore(snap, s);
-        } catch (const std::exception&) {
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
           restored = false;
         }
         if (!restored) {
-          try { b_.close(s); } catch (const std::exception&) {}
+          if (!backend_faulted_) {
+            try { b_.close(s); } catch (const std::exception& e) { latch_if_device_fault(e); }
+          }
           for (size_t ci = 0; ci < cache_.size(); ++ci) {
             if (cache_[ci].snap == snap) {
               drop_cached(ci);
               break;
             }
           }
+          if (backend_faulted_) return;
         } else {
           r.slot = s;
           r.fed = toks.size();
@@ -1223,6 +1368,7 @@ void Scheduler::lookup_reuse(Req& r) {
       }
     }
   }
+  if (backend_faulted_) return;
   if (r.slot < 0) {
     r.fed = 0;
     r.hist.clear();
@@ -1276,12 +1422,16 @@ void Scheduler::admit() {
     return;
   }
   const auto now = Clock::now();
-  // Queue timeout guard (adapted from BASALT src/server/service.py, MIT):
-  // fail requests that have waited longer than queue_timeout_s before occupying a slot.
-  if (c_.queue_timeout_s > 0.0 && !queue_.empty()) {
+  // Queue cancellation & timeout guard (timeout adapted from BASALT src/server/service.py, MIT):
+  // sweep cancelled or timed-out queued requests even while PP lanes or overlap remain busy.
+  if (!queue_.empty()) {
     for (auto& rq : queue_) {
-      if (rq->state != Req::State::Done && ms_between(rq->t_submit, now) > 1000.0 * c_.queue_timeout_s)
+      if (rq->state == Req::State::Done) continue;
+      if (rq->cancel_pending || safe_cancelled(rq->g.sink.get())) {
+        finish(*rq, Finish::Cancel);
+      } else if (c_.queue_timeout_s > 0.0 && ms_between(rq->t_submit, now) > 1000.0 * c_.queue_timeout_s) {
         finish(*rq, Finish::Error, std::format("queue_timeout: request waited {:.1f} s in queue (limit {:.1f} s)", ms_between(rq->t_submit, now) / 1000.0, c_.queue_timeout_s), 503);
+      }
     }
     std::erase_if(queue_, [](const auto& r) { return r->state == Req::State::Done; });
   }
@@ -1293,8 +1443,15 @@ void Scheduler::admit() {
     last_ram_check_ = now;
     const uint64_t guard_bytes = static_cast<uint64_t>(c_.ram_guard_gb * 1e9);
     if (platform::ram_probe().avail < guard_bytes && !b_.has_inflight_overlap()) {
-      while (!cache_.empty()) drop_cached(cache_.size() - 1);
-      clear_radix_cache();
+      if (any_lane_busy()) {
+        drain_lanes();
+        std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+        if (backend_faulted_) return;
+      }
+      while (!cache_.empty() && !backend_faulted_) drop_cached(cache_.size() - 1);
+      if (!backend_faulted_) clear_radix_cache();
+      if (backend_faulted_) return;
+      admit_blocked_ = false;
       const uint64_t avail_after = platform::ram_probe().avail;
       if (avail_after < guard_bytes) {
         const std::string msg = std::format("ram_guard: available host RAM ({:.2f} GB) dropped below --ram-guard-gb ({:.2f} GB); request stopped to prevent swap stall",
@@ -1309,7 +1466,14 @@ void Scheduler::admit() {
       }
     }
   }
-  if (b_.has_inflight_overlap()) return;  // drain the in-flight L1 PW window (any_pf=!queue_.empty() sets more_follows=false) before slot/snapshot ops
+  if (any_lane_busy() && !b_.has_inflight_overlap() && !queue_.empty() &&
+      static_cast<int>(active_.size()) < c_.max_active && !admit_blocked_) {
+    drain_lanes();
+    std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+    if (backend_faulted_) return;
+  }
+  if (b_.has_inflight_overlap() || any_lane_busy()) return;  // drain in-flight L1 PW / async PP lanes before slot/snapshot ops
+  admit_blocked_ = false;
   std::stable_sort(queue_.begin(), queue_.end(), [](const auto& a, const auto& b) { return a->g.priority > b->g.priority; });
   auto calc_reserved_active_pages = [&]() -> int {
     if (b_.kv_total_pages() < 0) return 0;
@@ -1360,9 +1524,13 @@ void Scheduler::admit() {
         const int need_admit_pages = std::max(1, static_cast<int>(pages_for_len(first_slice)));
         int total_need_pages = calc_reserved_active_pages() + need_admit_pages;
         const int free_pages = ensure_free_kv_pages(total_need_pages);
+        if (backend_faulted_) break;
         total_need_pages = calc_reserved_active_pages() + need_admit_pages;
         if (free_pages >= 0 && free_pages < total_need_pages) {
-          if (!active_.empty()) break;  // active requests hold KV pages: keep queued requests waiting
+          if (!active_.empty()) {
+            admit_blocked_ = true;
+            break;  // active requests hold KV pages: keep queued requests waiting
+          }
           finish(r, Finish::Error, std::format("KV page pool exhausted ({} free pages, need {})", free_pages, need_admit_pages), 503);
           queue_.erase(queue_.begin() + static_cast<std::ptrdiff_t>(qi));
           continue;
@@ -1379,7 +1547,14 @@ void Scheduler::admit() {
                            ? PrefillPath::CertainChain : PrefillPath::Existing;
     }
     lookup_reuse(r);
-    if (r.slot < 0) break;  // every slot busy: keep the order, wait
+    if (backend_faulted_) {
+      r.slot = -1;
+      break;
+    }
+    if (r.slot < 0) {
+      admit_blocked_ = true;
+      break;  // every slot busy: keep the order, wait
+    }
     r.t_admit = Clock::now();
     r.u.queue_ms = ms_between(r.t_submit, r.t_admit);
     r.u.prompt = static_cast<int>(r.g.prompt.size());
@@ -1430,6 +1605,7 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
   bool saved_radix = false;
   if (r.g.reuse && radix_on_ && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens) {
     saved_radix = radix_insert(r.g.prompt, r.slot, r.prefill_path, logits, false);
+    if (backend_faulted_) return;
   }
   if (!saved_radix && r.g.reuse && c_.max_snapshots > 0 && static_cast<int>(r.g.prompt.size()) >= c_.min_reuse_tokens &&
       b_.info().snapshots && can_save_snapshot(r.g.prompt.size(), logits.size()) &&
@@ -1439,15 +1615,18 @@ void Scheduler::after_prompt(Req& r, const std::vector<float>& logits) {
     SnapshotId s = -1;
     try {
       s = b_.snapshot(r.slot);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
       s = -1;
     }
+    if (backend_faulted_) return;
     if (s >= 0) {
       cache_.push_back(Cached{r.g.prompt, s, -1, false, logits, ++clock_, r.prefill_path});
       std::lock_guard lk(stat_mu_);
       st_.snapshots++;
     }
     trim_cache();
+    if (backend_faulted_) return;
   }
   sample_first(r, logits);
 }
@@ -1542,6 +1721,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
   r.state = Req::State::Done;
   if (was_queued) queued_count_.fetch_sub(1, std::memory_order_relaxed);
   inflight_.fetch_sub(1, std::memory_order_relaxed);
+  r.u.request_id = replica_tag_ | (r.id & 0x0000FFFFFFFFFFFFull);
   r.u.total_ms = ms_between(r.t_submit, Clock::now());
   if (err_status > 0) r.u.error_status = err_status;
   safe_on_done(r.g.sink.get(), f, r.u, err);
@@ -1551,8 +1731,9 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
     if (f == Finish::Cancel) st_.cancelled++;
     if (f == Finish::Error) st_.errors++;
   }
+  admit_blocked_ = false;
   if (r.slot < 0) return;
-  if (b_.has_inflight_overlap()) {
+  if (!backend_faulted_ && b_.has_inflight_overlap()) {
     try {
       b_.abort_inflight_overlap();
     } catch (const std::exception& e) {
@@ -1574,7 +1755,7 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
   if (park) {
     cache_.push_back(Cached{std::move(r.hist), -1, r.slot, false, {}, ++clock_, r.prefill_path});
     trim_cache();
-  } else {
+  } else if (!backend_faulted_) {
     try {
       b_.close(r.slot);
     } catch (const std::exception& e) {
@@ -1582,25 +1763,37 @@ void Scheduler::finish(Req& r, Finish f, const std::string& err, int err_status)
     }
   }
   r.slot = -1;
+  admit_blocked_ = false;
 }
 
 bool Scheduler::tick() {
-  for (auto& r : active_)
-    if (r->state != Req::State::Done && safe_cancelled(r->g.sink.get())) {
-      if (r->lane >= 0) r->cancel_pending = true;  // Async lane in flight: it ends when that lane drains
-      else {
-        if (b_.has_inflight_overlap()) {
-          try {
-            b_.abort_inflight_overlap();
-          } catch (const std::exception& e) {
-            latch_if_device_fault(e);
-          }
-        }
-        finish(*r, Finish::Cancel);
-      }
+  auto finish_unlaned_cancels = [&]() {
+    bool need_drain = false;
+    for (auto& r : active_) {
+      if (r->state == Req::State::Done) continue;
+      if (!r->cancel_pending && !safe_cancelled(r->g.sink.get())) continue;
+      r->cancel_pending = true;
+      if (r->lane < 0 && any_lane_busy()) need_drain = true;
     }
-  std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+    if (need_drain) drain_lanes();
+    for (auto& r : active_) {
+      if (r->state == Req::State::Done || !r->cancel_pending) continue;
+      if (r->lane >= 0 || any_lane_busy()) continue;
+      if (!backend_faulted_ && b_.has_inflight_overlap()) {
+        try {
+          b_.abort_inflight_overlap();
+        } catch (const std::exception& e) {
+          latch_if_device_fault(e);
+        }
+      }
+      finish(*r, Finish::Cancel);
+    }
+    std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+  };
+  finish_unlaned_cancels();
+  if (backend_faulted_) return true;
   admit();
+  if (backend_faulted_) return true;
   if (active_.empty()) return false;
   {
     std::lock_guard lk(stat_mu_);
@@ -1616,7 +1809,7 @@ bool Scheduler::tick() {
   auto pick_next_prefill = [&](bool allow_short_boost) -> Req* {
     Req* cand = nullptr;
     for (auto& r : active_) {
-      if (r->state != Req::State::Prefill) continue;
+      if (r->state != Req::State::Prefill || r->cancel_pending) continue;
       if (!cand) {
         cand = r.get();
         continue;
@@ -1639,9 +1832,21 @@ bool Scheduler::tick() {
   bool prefill_kv_blocked = false;
   Req* pf = pick_next_prefill(!c_.reproducible && short_pf_streak_ < 8);
   if (pf && !b_.has_inflight_overlap()) {
+    const uint64_t pf_id = pf->id;
+    drain_lanes();  // prefill runs only with no lane in flight
+    finish_unlaned_cancels();
+    if (backend_faulted_) return true;
+    pf = nullptr;
+    for (auto& cand : active_) {
+      if (cand->id == pf_id && cand->state == Req::State::Prefill && !cand->cancel_pending) {
+        pf = cand.get();
+        break;
+      }
+    }
+  }
+  if (pf && !b_.has_inflight_overlap()) {
     const bool was_short_unfed = is_short_unfed(*pf);
     tick_prefill_id_ = pf->id;
-    drain_lanes();  // prefill runs only with no lane in flight
     if (sg_.phase == 1 || sg_.phase == 2) {  // a prefill inside a probe would bias it: start the phase again
       sg_.win = 0;
       sg_.tok0 = tokens_out_;
@@ -1711,7 +1916,14 @@ bool Scheduler::tick() {
           const double seed_hi = interleave_max_override > 0 ? static_cast<double>(interleave_max_override) : 512.0;
           n = std::max(static_cast<double>(c_.prefill_chunk_min), std::min(256.0, seed_hi));
         }
-        chunk = std::min(chunk, static_cast<size_t>(std::max(1.0, std::floor(n))));
+        if (std::isfinite(n)) {
+          const double nf = std::floor(n);
+          if (nf < static_cast<double>(chunk)) {
+            chunk = static_cast<size_t>(std::max(1.0, nf));
+          }
+        } else if (n < 0.0) {
+          chunk = std::min(chunk, size_t{1});
+        }
       }
       if (cap > 0) chunk = std::min(chunk, static_cast<size_t>(cap));
       if (radix_on_ && chunk < segment) {
@@ -1727,6 +1939,10 @@ bool Scheduler::tick() {
       int need_p = b_.kv_pages_needed(r.slot, r.fed, chunk);
       if (need_p > 0) {
         const int free_p = ensure_free_kv_pages(need_p);
+        if (backend_faulted_) {
+          tick_prefill_id_ = 0;
+          return true;
+        }
         need_p = b_.kv_pages_needed(r.slot, r.fed, chunk);
         if (free_p >= 0 && free_p < need_p) {
           const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
@@ -1740,8 +1956,17 @@ bool Scheduler::tick() {
           } else {
             can_run_prefill = false;
             prefill_kv_blocked = true;
-            if (active_.size() <= 1) {
-              finish(r, Finish::Error, "KV page pool exhausted during prefill", 503);
+            const bool any_dec = std::any_of(active_.begin(), active_.end(),
+                                             [](const auto& a) { return a->state == Req::State::Decode; });
+            if (active_.size() <= 1 || (!any_dec && !b_.has_inflight_overlap())) {
+              Req* victim = &r;
+              for (auto it = active_.rbegin(); it != active_.rend(); ++it) {
+                if ((*it)->state == Req::State::Prefill && it->get() != &r) {
+                  victim = it->get();
+                  break;
+                }
+              }
+              finish(*victim, Finish::Error, "KV page pool exhausted during prefill", 503);
             }
           }
         }
@@ -1776,14 +2001,34 @@ bool Scheduler::tick() {
         const std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + r.g.shared_prefix);
         bool saved_rx = false;
         if (radix_on_) saved_rx = radix_insert(pre, r.slot, r.prefill_path, {}, true);
+        if (backend_faulted_) {
+          tick_prefill_id_ = 0;
+          return true;
+        }
         if (!saved_rx && c_.max_snapshots > 0 && b_.info().snapshots) {
-          const SnapshotId s = can_save_snapshot(static_cast<size_t>(r.g.shared_prefix), 0) ? b_.snapshot(r.slot) : -1;
+          SnapshotId s = -1;
+          if (can_save_snapshot(static_cast<size_t>(r.g.shared_prefix), 0)) {
+            try {
+              s = b_.snapshot(r.slot);
+            } catch (const std::exception& e) {
+              latch_if_device_fault(e);
+              s = -1;
+            }
+          }
+          if (backend_faulted_) {
+            tick_prefill_id_ = 0;
+            return true;
+          }
           if (s >= 0) {
             cache_.push_back(Cached{pre, s, -1, true, {}, ++clock_, r.prefill_path});
             std::lock_guard lk(stat_mu_);
             st_.snapshots++;
           }
           trim_cache();
+          if (backend_faulted_) {
+            tick_prefill_id_ = 0;
+            return true;
+          }
         }
       } else if (!last && radix_on_ && r.g.reuse) {
         const size_t pt = static_cast<size_t>(std::max(1, b_.info().page_tokens));
@@ -1791,6 +2036,10 @@ bool Scheduler::tick() {
           std::vector<int32_t> pre(r.g.prompt.begin(), r.g.prompt.begin() + static_cast<std::ptrdiff_t>(r.fed));
           (void)radix_insert(pre, r.slot, r.prefill_path, {}, false);
         }
+      }
+      if (backend_faulted_) {
+        tick_prefill_id_ = 0;
+        return true;
       }
       if (last) after_prompt(r, items[0].logits);
     }
@@ -1801,12 +2050,22 @@ bool Scheduler::tick() {
   const bool any_pf_left = !queue_.empty() ||
                            std::any_of(active_.begin(), active_.end(),
                                        [](const auto& a) { return a->state == Req::State::Prefill; });
+  if (backend_faulted_) return true;
   if (!any_pf_left && !ws_lent_idle_ && !b_.has_inflight_overlap()) {
-    try {
-      (void)b_.release_prefill_workspace();
-    } catch (const std::exception&) {
+    if (any_lane_busy()) {
+      drain_lanes();
+      std::erase_if(active_, [](const auto& r) { return r->state == Req::State::Done; });
+      if (backend_faulted_) return true;
     }
-    ws_lent_idle_ = true;
+    if (!b_.has_inflight_overlap()) {
+      try {
+        (void)b_.release_prefill_workspace();
+      } catch (const std::exception& e) {
+        latch_if_device_fault(e);
+      }
+      ws_lent_idle_ = true;
+      if (backend_faulted_) return true;
+    }
   }
 
   // ---- decode: one window (every decoding request up to its rows, round-robin when full), or two async lanes
@@ -1825,11 +2084,13 @@ bool Scheduler::tick() {
     if (use_lanes(n_dec)) {
       for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
         finish_lane(l);
+        if (backend_faulted_) break;
         launch_lane(l, n_dec);
+        if (backend_faulted_) break;
       }
     } else {
       drain_lanes();
-      decode_window_sync();
+      if (!backend_faulted_) decode_window_sync();
     }
   } else if (n_dec == 0 && !any_pf_left) {
     short_pf_streak_ = 0;
@@ -1977,6 +2238,7 @@ void Scheduler::decode_window_sync() {
       int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
       if (need_p > 0) {
         int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
+        if (backend_faulted_) return;
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
         while (need > 1 && need_p > avail_p) {
           --need;
@@ -2044,13 +2306,14 @@ void Scheduler::apply_window(LaneRun& run, double us, int lane) {
   }
   run.items.clear();
   run.who.clear();
+  run.reserved_kv_pages = 0;
   run.busy = false;
 }
 
 // Each async lane takes about its share of the decoding requests (those not in the other lane's window).
 void Scheduler::launch_lane(int lane, int n_decoding) {
   LaneRun& run = *lanes_[static_cast<size_t>(lane)];
-  if (run.busy) return;
+  if (run.busy || backend_faulted_) return;
   auto dec = eligible_sorted(active_);
   if (dec.empty()) return;
   const int rows = std::max(1, b_.info().max_rows);
@@ -2058,6 +2321,39 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   const int m = std::min({static_cast<int>(dec.size()), share, rows});
   int used = 0, taken = 0;
   const bool check_kv = b_.kv_total_pages() >= 0;
+  bool any_other_busy = false;
+  int other_reserved = 0;
+  for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
+    if (l != lane && lanes_[static_cast<size_t>(l)]->busy) {
+      any_other_busy = true;
+      other_reserved += lanes_[static_cast<size_t>(l)]->reserved_kv_pages;
+    }
+  }
+  if (check_kv && !any_other_busy) {
+    // Safe point with zero lanes in flight: pre-evict enough cached KV pages for 1-token growth
+    // of all eligible decoders so a lower-priority peer lane cannot starve when any_other_busy is true.
+    int all_min_need = 0;
+    for (Req* r : dec) all_min_need += std::max(0, b_.kv_pages_needed(r->slot, r->hist.size(), 1));
+    if (all_min_need > 0) {
+      (void)ensure_free_kv_pages(all_min_need);
+      if (backend_faulted_) return;
+    }
+  } else if (check_kv && any_other_busy) {
+    // Prevent steady-state starvation of the highest-priority eligible decoder when evictable cached
+    // KV pages exist: pause launching lower-priority items on this lane so the peer lane drains on the
+    // next step (!any_other_busy) and evicts cached pages for dec[0].
+    const int avail_now = std::max(0, b_.kv_free_pages() - other_reserved);
+    const int top_min_need = std::max(0, b_.kv_pages_needed(dec[0]->slot, dec[0]->hist.size(), 1));
+    const bool has_evictable_cache =
+        (radix_on_ && radix_checkpoint_count() > 0) ||
+        std::any_of(cache_.begin(), cache_.end(), [](const Cached& e) { return e.slot >= 0; });
+    if (top_min_need > avail_now && has_evictable_cache) return;
+  }
+  int peer_min_need = 0;
+  if (check_kv && !any_other_busy) {
+    for (size_t j = static_cast<size_t>(m); j < dec.size(); ++j)
+      peer_min_need += std::max(0, b_.kv_pages_needed(dec[j]->slot, dec[j]->hist.size(), 1));
+  }
   int reserved_kv_pages = 0;
   const bool offload = b_.info().expert_residency < 0.999;
   const int multi_mode = [] {
@@ -2091,13 +2387,29 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
     if (check_kv) {
       int need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
       if (need_p > 0) {
-        int avail_p = ensure_free_kv_pages(reserved_kv_pages + need_p) - reserved_kv_pages;
+        // Do not evict radix/parked KV pages while a peer PP lane is executing on GPU stages,
+        // and reserve peer_min_need when !any_other_busy so speculative draft nodes cannot steal
+        // pre-evicted 1-token growth pages needed by the peer lane.
+        int free_p = any_other_busy ? b_.kv_free_pages()
+                                    : ensure_free_kv_pages(reserved_kv_pages + need_p + peer_min_need);
+        if (backend_faulted_) {
+          for (Req* w : run.who) w->lane = -1;
+          run.items.clear();
+          run.who.clear();
+          run.reserved_kv_pages = 0;
+          return;
+        }
+        int avail_p = std::max(0, free_p - other_reserved - reserved_kv_pages);
+        int avail_for_spec = std::max(0, avail_p - peer_min_need);
         need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
-        while (need > 1 && need_p > avail_p) {
+        while (need > 1 && need_p > avail_for_spec) {
           --need;
           need_p = b_.kv_pages_needed(r->slot, r->hist.size(), static_cast<size_t>(need));
         }
-        if (need_p > avail_p) continue;
+        if (need_p > avail_p) {
+          if (!any_other_busy) peer_min_need += std::max(0, b_.kv_pages_needed(r->slot, r->hist.size(), 1));
+          continue;
+        }
         reserved_kv_pages += need_p;
       }
     }
@@ -2108,9 +2420,6 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
     r->lane = lane;
   }
   if (run.items.empty()) {
-    bool any_other_busy = false;
-    for (int l = 0; l < static_cast<int>(lanes_.size()); ++l)
-      if (l != lane && lanes_[static_cast<size_t>(l)]->busy) any_other_busy = true;
     if (check_kv && !any_other_busy) {
       Req* victim = nullptr;
       for (Req* r : dec) {
@@ -2124,9 +2433,25 @@ void Scheduler::launch_lane(int lane, int n_decoding) {
   decode_window_slots_.reserve(run.who.size());
   for (const Req* r : run.who) decode_window_slots_.push_back(r->slot);
   run.t0 = Clock::now();
+  try {
+    b_.decode_launch(lane, run.items);
+  } catch (...) {
+    for (Req* r : run.who) r->lane = -1;
+    run.items.clear();
+    run.who.clear();
+    run.reserved_kv_pages = 0;
+    run.busy = false;
+    throw;
+  }
+  run.reserved_kv_pages = reserved_kv_pages;
   run.busy = true;
-  b_.decode_launch(lane, run.items);
   decode_window_slots_.clear();
+}
+
+bool Scheduler::any_lane_busy() const {
+  for (const auto& lp : lanes_)
+    if (lp && lp->busy) return true;
+  return false;
 }
 
 void Scheduler::finish_lane(int lane) {
@@ -2143,6 +2468,32 @@ void Scheduler::finish_lane(int lane) {
 
 void Scheduler::drain_lanes() {
   for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) finish_lane(l);
+}
+
+void Scheduler::drain_lanes_quietly() {
+  for (int l = 0; l < static_cast<int>(lanes_.size()); ++l) {
+    LaneRun& run = *lanes_[static_cast<size_t>(l)];
+    if (!run.busy) continue;
+    try {
+      b_.decode_wait(l);
+    } catch (const std::exception& e) {
+      latch_if_device_fault(e);
+    } catch (...) {
+    }
+    for (Req* r : run.who) r->lane = -1;
+    run.items.clear();
+    run.who.clear();
+    run.reserved_kv_pages = 0;
+    run.busy = false;
+  }
+}
+
+bool Scheduler::all_sleeping() const {
+  if (!b_.sleeping()) return false;
+  for (const auto& p : peer_replicas_) {
+    if (!p->all_sleeping()) return false;
+  }
+  return true;
 }
 
 // Async-lane decision per N bucket: one window for stagger_probe_windows windows, then two lanes for as many per lane; the

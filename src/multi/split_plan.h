@@ -72,6 +72,7 @@ struct PlanIn {
   std::vector<LayerIn> layers;
   uint64_t head_bytes = 0;            // output HC + head (last stage, or sharded across all ranks in True TP)
   int k_heads = 0, v_heads = 0, q_heads = 0, kv_heads = 0, hc_count = 0, vocab = 0;
+  int vd = 0, hd = 0;
   uint64_t ple_bytes = 0;             // PLE projections (the stage with the PLE layer)
   int ple_layer = -1;
   uint64_t kv_per_qsa_layer = 0;      // KV + indexer of one QSA layer for all request slots at the planned context

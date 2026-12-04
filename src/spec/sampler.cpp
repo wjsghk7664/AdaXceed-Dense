@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <format>
@@ -87,9 +88,14 @@ void apply_dry(std::vector<float>& z, const SamplerConfig& cfg, const SamplerSta
     if (it == best.end()) best.push_back({t, m});
     else it->second = std::max(it->second, m);
   }
-  for (const auto& [t, n] : best)
-    if (t >= 0 && t < static_cast<int32_t>(z.size()) && std::isfinite(z[static_cast<size_t>(t)]))
-      z[static_cast<size_t>(t)] -= cfg.dry_multiplier * std::pow(cfg.dry_base, static_cast<float>(n - cfg.dry_allowed_length));
+  for (const auto& [t, n] : best) {
+    if (t >= 0 && t < static_cast<int32_t>(z.size()) && std::isfinite(z[static_cast<size_t>(t)])) {
+      const float exp_arg = static_cast<float>(std::min<int64_t>(n - cfg.dry_allowed_length, 64));
+      const float p = cfg.dry_multiplier * std::pow(cfg.dry_base, exp_arg);
+      if (std::isfinite(p)) z[static_cast<size_t>(t)] -= p;
+      else z[static_cast<size_t>(t)] = -1e30f;
+    }
+  }
 }
 
 }  // namespace
@@ -138,18 +144,21 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
       if (it == cnt.end()) cnt.push_back({t, 1});
       else ++it->second;
     }
+    const float rep_p = (std::isfinite(cfg.repeat_penalty) && cfg.repeat_penalty > 0.f) ? cfg.repeat_penalty : 1.f;
     for (const auto& [t, c] : cnt) {
       if (t < 0 || t >= n) continue;
       float& v = z[static_cast<size_t>(t)];
       if (!std::isfinite(v)) continue;
-      v = v > 0.f ? v / cfg.repeat_penalty : v * cfg.repeat_penalty;
+      v = v > 0.f ? v / rep_p : v * rep_p;
       v -= static_cast<float>(c) * cfg.frequency_penalty + cfg.presence_penalty;
     }
   }
   if (cfg.dry_multiplier > 0.f) apply_dry(z, cfg, st);
   for (const auto& [t, b] : cfg.logit_bias) {
     if (t >= 0 && t < n && std::isfinite(z[static_cast<size_t>(t)])) {
-      z[static_cast<size_t>(t)] += b;
+      if (std::isnan(b)) continue;
+      if (std::isinf(b)) z[static_cast<size_t>(t)] = (b > 0.f) ? 1e30f : kNeg;
+      else z[static_cast<size_t>(t)] += b;
     }
   }
 }
@@ -157,6 +166,8 @@ void apply_mask_and_penalties(std::vector<float>& z, const SamplerConfig& cfg, c
 Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
   const int32_t n = static_cast<int32_t>(z.size());
   Dist d;
+  if (!std::isfinite(cfg.temperature))
+    fail_request(-1, "sampler: temperature {} must be finite", cfg.temperature);
   if (cfg.greedy()) {
     int32_t best = -1;
     for (int32_t t = 0; t < n; ++t)
@@ -164,6 +175,10 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
     if (best < 0) fail_request(-1, "sampler: every token is masked");
     return point_mass(best);
   }
+  if (!std::isfinite(cfg.top_p) || cfg.top_p < 0.f || cfg.top_p > 1.f)
+    fail_request(-1, "sampler: top_p {} out of range [0, 1]", cfg.top_p);
+  if (!std::isfinite(cfg.min_p) || cfg.min_p < 0.f || cfg.min_p > 1.f)
+    fail_request(-1, "sampler: min_p {} out of range [0, 1]", cfg.min_p);
   // temperature, then the finite candidates. One rank order for top-k and top-p: d(t) = fl(fl(z(t) * fl(1 / T)) - mx)
   // descending, ties to the lower id; e(t) = exp(double(d(t))) unnormalised (the largest is exp(0) = 1). The device
   // sampler (dsampler.h) computes the same float values.
@@ -174,11 +189,26 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
   if (cand.empty()) fail_request(-1, "sampler: every token is masked");
   const float inv_t = 1.f / cfg.temperature;
   float mx = -std::numeric_limits<float>::infinity();
-  for (int32_t t : cand) mx = std::max(mx, z[static_cast<size_t>(t)] * inv_t);
+  if (std::isfinite(inv_t)) {
+    for (int32_t t : cand) mx = std::max(mx, z[static_cast<size_t>(t)] * inv_t);
+  }
+  const bool scaled_inf = !std::isfinite(inv_t) || !std::isfinite(mx);
+  float raw_mx = -std::numeric_limits<float>::infinity();
+  if (scaled_inf) {
+    for (int32_t t : cand) raw_mx = std::max(raw_mx, z[static_cast<size_t>(t)]);
+  }
   auto dv = [&](int32_t t) {
-    const float zt = z[static_cast<size_t>(t)] * inv_t;
-    const float d = zt - mx;
-    return d == 0.f ? 0.f : d;  // -0 ranks as +0
+    float delta;
+    if (scaled_inf) {
+      const float diff = z[static_cast<size_t>(t)] - raw_mx;
+      delta = (diff == 0.f) ? 0.f : diff * inv_t;
+      if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+    } else {
+      const float zt = z[static_cast<size_t>(t)] * inv_t;
+      delta = zt - mx;
+      if (std::isnan(delta)) delta = -std::numeric_limits<float>::infinity();
+    }
+    return delta == 0.f ? 0.f : delta;  // -0 ranks as +0
   };
   auto by_rank = [&](int32_t a, int32_t b) { return dv(a) > dv(b) || (dv(a) == dv(b) && a < b); };
   if (cfg.top_k > 0 && static_cast<size_t>(cfg.top_k) < cand.size()) {
@@ -214,6 +244,12 @@ Dist truncate_softmax(const std::vector<float>& z, const SamplerConfig& cfg) {
   double ks = 0;
   for (size_t i = 0; i < cand.size(); ++i)
     if (keep[i]) ks += e[i];
+  if (!(ks > 0.0)) {
+    const size_t best_i = static_cast<size_t>(std::max_element(e.begin(), e.end()) - e.begin());
+    d.tok.push_back(cand[best_i]);
+    d.p.push_back(1.0);
+    return d;
+  }
   for (size_t i = 0; i < cand.size(); ++i)
     if (keep[i]) {
       d.tok.push_back(cand[i]);

@@ -219,7 +219,8 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
   const int r = blockIdx.x, e = threadIdx.x, lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
   if (r >= hdr->n_rows) return;
   const int K = d.n_used;  // <= 16
-  const float lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float raw_lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float lg = isnan(raw_lg) ? -INFINITY : raw_lg;
   // max (as S1)
   float m = lg;
 #pragma unroll
@@ -229,9 +230,10 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
   m = lane < nw ? fsh[lane] : -INFINITY;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const bool m_fin = isfinite(m);
 #if VX_ARCH_SLOW_FP64
   if (use_fast_fp32_math(fast_fp32)) {
-    const float pef = e < d.n_expert ? expf(lg - m) : 0.f;
+    const float pef = (e < d.n_expert && m_fin && isfinite(lg)) ? expf(lg - m) : 0.f;
     float sf = pef;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xffffffffu, sf, o);
@@ -241,8 +243,9 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
     sf = lane < nw ? fsh[lane] : 0.f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xffffffffu, sf, o);
-    const float pf = pef / sf;
+    const float pf = (sf > 0.f && isfinite(sf)) ? (pef / sf) : 0.f;
     float* top_pf = reinterpret_cast<float*>(top_p);
+    if (e < K) { top_e[e] = e; top_pf[e] = 0.f; }
     int wr = 0;
     for (int j = 0; j < 32; ++j) {
       const float v = __shfl_sync(0xffffffffu, lg, j);
@@ -260,7 +263,7 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
         const int ej = cand_e[j];
         gr += (v > v0 || (v == v0 && ej < e0)) ? 1 : 0;
       }
-      if (gr < K) top_e[gr] = e0;
+      if (gr < K && e0 >= 0 && e0 < d.n_expert) top_e[gr] = e0;
     }
     __syncthreads();
     for (int k = 0; k < K; ++k)
@@ -271,9 +274,9 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
       for (int k = 0; k < K; ++k) top += top_pf[k];
       unsigned long long own = 0, miss = 0;
       for (int k = 0; k < K; ++k) {
-        const int ex = top_e[k];
+        const int ex = (top_e[k] >= 0 && top_e[k] < d.n_expert) ? top_e[k] : k;
         chosen[r * K + k] = ex;
-        wts[r * K + k] = top_pf[k] / top;
+        wts[r * K + k] = (top > 0.f && isfinite(top)) ? (top_pf[k] / top) : (1.f / static_cast<float>(K));
         if (tp_cell_ptr) {
           const int64_t idx = static_cast<int64_t>(tp_layer) * d.n_expert + ex;
           const uint64_t vp = tp_vram_ptr ? tp_vram_ptr[idx] : 0ull;
@@ -296,7 +299,7 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
   }
 #endif
   (void)fast_fp32;
-  const double pe = e < d.n_expert ? exp(static_cast<double>(lg - m)) : 0.0;
+  const double pe = (e < d.n_expert && m_fin && isfinite(lg)) ? exp(static_cast<double>(lg - m)) : 0.0;
   double s = pe;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
@@ -306,12 +309,13 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
   s = lane < nw ? dsh[lane] : 0.0;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-  const double p = pe / s;
+  const double p = (s > 0.0 && isfinite(s)) ? (pe / s) : 0.0;
   // Fast K-pass warp+block argmax peeling (bitwise identical tie-breaking, avoids O(32)+O(128) SMEM loops)
-  float cur = lg;
+  if (e < K) { top_e[e] = e; top_p[e] = 0.0; }
+  bool used = (e >= d.n_expert);
   for (int k = 0; k < K; ++k) {
-    float bv = cur;
-    int be = e;
+    float bv = used ? -INFINITY : lg;
+    int be = used ? 0x7fffffff : e;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
@@ -329,12 +333,12 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
         const int oe = __shfl_xor_sync(0xffffffffu, we, o);
         if (ov > wv || (ov == wv && oe < we)) { wv = ov; we = oe; }
       }
-      if (lane == 0) top_e[k] = we;
+      if (lane == 0) top_e[k] = (we >= 0 && we < d.n_expert) ? we : k;
     }
     __syncthreads();
     if (e == top_e[k]) {
       top_p[k] = p;
-      cur = -INFINITY;
+      used = true;
     }
   }
   __syncthreads();
@@ -345,7 +349,7 @@ inline void launch_qsa_attn2_part(dim3 grid, cudaStream_t st, const WindowHeader
     for (int k = 0; k < K; ++k) {
       const int ex = top_e[k];
       chosen[r * K + k] = ex;
-      wts[r * K + k] = static_cast<float>(top_p[k] / top);
+      wts[r * K + k] = (top > 0.0 && isfinite(top)) ? static_cast<float>(top_p[k] / top) : (1.f / static_cast<float>(K));
       if (tp_cell_ptr) {
         const int64_t idx = static_cast<int64_t>(tp_layer) * d.n_expert + ex;
         const uint64_t vp = tp_vram_ptr ? tp_vram_ptr[idx] : 0ull;
@@ -393,15 +397,23 @@ template <int K>
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
   const int e0 = tid * 4;
   const float4 v4 = __ldg(reinterpret_cast<const float4*>(logits + static_cast<int64_t>(r) * 512) + tid);
-  float v[4] = {v4.x, v4.y, v4.z, v4.w};
+  float v[4] = {
+      isnan(v4.x) ? -INFINITY : v4.x,
+      isnan(v4.y) ? -INFINITY : v4.y,
+      isnan(v4.z) ? -INFINITY : v4.z,
+      isnan(v4.w) ? -INFINITY : v4.w};
+  unsigned taken = 0u;
 
 #pragma unroll
   for (int k = 0; k < K; ++k) {
-    float lv = v[0];
-    int le = e0, lj = 0;
-    if (v[1] > lv) { lv = v[1]; le = e0 + 1; lj = 1; }
-    if (v[2] > lv) { lv = v[2]; le = e0 + 2; lj = 2; }
-    if (v[3] > lv) { lv = v[3]; le = e0 + 3; lj = 3; }
+    float lv = -INFINITY;
+    int le = 0x7fffffff, lj = -1;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (!(taken & (1u << j))) {
+        if (lj < 0 || v[j] > lv) { lv = v[j]; le = e0 + j; lj = j; }
+      }
+    }
     float bv = lv;
     int be = le;
 #pragma unroll
@@ -411,7 +423,7 @@ template <int K>
       if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
     }
     if (lane == 0) { cand_v[w * K + k] = bv; cand_e[w * K + k] = be; }
-    if (be == le) v[lj] = -INFINITY;
+    if (be == le && lj >= 0) taken |= (1u << lj);
   }
   __syncthreads();
   if (w != 0) return;
@@ -420,8 +432,8 @@ template <int K>
   int e0c = cand_e[lane];
   float c1 = (lane + 32 < 4 * K) ? cand_v[lane + 32] : -INFINITY;
   int e1c = (lane + 32 < 4 * K) ? cand_e[lane + 32] : 0x7fffffff;
-  float my_tv = 0.f;
-  int my_te = 0;
+  float my_tv = -INFINITY;
+  int my_te = lane;
 #pragma unroll
   for (int k = 0; k < K; ++k) {
     const bool pick1 = (c1 > c0) || (c1 == c0 && e1c < e0c);
@@ -434,25 +446,27 @@ template <int K>
       if (ov > bv || (ov == bv && oe < be)) { bv = ov; be = oe; }
     }
     if (lane == k) { my_tv = bv; my_te = be; }
-    if (e0c == be) c0 = -INFINITY;
-    if (e1c == be) c1 = -INFINITY;
+    if (e0c == be) { c0 = -INFINITY; e0c = 0x7fffffff; }
+    if (e1c == be) { c1 = -INFINITY; e1c = 0x7fffffff; }
   }
   const float m = __shfl_sync(0xffffffffu, my_tv, 0);
-  const double p = (lane < K) ? exp(static_cast<double>(my_tv - m)) : 0.0;
+  const bool m_fin = isfinite(m);
+  const double p = (lane < K && m_fin && isfinite(my_tv)) ? exp(static_cast<double>(my_tv - m)) : 0.0;
   double top = p;
 #pragma unroll
   for (int o = 8; o > 0; o >>= 1) top += __shfl_xor_sync(0xffffffffu, top, o);
 
   uint64_t ptr = 0ull, vp = 0ull;
   if (lane < K) {
-    chosen[r * K + lane] = my_te;
-    wts[r * K + lane] = static_cast<float>(p / top);
+    const int safe_e = (my_te >= 0 && my_te < d.n_expert) ? my_te : lane;
+    chosen[r * K + lane] = safe_e;
+    wts[r * K + lane] = (top > 0.0 && isfinite(top)) ? static_cast<float>(p / top) : (1.f / static_cast<float>(K));
     if (tp_cell_ptr) {
       if (mtp_exp_base != 0ull) {
-        ptr = (my_te >= mtp_ep_lo && my_te < mtp_ep_hi)
-            ? (mtp_exp_base + static_cast<uint64_t>(my_te - mtp_ep_lo) * mtp_exp_blob) : 0ull;
+        ptr = (safe_e >= mtp_ep_lo && safe_e < mtp_ep_hi)
+            ? (mtp_exp_base + static_cast<uint64_t>(safe_e - mtp_ep_lo) * mtp_exp_blob) : 0ull;
       } else {
-        const int64_t idx = static_cast<int64_t>(tp_layer) * d.n_expert + my_te;
+        const int64_t idx = static_cast<int64_t>(tp_layer) * d.n_expert + safe_e;
         vp = tp_vram_ptr ? tp_vram_ptr[idx] : 0ull;
         const uint64_t hp = (!vp && tp_host_ptr) ? tp_host_ptr[idx] : 0ull;
         ptr = vp ? vp : hp;
@@ -494,6 +508,9 @@ inline void launch_moe_route2(int R, const WindowHeader* hdr, const float* logit
         tp_layer, tp_vram_ptr, tp_host_ptr, tp_expert_bytes, tp_cell_ptr, tp_stats,
         mtp_exp_base, mtp_exp_blob, mtp_ep_lo, mtp_ep_hi);
   } else {
+    if (mtp_exp_base != 0ull || (tp_cell_ptr != nullptr && (tp_layer < 0 || !tp_vram_ptr)))
+      vx::fail("dense_ops: launch_moe_route2 fallback cannot serve MTP/null-vram routing (n_expert={}, n_used={})",
+               d.n_expert, d.n_used);
     moe_route2_kernel<<<R, 512, 0, st>>>(
         hdr, logits, sh_logit, d, chosen, wts, sg, fast_fp32,
         tp_layer, tp_vram_ptr, tp_host_ptr, tp_expert_bytes, tp_cell_ptr, tp_stats);
@@ -742,9 +759,12 @@ __global__ void __launch_bounds__(256) hc_up_mix2_kernel(const WindowHeader* hdr
 // T 1 / 2 / 4 / 8 = 16.5 / 23.6 / 39.6 / 69.8 us -> 13.3 / 14.9 / 18.5 / 30.5 us, every output bit-identical).
 // Needs K / 32 even (4-byte aligned 34-byte-block rows); other shapes keep hc_up_mix2_kernel.
 inline constexpr int kHcUpPad = 36;
-inline bool hc_up_q8s_supported(int K, int64_t row_bytes) { return K % 64 == 0 && row_bytes == static_cast<int64_t>(K / 32) * 34; }
 inline size_t hc_up_q8s_smem(int T, int K, int64_t row_bytes) {
   return 4 * static_cast<size_t>(8 * row_bytes + 16) + sizeof(float) * static_cast<size_t>(T) * (K / 32) * kHcUpPad;
+}
+inline bool hc_up_q8s_supported(int K, int64_t row_bytes, int T = 8) {
+  return K > 0 && K % 64 == 0 && row_bytes == static_cast<int64_t>(K / 32) * 34 &&
+         hc_up_q8s_smem(T, K, row_bytes) <= 48ull * 1024ull;
 }
 inline bool hc_q8_prmt_on() {
   static const bool on = [] {
@@ -1171,8 +1191,9 @@ inline void launch_hc_up_mix2_f(const WindowHeader* hdr, int rows, const uint8_t
     }
     return;
   }
-  if (F == T_Q8_0 && hc_up_q8s_supported(K, row_bytes)) {  // same bits, staged (hc_up_mix2_q8s_kernel)
-    const int tb = T <= 1 ? 1 : T <= 2 ? 2 : T == 3 ? 3 : T <= 4 ? 4 : 8;
+  const int tb_q8s = T <= 1 ? 1 : T <= 2 ? 2 : T == 3 ? 3 : T <= 4 ? 4 : 8;
+  if (F == T_Q8_0 && hc_up_q8s_supported(K, row_bytes, tb_q8s)) {  // same bits, staged (hc_up_mix2_q8s_kernel)
+    const int tb = tb_q8s;
     const size_t smem = hc_up_q8s_smem(tb, K, row_bytes);
     if (hc_q8_prmt_on()) {
       switch (tb) {

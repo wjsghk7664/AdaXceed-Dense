@@ -1,12 +1,16 @@
 // vx-spec: S2 (speculation) tools and tests, kept apart from the main `vx` CLI while S2 lands.
 //   vx-spec selftest            exact-enumeration distribution tests of the sampler / tree verification (no GPU)
 //   vx-spec convert|check|bench|stat|diag|dsampler|dchi|tfkl ...   GPU commands (src/spec/vx_spec_gpu.cpp; CUDA builds)
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <map>
+#include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/error.h"
@@ -37,7 +41,16 @@ int run_host_convert(const std::map<std::string, std::string>& o) {
   r.experts = ex == "q8_0" ? 8 : 20;
   r.dense = de == "bf16" ? 30 : 8;
   r.head = (hd == "none" || (has_opt("no-head") && get_opt("no-head") != "0")) ? 0 : 12;
-  const int th = std::stoi(get_opt("threads", "8"));
+  const std::string th_s = get_opt("threads", "8");
+  size_t th_pos = 0;
+  int th = 0;
+  try {
+    th = std::stoi(th_s, &th_pos);
+  } catch (const std::exception&) {
+    vx::fail("convert: invalid --threads '{}'", th_s);
+  }
+  if (th_pos != th_s.size() || th < 1 || th > 1024)
+    vx::fail("convert: --threads must be in 1..1024, got '{}'", th_s);
   std::printf("convert %s (+ head of %s) -> %s, recipe %s, %d threads\n",
               get_opt("mtp").c_str(), get_opt("model").c_str(), get_opt("out").c_str(),
               r.describe().c_str(), th);
@@ -58,6 +71,91 @@ namespace vx::spec {
 int run_gpu_command(const std::string& cmd, const std::vector<std::string>& pos, const std::map<std::string, std::string>& o);
 }
 #endif
+
+namespace vx::spec {
+void apply_spec_flag_token(const std::vector<std::string>& args, size_t& i,
+                           std::map<std::string, std::string>& opt, const std::string& ctx_prefix) {
+  static const std::set<std::string> kBoolFlags = {
+      "batch", "spec-only", "ds-only", "mtp-inv", "p4-n2-only",
+      "prefill-greedy-only", "sampling-state-only", "hch-consumer-check",
+      "no-s1", "no-prefill", "no-head", "verify-gold", "main-head",
+      "ple-map", "warm", "s1-after", "find-profile", "find-only",
+      "no-drafter", "no-profile-cache", "re-find-profile", "use-profile-cache",
+      "prefill", "help"};
+  static const std::set<std::string> kBool01Flags = {
+      "verify", "reproducible", "no-relax", "allow-hdd", "allow-lossy-search", "ple-direct",
+      "qsa-short", "qsa-long", "topk-mapped", "mtp-attn-c16", "mtp-in-fuse",
+      "mtp-miss-skip", "stage-ts", "gap-ts", "after-late", "commit-sync", "s3-prune",
+      "commit-pass0"};
+  auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
+    std::string lv(sv);
+    for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
+    if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
+    return std::nullopt;
+  };
+  auto norm_dsampler = [&](std::string_view sv) -> std::optional<std::string> {
+    if (auto nb = norm_bool01(sv)) return nb;
+    std::string lv(sv);
+    for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (lv == "both") return std::string("both");
+    return std::nullopt;
+  };
+  const std::string& a = args[i];
+  const std::string rest = a.substr(2);
+  const size_t eq = rest.find('=');
+  const std::string key = eq != std::string::npos ? rest.substr(0, eq) : rest;
+  if (key == "dsampler") {
+    if (eq != std::string::npos) {
+      const std::string val = rest.substr(eq + 1);
+      if (auto nd = norm_dsampler(val)) opt[key] = *nd;
+      else vx::fail("{}--dsampler: invalid value '{}' (expected 1|0|true|false|on|off|both)", ctx_prefix, val);
+    } else if (i + 1 < args.size()) {
+      if (auto nd = norm_dsampler(args[i + 1])) {
+        opt[key] = *nd;
+        ++i;
+      } else {
+        opt[key] = "1";
+      }
+    } else {
+      opt[key] = "1";
+    }
+  } else if (kBool01Flags.count(key)) {
+    if (eq != std::string::npos) {
+      const std::string val = rest.substr(eq + 1);
+      if (auto nb = norm_bool01(val)) opt[key] = *nb;
+      else vx::fail("{}--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", ctx_prefix, key, val);
+    } else if (i + 1 < args.size()) {
+      if (auto nb = norm_bool01(args[i + 1])) {
+        opt[key] = *nb;
+        ++i;
+      } else {
+        opt[key] = "1";
+      }
+    } else {
+      opt[key] = "1";
+    }
+  } else if (kBoolFlags.count(key)) {
+    if (eq == std::string::npos) {
+      opt[key] = "1";
+    } else {
+      const std::string val = rest.substr(eq + 1);
+      if (auto nb = norm_bool01(val)) {
+        if (*nb == "1") opt[key] = "1";
+        else opt.erase(key);
+      } else {
+        vx::fail("{}--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", ctx_prefix, key, val);
+      }
+    }
+  } else if (eq != std::string::npos) {
+    opt[key] = rest.substr(eq + 1);
+  } else if (i + 1 < args.size() && args[i + 1].rfind("--", 0) != 0) {
+    opt[key] = args[++i];
+  } else {
+    vx::fail("{}--{} needs a value", ctx_prefix, key);
+  }
+}
+}  // namespace vx::spec
 
 int main(int argc, char** argv) {
   vx::platform::ensure_cuda_runtime_env();
@@ -82,15 +180,42 @@ int main(int argc, char** argv) {
   });
   try {
     const std::string cmd = argc > 1 ? argv[1] : "";
+    auto print_usage = []() {
+      std::printf(
+          "vx-spec — " CX_BRAND_NAME " speculative decoding tools\n"
+          "  vx-spec selftest [-v]\n"
+          "  vx-spec convert --mtp DIR --model M.gguf --out F.vxd [--experts iq4_nl|q8_0] [--dense q8_0|bf16] [--head q4_k|none] [--no-head]\n"
+          "  vx-spec check <model.gguf> --prompts F1[,F2..] [--drafter F.vxd] [--gen N] [options]\n"
+          "  vx-spec bench <model.gguf> --prompts F1[,F2..] --drafter F.vxd [--policies ...] [--gen N] [--batch] [options]\n"
+          "  vx-spec stat <model.gguf> --prompt F --drafter F.vxd [--policies ...] [--samples N] [--temp T] [--top-k K]\n"
+          "  vx-spec diag <model.gguf> --prompts F [--tokens N]\n"
+          "  vx-spec dsampler [--vocab V] [--rows N] [--walks N] [--reps N]\n"
+          "  vx-spec dchi <model.gguf> --prompt F --drafter F.vxd [--samples N]\n"
+          "  vx-spec tfkl <model.gguf> --prompts F1[,F2..] [options]\n"
+          "  vx-spec --version\n");
+    };
+    if (cmd.empty() || cmd == "-h" || cmd == "--help" || cmd == "help") {
+      print_usage();
+      return cmd.empty() ? 2 : 0;
+    }
+    if (cmd == "-V" || cmd == "--version" || cmd == "version") {
+      std::printf("%s %s (%s)\n", CX_BRAND_NAME, VX_VERSION_STR, vx::platform::build_id());
+      return 0;
+    }
     if (cmd == "selftest") return vx::spec::run_selftest(argc > 2 && std::strcmp(argv[2], "-v") == 0) ? 1 : 0;
+    std::vector<std::string> raw_args;
+    raw_args.reserve(argc > 2 ? static_cast<size_t>(argc - 2) : 0);
+    for (int i = 2; i < argc; ++i) raw_args.emplace_back(argv[i]);
     std::vector<std::string> pos;
     std::map<std::string, std::string> opt;
-    for (int i = 2; i < argc; ++i) {
-      const std::string a = argv[i];
+    for (size_t i = 0; i < raw_args.size(); ++i) {
+      const std::string& a = raw_args[i];
+      if (a == "-h" || a == "--help") {
+        print_usage();
+        return 0;
+      }
       if (a.rfind("--", 0) == 0) {
-        const std::string k = a.substr(2);
-        if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) opt[k] = argv[++i];
-        else opt[k] = "1";
+        vx::spec::apply_spec_flag_token(raw_args, i, opt, "");
       } else {
         pos.push_back(a);
       }
@@ -133,6 +258,9 @@ int main(int argc, char** argv) {
       if (it_dis != opt.end()) sel.disable = vx::kern::split_selection_csv(it_dis->second, "--disable");
       if (const auto it_to = opt.find("track-opt");
           it_to != opt.end() && it_to->second.rfind("s3:", 0) == 0 && it_to->second.find("repro=1") != std::string::npos) {
+        sel.require_batch_invariance = true;
+      }
+      if (const auto it_rp = opt.find("reproducible"); it_rp != opt.end() && it_rp->second != "0") {
         sel.require_batch_invariance = true;
       }
       vx::kern::validate_selection_options(sel);

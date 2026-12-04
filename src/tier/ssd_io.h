@@ -7,6 +7,8 @@
 //    adaptive cold unbuffered I/O (VX_WIN_ADAPTIVE_DIRECT=auto).
 //  - Multi-NVMe striping: VX_TIER_STRIPE_PATHS / s3:stripe dispatches reads least-in-flight / round-robin across
 //    replica shard files on multiple NVMe drives.
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #if defined(VX_S5_DRAIN_FIXTURE)
@@ -46,8 +48,11 @@ struct SsdDone {
 class RateMeter {
  public:
   // fallback before enough has been read: the probe's value (or the class default) in GB/s
-  explicit RateMeter(double fallback_gbs = 0.5) : fallback_(fallback_gbs) {}
-  void set_fallback(double gbs) { fallback_ = gbs; }
+  explicit RateMeter(double fallback_gbs = 0.5)
+      : fallback_((std::isfinite(fallback_gbs) && fallback_gbs > 0.0) ? std::clamp(fallback_gbs, 1e-3, 1e4) : 0.5) {}
+  void set_fallback(double gbs) {
+    fallback_ = (std::isfinite(gbs) && gbs > 0.0) ? std::clamp(gbs, 1e-3, 1e4) : 0.5;
+  }
   void submitted(uint64_t now_ns, int inflight_before);
   void completed(uint64_t now_ns, uint64_t bytes, double lat_us, int inflight_after);
 
@@ -55,7 +60,7 @@ class RateMeter {
   double long_gbs() const { return long_ > 0 ? long_ : fallback_; }      // ~30 s of busy time
   // what the market and the SSD lane use: the smaller of the two once a second of busy time was seen
   double service_gbs() const;
-  double lat_mean_us() const { return lat_n_ ? lat_sum_ / static_cast<double>(lat_n_) : 0.0; }
+  double lat_mean_us() const { return lat_n_ ? lat_mean_ : 0.0; }
   uint64_t bytes() const { return bytes_; }
   uint64_t reads() const { return lat_n_; }
   double busy_s() const;
@@ -66,10 +71,11 @@ class RateMeter {
   double fallback_;
   double short_ = 0, long_ = 0;
   uint64_t bytes_ = 0, lat_n_ = 0;
-  double lat_sum_ = 0;
+  double lat_mean_ = 0;
   uint64_t busy_ns_ = 0, busy_since_ = 0;
   bool busy_ = false;
   uint64_t sample_bytes_ = 0, sample_busy_ = 0;   // since the last rate sample
+  bool util_init_ = false;
   uint64_t util_wall0_ = 0, util_busy0_ = 0;
 };
 
@@ -140,7 +146,7 @@ class SsdQueue {
  private:
   void ensure_pread_pool();
   bool cold_direct_active() const;
-  int pick_replica(int file);
+  int pick_replica(int file, bool require_gds = false);
   bool push_one(const SsdRead& r);
   int depth_;
   bool force_sync_ = false;

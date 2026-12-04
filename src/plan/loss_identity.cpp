@@ -110,17 +110,17 @@ offload::loss::PlanIdentity finalize_pipeline_loss_identity(
     if (n > std::numeric_limits<uint64_t>::max() - total) throw std::overflow_error("pipeline identity: byte sum overflow");
     total += n;
   };
-  bool all_full = stages.size() > 1;
-  for (const auto& s : stages)
-    if (s.layer_begin != 0 || s.layer_end != seed.model_layers) all_full = false;
+  int group_begin = 0;
   int end = 0;
   std::vector<size_t> all;
   for (size_t k = 0; k < stages.size(); ++k) {
     const auto& s = stages[k];
-    if (s.device < 0 || (!all_full && s.layer_begin != end) || s.layer_end <= s.layer_begin || s.layer_end > seed.model_layers)
+    const bool same_group = k > 0 && s.layer_begin == group_begin && s.layer_end == end;
+    const bool next_group = s.layer_begin == end;
+    if (s.device < 0 || (!same_group && !next_group) || s.layer_end <= s.layer_begin || s.layer_end > seed.model_layers)
       throw std::invalid_argument("pipeline identity: stage ranges are not an ordered full-model partition");
-    if (s.mtp_bytes && k + 1 != stages.size())
-      throw std::invalid_argument("pipeline identity: only the last stage can own MTP");
+    if (s.mtp_bytes && s.layer_end != seed.model_layers)
+      throw std::invalid_argument("pipeline identity: only terminal-group stages can own MTP");
     if (s.prefill_reserve_bytes > s.workspace_bytes || s.state_bytes > s.workspace_bytes)
       throw std::invalid_argument("pipeline identity: workspace does not include its state/prefill reservation");
     for (size_t id : s.planned_global_ids) {
@@ -133,7 +133,10 @@ offload::loss::PlanIdentity finalize_pipeline_loss_identity(
     add(seed.mtp_bytes, s.mtp_bytes);
     add(seed.workspace_bytes, s.workspace_bytes);
     add(seed.kv_bytes, s.kv_bytes);
-    end = s.layer_end;
+    if (next_group) {
+      group_begin = s.layer_begin;
+      end = s.layer_end;
+    }
   }
   if (end != seed.model_layers) throw std::invalid_argument("pipeline identity: stages do not cover the full model");
   std::sort(all.begin(), all.end());

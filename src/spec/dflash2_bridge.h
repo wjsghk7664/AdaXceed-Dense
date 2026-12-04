@@ -59,7 +59,8 @@ void enqueue_l45_signal(Session* s, cudaStream_t st);
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
                         int vocab_size, int max_req_slots, int max_context);
-void destroy_session(Session* s);
+// Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
+bool destroy_session(Session* s);
 void reset_req(Session* s, int req);
 // Invalidate a request slot's live DFlash2/DMTP context KV (e.g. after Radix Prefix Cache or snapshot restore to pos > 0)
 // so that request cleanly falls back to target-native MTP until the next fresh pos==0 prefill or reset_req().

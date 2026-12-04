@@ -181,22 +181,25 @@ using namespace vx::kern;
         ple_pend_dst = std::move(pdst);
         ple_pend_epoch = hdr->epoch;
         if (ple_ready_host)
-          reinterpret_cast<std::atomic<uint32_t>*>(ple_ready_host)->store(0u, std::memory_order_relaxed);
+          std::atomic_ref<uint32_t>(*ple_ready_host).store(0u, std::memory_order_relaxed);
       } else {
         const auto t0 = std::chrono::steady_clock::now();
         E->ple_gather(pids, pdst);
         E->ple_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         ++E->ple_windows;
         if (ple_ready_host)
-          reinterpret_cast<std::atomic<uint32_t>*>(ple_ready_host)->store(hdr->epoch, std::memory_order_release);
+          std::atomic_ref<uint32_t>(*ple_ready_host).store(hdr->epoch, std::memory_order_release);
       }
     } else if (ple_ready_host) {
-      reinterpret_cast<std::atomic<uint32_t>*>(ple_ready_host)->store(hdr->epoch, std::memory_order_release);
+      std::atomic_ref<uint32_t>(*ple_ready_host).store(hdr->epoch, std::memory_order_release);
     }
     for (int k = 0; k < lay.n_sub; ++k) {
       sub[k] = {std::clamp(n - k * kGemvRows, 0, kGemvRows), 0, 0, 0};
       sub4[k] = {std::clamp(n4 - k * kGemvRows, 0, kGemvRows), 0, 0, 0};
     }
+    if (porder.size() > static_cast<size_t>(max_rows_all) || gain.size() > static_cast<size_t>(max_rows_all) ||
+        subtree.size() > static_cast<size_t>(max_rows_all))
+      fail("spec: prune table length exceeds max_rows_all ({})", max_rows_all);
     for (size_t i = 0; i < porder.size(); ++i) po[i] = porder[i];
     for (size_t i = 0; i < gain.size(); ++i) ga[i] = gain[i];
     for (size_t i = 0; i < subtree.size(); ++i) stt[i] = subtree[i];
@@ -226,6 +229,7 @@ using namespace vx::kern;
   void ple_row_ids(const std::array<int64_t, 3>& shifted, std::vector<int64_t>& ids) const {
     const gpu::Engine::Impl* pe = (E && E->ple_layer >= 0) ? E : ple_engine();
     if (!pe) return;
+    if (pe->ple_ngram > 3) fail("spec: ple_ngram {} exceeds supported max 3", pe->ple_ngram);
     int head_i = 0;
     for (int n = 2; n <= pe->ple_ngram; ++n) {
       uint64_t m = static_cast<uint64_t>(shifted[0]) * static_cast<uint64_t>(pe->ple_mult[0]);
@@ -253,14 +257,20 @@ using namespace vx::kern;
   std::vector<uint8_t*> ple_pend_dst;
   void ple_finish() {
     if (ple_pend_ids.empty()) return;
+    struct PleGuard {
+      SpecEngine::Impl* self;
+      ~PleGuard() {
+        self->ple_pend_ids.clear();
+        self->ple_pend_dst.clear();
+        if (self->ple_ready_host && self->ple_pend_epoch != 0) {
+          std::atomic_ref<uint32_t>(*self->ple_ready_host).store(self->ple_pend_epoch, std::memory_order_release);
+        }
+      }
+    } guard{this};
     const auto t0 = std::chrono::steady_clock::now();
     E->ple_gather(ple_pend_ids, ple_pend_dst);
     E->ple_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
     ++E->ple_windows;
-    ple_pend_ids.clear();
-    ple_pend_dst.clear();
-    if (ple_ready_host)
-      reinterpret_cast<std::atomic<uint32_t>*>(ple_ready_host)->store(ple_pend_epoch, std::memory_order_release);
   }
   bool ple_ahead_on() const {
     if (vx_s7_opt_on() && pipeline) return ple_engine() != nullptr;
@@ -337,6 +347,10 @@ using namespace vx::kern;
   }
 
   void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     try {
       // Patch 12: when side drafter is active, defer TP+EP-4 MTP true steps across consecutive hits by appending into
       // the expanded d_pend ring (pend_stride()=256), and only flush with PrefixCacheOnly when full or on a miss
@@ -583,7 +597,12 @@ using namespace vx::kern;
     bool active = false;
     bool begun_prefix = false;
     bool ended_prefix = false;
+    bool prepared_last = false;
     bool begun_last = false;
+    bool ended_last = false;
+    size_t prepared_prefix_n = 0;
+    size_t begun_prefix_n = 0;
+    size_t ended_prefix_n = 0;
     int R = 0;
     int n_rows = 0;
     uint32_t epoch_prefix = 0;
@@ -597,7 +616,105 @@ using namespace vx::kern;
     std::vector<VerifyItem> items_copy;
     gpu::StepOut out_last;
   };
+  // Snapshot of per-stage live recurrent/indexer/host state for L1 rollback and 2-lane PP abort recovery.
+  struct PwSnap {
+    bool live = false;
+    int of = -1, req = -1, b0 = 0, nb = 0, ngdn = 0, nqsa = 0;
+    float *gdn = nullptr, *conv = nullptr, *ple = nullptr, *raw = nullptr, *pooled = nullptr;
+    __half* gdn_f16 = nullptr;
+    int pos = 0, last_eos = -1, qpos = 0;
+    size_t hist_n = 0, qhist_n = 0;
+    std::vector<exec::Row> rows;
+    internal::TreeWindow tree;
+  };
   PpLaneRec pp_lane[2];
+  std::vector<PwSnap> pp_pre_snaps[2];
+
+  void pp_pre_snap_clear(int lane) noexcept {
+    if (lane < 0 || lane > 1) return;
+    for (auto& sn : pp_pre_snaps[lane]) sn.live = false;
+  }
+
+  void pp_pre_snap_take(int lane, const PpLaneRec& L) {
+    if (lane < 0 || lane > 1) return;
+    const size_t nr = L.tree.requests.size();
+    VX_CK(cudaSetDevice(prepared_device));
+    auto& vec = pp_pre_snaps[lane];
+    while (vec.size() < nr) {
+      PwSnap tmp{};
+      pw_alloc_one(tmp);
+      vec.push_back(std::move(tmp));
+    }
+    for (auto& sn : vec) sn.live = false;
+    for (size_t i = 0; i < nr; ++i) {
+      const auto& tr = L.tree.requests[i];
+      if (tr.first < 0 || static_cast<size_t>(tr.first) >= L.ws.rows.size()) continue;
+      const auto& row = L.ws.rows[static_cast<size_t>(tr.first)];
+      const int req = row.req;
+      const int pos0 = row.pos;
+      int pos1 = pos0;
+      for (const auto& rr : L.ws.rows) {
+        if (rr.req == req && rr.pos > pos1) pos1 = rr.pos;
+      }
+      const int ixr = std::max(1, D.ix_ratio);
+      const int reach = std::max(pos1, pos0 + Rm);
+      PwSnap& sn = vec[i];
+      sn.b0 = pos0 / ixr;
+      sn.nb = std::min(pw_nb_max(), reach / ixr - sn.b0 + 1);
+      pw_snap_copy(sn, req, 0);
+      const auto& base = E->reqs.at(static_cast<size_t>(req));
+      const SReq& q = reqs.at(static_cast<size_t>(req));
+      sn.pos = base.pos;
+      sn.last_eos = base.last_eos;
+      sn.hist_n = base.hist.size();
+      sn.qpos = q.pos;
+      sn.qhist_n = q.hist.size();
+      sn.req = req;
+      sn.of = lane;
+      sn.live = true;
+    }
+  }
+
+  bool pp_pre_snap_restore_all(int lane) noexcept {
+    if (lane < 0 || lane > 1) return true;
+    auto& vec = pp_pre_snaps[lane];
+    bool any = false;
+    for (const auto& sn : vec) if (sn.live) { any = true; break; }
+    if (!any) return true;
+    bool ok = true;
+    if (cudaSetDevice(prepared_device) != cudaSuccess) ok = false;
+    for (auto& sn : vec) {
+      if (!sn.live) continue;
+      try {
+        pw_snap_copy(sn, sn.req, 1);
+      } catch (...) {
+        ok = false;
+      }
+      try {
+        if (sn.req >= 0 && static_cast<size_t>(sn.req) < E->reqs.size()) {
+          auto& base = E->reqs[static_cast<size_t>(sn.req)];
+          base.pos = sn.pos;
+          base.last_eos = sn.last_eos;
+          if (sn.hist_n <= base.hist.size()) base.hist.resize(sn.hist_n);
+        }
+        if (sn.req >= 0 && static_cast<size_t>(sn.req) < reqs.size()) {
+          SReq& q = reqs[static_cast<size_t>(sn.req)];
+          q.pos = sn.qpos;
+          if (sn.qhist_n <= q.hist.size()) q.hist.resize(sn.qhist_n);
+        }
+      } catch (...) {
+        ok = false;
+      }
+      sn.live = false;
+    }
+    try {
+      lsa_state.invalidate(st);
+    } catch (...) {
+      ok = false;
+    }
+    if (cudaStreamSynchronize(st) != cudaSuccess) ok = false;
+    return ok;
+  }
 
   bool pp_has_inflight() const {
     return pp_lane[0].active || pp_lane[1].active;
@@ -617,19 +734,33 @@ using namespace vx::kern;
 
   void pp_end_prefix(PpLaneRec& L) {
     if (!L.begun_prefix || L.ended_prefix) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const size_t N = pipeline->n_stages();
+    const size_t n_end = std::min(L.begun_prefix_n, N > 0 ? N - 1 : size_t{0});
     gpu::StepOut tmp;
-    for (size_t k = 0; k + 1 < N; ++k) {
+    for (size_t k = L.ended_prefix_n; k < n_end; ++k) {
       gpu::Engine& ek = pipeline->stage(k);
       VX_CK(cudaSetDevice(ek.device()));
+      L.ended_prefix_n = k + 1;
       ek.end_run(L.ws, tmp, false);
     }
-    VX_CK(cudaSetDevice(prepared_device));
     L.ended_prefix = true;
   }
 
-  void pp_begin_prefix(PpLaneRec& L) {
+  void pp_begin_prefix(int lane, PpLaneRec& L) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const size_t N = pipeline->n_stages();
+    L.prepared_prefix_n = 0;
+    L.begun_prefix = false;
+    L.begun_prefix_n = 0;
+    L.ended_prefix_n = 0;
+    L.ended_prefix = false;
     L.ws.track_data = &L.tree;
     L.w.track_data = &L.tree;
     for (size_t k = 0; k + 1 < N; ++k) {
@@ -639,59 +770,108 @@ using namespace vx::kern;
       controller_stages[k]->attached_window_live = false;
       controller_stages[k]->attached_window_done = false;
       ek.prepare_window(L.ws, false);
+      L.prepared_prefix_n = k + 1;
     }
     for (size_t k = 0; k + 1 < N; ++k) {
       gpu::Engine& ek = pipeline->stage(k);
       VX_CK(cudaSetDevice(ek.device()));
+      controller_stages[k]->pp_pre_snap_take(lane, L);
       ek.begin_run(L.ws, false);
+      L.begun_prefix_n = k + 1;
+      L.begun_prefix = true;
       controller_stages[k]->ple_finish();
     }
-    VX_CK(cudaSetDevice(prepared_device));
-    L.begun_prefix = true;
-    L.ended_prefix = false;
     L.epoch_prefix = pipeline->stage(0).impl().epoch;
   }
 
-  void pp_begin_last(PpLaneRec& L) {
+  void pp_begin_last(int lane, PpLaneRec& L) {
     if (L.begun_last) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const size_t N = pipeline->n_stages();
     L.w.track_data = &L.tree;
     gpu::Engine& el = pipeline->stage(N - 1);
     VX_CK(cudaSetDevice(el.device()));
     multi::set_stage_wavefront(el, true);
     el.prepare_window(L.w, false);
+    L.prepared_last = true;
+    controller_stages[N - 1]->pp_pre_snap_take(lane, L);
     el.begin_run(L.w, false);
+    L.begun_last = true;
+    L.ended_last = false;
     controller_stages[N - 1]->ple_finish();
     if (el.impl().epoch != L.epoch_prefix)
       fail("pp-lane: terminal stage epoch {} != prefix epoch {}", el.impl().epoch, L.epoch_prefix);
-    L.begun_last = true;
   }
 
   void pp_abort_lanes() noexcept {
     if (!pipeline) return;
     const size_t N = pipeline->n_stages();
+    bool abort_failed = false;
     for (int l = 0; l < 2; ++l) {
       PpLaneRec& L = pp_lane[l];
       if (!L.active) continue;
-      try {
-        if (L.begun_prefix && !L.ended_prefix) pp_end_prefix(L);
-      } catch (...) {}
-      try {
-        if (L.begun_last) {
-          gpu::Engine& el = pipeline->stage(N - 1);
-          (void)cudaSetDevice(el.device());
-          gpu::StepOut tmp;
-          el.end_run(L.w, tmp, false);
+      const size_t n_pref = N > 0 ? N - 1 : size_t{0};
+      const size_t n_begun = std::min(L.begun_prefix_n, n_pref);
+      const size_t n_prep = std::min(L.prepared_prefix_n, n_pref);
+      if (L.begun_prefix && !L.ended_prefix) {
+        for (size_t k = L.ended_prefix_n; k < n_begun; ++k) {
+          L.ended_prefix_n = k + 1;
+          try {
+            gpu::Engine& ek = pipeline->stage(k);
+            if (cudaSetDevice(ek.device()) != cudaSuccess) abort_failed = true;
+            gpu::StepOut tmp;
+            ek.end_run(L.ws, tmp, false);
+          } catch (...) {
+            abort_failed = true;
+          }
         }
-      } catch (...) {}
+        L.ended_prefix = true;
+      }
+      for (size_t k = n_begun; k < n_prep; ++k) {
+        pipeline->stage(k).abort_unstaged_window();
+      }
+      if (N > 0) {
+        if (L.begun_last && !L.ended_last) {
+          L.ended_last = true;
+          try {
+            gpu::Engine& el = pipeline->stage(N - 1);
+            if (cudaSetDevice(el.device()) != cudaSuccess) abort_failed = true;
+            gpu::StepOut tmp;
+            el.end_run(L.w, tmp, false);
+          } catch (...) {
+            abort_failed = true;
+          }
+        } else if (L.prepared_last && !L.begun_last) {
+          pipeline->stage(N - 1).abort_unstaged_window();
+        }
+      }
+      // Restore every stage's pre-root snapshot for uncommitted lane `l` after in-flight runs have drained.
+      for (size_t k = 0; k < N; ++k) {
+        if (k < controller_stages.size() && controller_stages[k]) {
+          if (!controller_stages[k]->pp_pre_snap_restore_all(l)) abort_failed = true;
+        }
+      }
       L = {};
     }
+    uint32_t max_ep = 0;
     for (size_t k = 0; k < N; ++k) {
+      max_ep = std::max(max_ep, pipeline->stage(k).impl().epoch);
+    }
+    for (size_t k = 0; k < N; ++k) {
+      pipeline->stage(k).advance_epoch_to(max_ep);
       multi::set_stage_wavefront(pipeline->stage(k), false);
       if (k < controller_stages.size() && controller_stages[k]) {
         controller_stages[k]->attached_window_live = false;
         controller_stages[k]->attached_window_done = false;
       }
+    }
+    if (abort_failed) {
+      try {
+        pipeline->begin_close();
+      } catch (...) {}
     }
     (void)cudaSetDevice(prepared_device);
   }
@@ -968,16 +1148,6 @@ using namespace vx::kern;
   };
   PwCount pw_c, pw_ct;
   // per earlier stage: the state a speculative commit replaced (state after the window's own rows)
-  struct PwSnap {
-    bool live = false;
-    int of = -1, req = -1, b0 = 0, nb = 0, ngdn = 0, nqsa = 0;
-    float *gdn = nullptr, *conv = nullptr, *ple = nullptr, *raw = nullptr, *pooled = nullptr;
-    __half* gdn_f16 = nullptr;
-    int pos = 0, last_eos = -1, qpos = 0;
-    size_t hist_n = 0, qhist_n = 0;
-    std::vector<exec::Row> rows;
-    internal::TreeWindow tree;
-  };
   static constexpr int kPwMaxSnaps = 8;
   static constexpr int kPwMaxPreSnaps = kPwMaxSnaps + 1;
   PwSnap pw_snap[kPwMaxSnaps];
@@ -1092,6 +1262,7 @@ using namespace vx::kern;
     if (!sn) fail("l1: restore without a snapshot");
     VX_CK(cudaSetDevice(prepared_device));
     pw_snap_copy(*sn, sn->req, 1);
+    lsa_state.invalidate(st);
     auto& base = E->reqs.at(static_cast<size_t>(sn->req));
     SReq& q = reqs.at(static_cast<size_t>(sn->req));
     base.pos = sn->pos, base.last_eos = sn->last_eos, base.hist.resize(sn->hist_n);
@@ -1118,7 +1289,8 @@ using namespace vx::kern;
   void pw_pre_root_clear() {
     for (int i = 0; i < pw_npre; ++i) pw_pre_root[i].live = false;
   }
-  void pw_pre_root_take(int of, int req, int pos0, int pos1) {
+  void pw_pre_root_take(int of, int req, int pos0, int pos1, const Impl* ctrl = nullptr) {
+    const Impl& c = ctrl ? *ctrl : *this;
     int idx = -1;
     for (int i = 0; i < pw_npre; ++i)
       if (pw_pre_root[i].live && pw_pre_root[i].of == of) { idx = i; break; }
@@ -1127,17 +1299,17 @@ using namespace vx::kern;
         if (!pw_pre_root[i].live) { idx = i; break; }
     }
     if (idx < 0) {
-      // Reclaim any stale pre-root snapshot slot whose window index is neither live nor queued.
+      // Reclaim any stale pre-root snapshot slot whose window index is neither live nor queued on the controller.
       for (int i = 0; i < pw_npre; ++i) {
         const int w_of = pw_pre_root[i].of;
-        if (w_of < 0 || w_of >= kPwMaxWins || (!pw_win[w_of].live && !pw_in_q(w_of))) {
+        if (w_of < 0 || w_of >= kPwMaxWins || (!c.pw_win[w_of].live && !c.pw_in_q(w_of))) {
           pw_pre_root[i].live = false;
           idx = i;
           break;
         }
       }
     }
-    if (idx < 0) fail_resource(pw_win[of].req, "l1: no free pre-root snapshot slot for window {}", of);
+    if (idx < 0) fail_resource(req, "l1: no free pre-root snapshot slot for window {}", of);
     PwSnap& sn = pw_pre_root[idx];
     VX_CK(cudaSetDevice(prepared_device));
     const int reach = std::max(pos1, pos0 + (pw_nsnaps > 1 ? (pw_nsnaps + 1) * Rm : Rm));
@@ -1161,6 +1333,7 @@ using namespace vx::kern;
     if (!sn) return;
     VX_CK(cudaSetDevice(prepared_device));
     pw_snap_copy(*sn, sn->req, 1);
+    lsa_state.invalidate(st);
     VX_CK(cudaStreamSynchronize(st));
     auto& base = E->reqs.at(static_cast<size_t>(sn->req));
     SReq& q = reqs.at(static_cast<size_t>(sn->req));
@@ -1184,7 +1357,7 @@ using namespace vx::kern;
       ck();
     }
     if (np > 0) {
-      VX_CK(cudaMemcpyAsync(pw_mtp_pend, d_pend + static_cast<size_t>(req) * (Rm + 1) * D.HCH,
+      VX_CK(cudaMemcpyAsync(pw_mtp_pend, d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH,
                             np * static_cast<size_t>(D.HCH) * sizeof(float), cudaMemcpyDeviceToDevice, st));
     }
   }
@@ -1200,13 +1373,15 @@ using namespace vx::kern;
       ck();
     }
     if (np > 0) {
-      VX_CK(cudaMemcpyAsync(d_pend + static_cast<size_t>(req) * (Rm + 1) * D.HCH, pw_mtp_pend,
+      VX_CK(cudaMemcpyAsync(d_pend + static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) * D.HCH, pw_mtp_pend,
                             np * static_cast<size_t>(D.HCH) * sizeof(float), cudaMemcpyDeviceToDevice, st));
     }
+    lsa_state.invalidate(st);
     VX_CK(cudaStreamSynchronize(st));
   }
   void pw_mtp_snap_take(int of, int req, int reach_pos) {
     if (!mtp || !pw_mtp_raw || !pw_mtp_pooled || !pw_mtp_pend) return;
+    pw_mtp_snap.live = false;
     const SReq& q = rq(req);
     pw_mtp_snap.of = of;
     pw_mtp_snap.req = req;
@@ -1214,7 +1389,7 @@ using namespace vx::kern;
     pw_mtp_snap.pend = q.pend;
     pw_mtp_snap.b0 = std::max(0, q.n_mtp) / D.ix_ratio;
     pw_mtp_snap.nb = std::min(pw_nb_max(), std::max(reach_pos, q.n_mtp) / D.ix_ratio - pw_mtp_snap.b0 + 1);
-    const size_t np = std::min<size_t>(q.pend.size(), static_cast<size_t>(Rm + 1));
+    const size_t np = std::min<size_t>(q.pend.size(), static_cast<size_t>(pend_stride()));
     if (m_tp_active && pipeline && pipeline->tp_world() > 1) {
       pipeline->tp_run([&](size_t k) {
         controller_stages[k]->pw_mtp_snap_take_local(req, pw_mtp_snap.b0, pw_mtp_snap.nb, np);
@@ -1231,7 +1406,7 @@ using namespace vx::kern;
     SReq& q = rq(req);
     q.n_mtp = pw_mtp_snap.n_mtp;
     q.pend = pw_mtp_snap.pend;
-    const size_t np = std::min<size_t>(q.pend.size(), static_cast<size_t>(Rm + 1));
+    const size_t np = std::min<size_t>(q.pend.size(), static_cast<size_t>(pend_stride()));
     if (m_tp_active && pipeline && pipeline->tp_world() > 1) {
       pipeline->tp_run([&](size_t k) {
         Impl* stg = controller_stages[k];
@@ -1259,6 +1434,10 @@ using namespace vx::kern;
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
   }
   void pw_begin(int wi, size_t k) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     pw_settle(k, false);  // b4: a doomed successor's undo, deferred until this stage's next window (async on same stream)
     PwWin& w = pw_win[wi];
     const size_t n_phys = pipeline->n_stages();
@@ -1270,21 +1449,67 @@ using namespace vx::kern;
         VX_CK(cudaSetDevice(ej.device()));
         ej.prepare_window(j + 1 < n_phys ? w.ws : w.w, false);
         if (j < controller_stages.size() && controller_stages[j]) {
-          controller_stages[j]->pw_pre_root_take(wi, base_req, w.root_pos, w.root_pos + w.n);
+          controller_stages[j]->pw_pre_root_take(wi, base_req, w.root_pos, w.root_pos + w.n, this);
         }
       }
-      pipeline->group_run(k, [&](size_t j) {
-        gpu::Engine& ej = pipeline->stage(j);
-        VX_CK(cudaSetDevice(ej.device()));
-        ej.stage_run(j + 1 < n_phys ? w.ws : w.w, false);
-      });
-      pipeline->group_run(k, [&](size_t j) {
-        gpu::Engine& ej = pipeline->stage(j);
-        VX_CK(cudaSetDevice(ej.device()));
-        ej.launch_staged_run();
-        if (j < controller_stages.size() && controller_stages[j]) controller_stages[j]->ple_finish();
-      });
-      VX_CK(cudaSetDevice(prepared_device));
+      const size_t world = grp.world();
+      std::vector<uint8_t> staged(world, 0);
+      try {
+        pipeline->group_run(k, [&](size_t j) {
+          gpu::Engine& ej = pipeline->stage(j);
+          VX_CK(cudaSetDevice(ej.device()));
+          ej.stage_run(j + 1 < n_phys ? w.ws : w.w, false);
+          staged[j - grp.stage_begin] = 1;
+        });
+      } catch (...) {
+        uint32_t max_ep = 0;
+        for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+          gpu::Engine& ej = pipeline->stage(j);
+          if (staged[j - grp.stage_begin]) ej.abort_staged_run();
+          max_ep = std::max(max_ep, ej.impl().epoch);
+        }
+        for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+          pipeline->stage(j).advance_epoch_to(max_ep);
+        }
+        throw;
+      }
+      std::vector<uint8_t> launched(world, 0);
+      try {
+        pipeline->group_run(k, [&](size_t j) {
+          gpu::Engine& ej = pipeline->stage(j);
+          VX_CK(cudaSetDevice(ej.device()));
+          ej.launch_staged_run();
+          launched[j - grp.stage_begin] = 1;
+          if (j < controller_stages.size() && controller_stages[j]) controller_stages[j]->ple_finish();
+        });
+      } catch (...) {
+        bool all_launched = true;
+        for (uint8_t v : launched)
+          if (!v) all_launched = false;
+        if (all_launched) {
+          w.begun[k] = 1;
+          w.epoch[k] = pipeline->stage(grp.stage_end - 1).impl().epoch;
+        } else {
+          uint32_t max_ep = 0;
+          for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+            gpu::Engine& ej = pipeline->stage(j);
+            if (launched[j - grp.stage_begin]) {
+              try {
+                (void)cudaSetDevice(ej.device());
+                gpu::StepOut tmp;
+                ej.end_run(j + 1 < n_phys ? w.ws : w.w, tmp, false);
+              } catch (...) {}
+            } else {
+              ej.abort_staged_run();
+            }
+            max_ep = std::max(max_ep, ej.impl().epoch);
+          }
+          for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+            pipeline->stage(j).advance_epoch_to(max_ep);
+          }
+        }
+        throw;
+      }
       w.begun[k] = 1;
       w.epoch[k] = pipeline->stage(grp.stage_end - 1).impl().epoch;
       return;
@@ -1294,36 +1519,41 @@ using namespace vx::kern;
     VX_CK(cudaSetDevice(e.device()));
     e.prepare_window(j + 1 < n_phys ? w.ws : w.w, false);
     if (j < controller_stages.size() && controller_stages[j]) {
-      controller_stages[j]->pw_pre_root_take(wi, rq(w.req).base_req, w.root_pos, w.root_pos + w.n);
+      controller_stages[j]->pw_pre_root_take(wi, rq(w.req).base_req, w.root_pos, w.root_pos + w.n, this);
     }
     VX_CK(cudaSetDevice(e.device()));
     e.begin_run(j + 1 < n_phys ? w.ws : w.w, false);
-    controller_stages[j]->ple_finish();  // b3: the deferred PLE gather now (serial: end_run's before_sync, right after the begins)
     w.begun[k] = 1;
     w.epoch[k] = e.impl().epoch;
+    if (j < controller_stages.size() && controller_stages[j]) {
+      controller_stages[j]->ple_finish();  // b3: the deferred PLE gather now (serial: end_run's before_sync, right after the begins)
+    }
   }
   void pw_end(int wi, size_t k, gpu::StepOut* out) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     PwWin& w = pw_win[wi];
     if (!w.begun[k] || w.ended[k]) fail("l1: end of window record {} on stage {} (begun {}, ended {})", wi, k, w.begun[k], w.ended[k]);
     const size_t n_phys = pipeline->n_stages();
     const auto& grp = pipeline->group(k);
     if (grp.is_tp_ep()) {
+      w.ended[k] = 1;
       std::vector<gpu::StepOut> tmps(grp.world());
       pipeline->group_run(k, [&](size_t j) {
         gpu::Engine& ej = pipeline->stage(j);
         VX_CK(cudaSetDevice(ej.device()));
         ej.end_run(j + 1 < n_phys ? w.ws : w.w, (j + 1 == n_phys && out) ? *out : tmps[j - grp.stage_begin], false);
       });
-      VX_CK(cudaSetDevice(prepared_device));
-      w.ended[k] = 1;
       return;
     }
+    w.ended[k] = 1;
     const size_t j = grp.stage_begin;
     gpu::Engine& e = pipeline->stage(j);
     VX_CK(cudaSetDevice(e.device()));
     gpu::StepOut tmp;
     e.end_run(j + 1 < n_phys ? w.ws : w.w, out ? *out : tmp, false);
-    w.ended[k] = 1;
   }
   void pw_window_init(PwWin& w) {
     const size_t N = pw_n_stages();
@@ -1514,6 +1744,10 @@ using namespace vx::kern;
   }
   // earlier macro-stage k: X ended there; snapshot, X's whole path committed (next token = its successor's root)
   void pw_spec_commit(int xi, size_t k, int32_t next) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const auto t0 = std::chrono::steady_clock::now();
     PwWin& x = pw_win[xi];
     const auto& grp = pipeline->group(k);
@@ -1579,9 +1813,15 @@ using namespace vx::kern;
       const int W = pw_wave_init();
       const int stair = pw_stair_mode();
       const int yi = (W >= 2) ? pw_make_successor_chain(pw_q, W <= 2) : -1;
+      struct YiGuard {
+        PwWin* w = nullptr;
+        bool committed = false;
+        ~YiGuard() noexcept { if (w && !committed) w->live = false; }
+      } yi_guard{yi >= 0 ? &pw_win[yi] : nullptr, false};
       for (; k_beg + 1 < N; ++k_beg) pw_begin(xi, k_beg);
       if (yi >= 0) {
         pw_q.push_back(yi);
+        yi_guard.committed = true;
         pw_sync_xyz();
         ++pw_c.succ;
         const auto run_diag = [&](size_t d, size_t L_cur, bool end_tail) {
@@ -1659,6 +1899,10 @@ using namespace vx::kern;
     return true;
   }
   void pw_commit_valid(const internal::AcceptedPath& acc) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const size_t N = pw_n_stages();
     const size_t L = pw_q.size();
     if (L < 2) fail("l1: pw_commit_valid with queue size {}", L);
@@ -1666,37 +1910,63 @@ using namespace vx::kern;
     const int yi = pw_q[1];
     PwWin& x = pw_win[xi];
     PwWin& y = pw_win[yi];
+    const int req = x.req;
     ++pw_c.valid;
-    for (size_t k = 0; k + 1 < N; ++k) {  // X's speculative commits were right: they stay
+    // Validate all earlier stages and terminal ownership BEFORE dropping any snapshot.
+    for (size_t k = 0; k + 1 < N; ++k) {
       const auto& grp = pipeline->group(k);
       for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
         Impl* s = controller_stages[j];
         if (!s->pw_snap_has(xi)) fail("l1: stage {} holds no speculative commit of the window", j);
+      }
+    }
+    if (controller_stages.back() != this) fail("l1: the controller is not the terminal stage");
+    const bool term_tp = pipeline->has_terminal_tp_ep();
+    try {
+      if (term_tp) {
+        const size_t tb = pipeline->tp_begin();
+        pipeline->tp_run([&](size_t j) {
+          controller_stages[j]->begin_commit_attached({acc});
+        });
+        VX_CK(cudaSetDevice(prepared_device));
+        for (size_t j = tb; j < controller_stages.size(); ++j)
+          controller_stages[j]->end_commit_attached({acc}, false, false);
+        for (size_t j = tb; j < controller_stages.size(); ++j)
+          controller_stages[j]->pw_pre_root_drop(xi);
+      } else {
+        begin_commit_attached({acc});  // the last stage: X's commit (Y has not run here)
+        end_commit_attached({acc}, false, false);
+        pw_pre_root_drop(xi);
+      }
+    } catch (...) {
+      if (term_tp || (mtp && !pw_mtp_snap.live)) {
+        try {
+          pipeline->begin_close();
+        } catch (...) {}
+      }
+      throw;
+    }
+    for (size_t k = 0; k + 1 < N; ++k) {  // X's speculative commits were right: drop their rollback snapshots now
+      const auto& grp = pipeline->group(k);
+      for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+        Impl* s = controller_stages[j];
         s->pw_snap_drop(xi);
         s->pw_pre_root_drop(xi);
       }
     }
-    if (controller_stages.back() != this) fail("l1: the controller is not the terminal stage");
-    if (pipeline->has_terminal_tp_ep()) {
-      const size_t tb = pipeline->tp_begin();
-      pipeline->tp_run([&](size_t j) {
-        controller_stages[j]->pw_pre_root_drop(xi);
-        controller_stages[j]->begin_commit_attached({acc});
-      });
-      VX_CK(cudaSetDevice(prepared_device));
-      for (size_t j = tb; j < controller_stages.size(); ++j)
-        controller_stages[j]->end_commit_attached({acc}, false, false);
-    } else {
-      pw_pre_root_drop(xi);
-      begin_commit_attached({acc});  // the last stage: X's commit (Y has not run here)
-      end_commit_attached({acc}, false, false);
-    }
+    if (dflash2_sess) dflash2::invalidate_req(dflash2_sess, req);
+    // Publish the shifted queue (head -> yi) and clear xi's MTP snapshot BEFORE taking yi's MTP snapshot
+    // or running true steps so any throw leaves pw_q[0] == yi without a stale xi snapshot.
+    pw_mtp_snap.live = false;
+    x.live = false;
+    pw_q.erase(pw_q.begin());
+    pw_sync_xyz();
     {  // the drafter: X's rows as true steps, the last with Y's root (n_mtp -> Y's root position)
-      SReq& q = rq(x.req);
+      SReq& q = rq(req);
       if (q.pend.empty() || q.pend.back().token >= 0) fail("l1: no waiting drafter step after the commit");
-      if (mtp) pw_mtp_snap_take(yi, x.req, y.root_pos);
+      if (mtp) pw_mtp_snap_take(yi, req, y.root_pos);
       q.pend.back().token = acc.next_token;
-      const auto rq2 = run_true_steps({x.req}, false, {});
+      const auto rq2 = run_true_steps({req}, false, {});
       if (q.n_mtp != y.root_pos) fail("l1: drafter at {} after the true steps, successor root at {}", q.n_mtp, y.root_pos);
       if (y.n == 1 && y.next_g < 0 && !rq2.empty() && rq2[0].ok) {  // a successor without drafts: its guess from the true step
         int32_t best = -1;
@@ -1707,29 +1977,28 @@ using namespace vx::kern;
         y.next_g = best;
       }
     }
-    x.live = false;
 
     const int stair = pw_stair_mode();
     const int roll = pw_rolling_mode();
     const int max_step = pw_max_step();
-    std::vector<int> q_after(pw_q.begin() + 1, pw_q.end());
-    const size_t L_old = q_after.size();
+    const size_t L_old = pw_q.size();
     std::vector<size_t> prev_begun(L_old, 0);
     for (size_t r = 0; r < L_old; ++r) {
-      const PwWin& w = pw_win[q_after[r]];
+      const PwWin& w = pw_win[pw_q[r]];
       size_t nb = 0;
       while (nb + 1 < N && w.begun[nb]) ++nb;
       prev_begun[r] = nb;
     }
 
     if (roll >= 1) {
-      if (static_cast<int>(q_after.size()) < pw_wave_max() &&
-          static_cast<int>(q_after.size()) >= pw_roll_min_q() && pw_wave_max() >= 3) {
-        const int last_wi = q_after.back();
+      if (static_cast<int>(pw_q.size()) < pw_wave_max() &&
+          static_cast<int>(pw_q.size()) >= pw_roll_min_q() && pw_wave_max() >= 3) {
+        const int last_wi = pw_q.back();
         if (y.n > pw_pol.max_nodes && pw_win[last_wi].n > pw_pol.max_nodes) {
-          const int w_new = pw_make_successor_chain(q_after, true);
+          const int w_new = pw_make_successor_chain(pw_q, true);
           if (w_new >= 0) {
-            q_after.push_back(w_new);
+            pw_q.push_back(w_new);
+            pw_sync_xyz();
             ++pw_c.succ;
           }
         }
@@ -1737,27 +2006,30 @@ using namespace vx::kern;
     } else if (L >= 3) {
       const char* ecw = std::getenv("VX_L1_CONT_W");
       const float cw_thr = (ecw && *ecw) ? static_cast<float>(std::atof(ecw)) : 0.f;
-      const int last_wi = q_after.back();
-      const bool allow_w = (N <= 3 && q_after.size() < N) ||
-                           (cw_thr > 0.f && q_after.size() + 1 == N && !pw_earlier_offload() && !pw_pol.prose_now &&
+      const int last_wi = pw_q.back();
+      const bool allow_w = (N <= 3 && pw_q.size() < N) ||
+                           (cw_thr > 0.f && pw_q.size() + 1 == N && !pw_earlier_offload() && !pw_pol.prose_now &&
                             y.n > pw_pol.max_nodes && pw_win[last_wi].n > pw_pol.max_nodes &&
-                            pw_win[q_after[q_after.size() - 2]].next_gp >= cw_thr);
+                            pw_win[pw_q[pw_q.size() - 2]].next_gp >= cw_thr);
       if (allow_w && pw_wave_max() >= 3) {
-        const int w_new = pw_make_successor_chain(q_after, true);
+        const int w_new = pw_make_successor_chain(pw_q, true);
         if (w_new >= 0) {
-          q_after.push_back(w_new);
+          pw_q.push_back(w_new);
+          pw_sync_xyz();
           ++pw_c.succ;
         }
       }
     } else {
-      const int zi = pw_make_successor_chain(q_after, pw_wave_max() <= 2 || N >= 4);
+      const int zi = pw_make_successor_chain(pw_q, pw_wave_max() <= 2 || N >= 4);
       if (zi >= 0) {
-        q_after.push_back(zi);
+        pw_q.push_back(zi);
+        pw_sync_xyz();
         ++pw_c.succ;
         if (pw_wave_max() >= 3 && N <= 3) {
-          const int wi = pw_make_successor_chain(q_after, true);
+          const int wi = pw_make_successor_chain(pw_q, true);
           if (wi >= 0) {
-            q_after.push_back(wi);
+            pw_q.push_back(wi);
+            pw_sync_xyz();
             ++pw_c.succ;
           }
         }
@@ -1767,12 +2039,12 @@ using namespace vx::kern;
     // Launch yi on terminal stage N-1 immediately so GPU N-1 starts verifying yi right away
     pw_begin(yi, N - 1);
 
-    const size_t L_new = q_after.size();
+    const size_t L_new = pw_q.size();
     for (size_t r = 0; r < L_new; ++r) {
-      const int wi = q_after[r];
+      const int wi = pw_q[r];
       const size_t k_self = (r == 0) ? (N - 1) : pw_target_stage(N, r, stair);
       if (r + 1 < L_new) {
-        const int next_wi = q_after[r + 1];
+        const int next_wi = pw_q[r + 1];
         const size_t k_ideal = pw_target_stage(N, r + 1, stair);
         const size_t k_prev_max = (r < L_old && prev_begun[r] > 0) ? (prev_begun[r] - 1) : 0;
         const size_t k_step_cap = (r + 1 >= 2 && max_step > 0) ? ((r + 1 < L_old ? prev_begun[r + 1] : 0) + static_cast<size_t>(max_step) - 1) : (N - 2);
@@ -1800,16 +2072,17 @@ using namespace vx::kern;
         }
       }
     }
-    pw_q = std::move(q_after);
-    pw_sync_xyz();
   }
   // b4: an earlier stage's undo after a doom: restore (when the stage holds the speculative commit), then the true commit;
   // deferred while the doomed successor still runs there (it ends before the stage's next window begins)
   struct PwPend {
-    bool live = false, restore = false;
+    bool live = false, restore = false, undo_counted = false;
     int snap_of = -1;
-    int z = -1;  // window record whose run on this stage must end first (-1: none)
+    int z = -1;  // primary doomed window record whose run on this stage must end first (-1: none)
+    std::vector<int> extra_z;  // any earlier unended windows on this stage (when pw_q.size() >= 3 or x unended)
     internal::AcceptedPath acc;
+    std::vector<uint8_t> stage_begun;
+    std::vector<uint8_t> stage_ended;
   };
   std::vector<PwPend> pw_pend;
   bool pw_has_inflight() const {
@@ -1819,11 +2092,19 @@ using namespace vx::kern;
     return false;
   }
   bool pw_pend_uses(int wi) const {
-    for (const auto& p : pw_pend)
-      if (p.live && p.z == wi) return true;
+    for (const auto& p : pw_pend) {
+      if (!p.live) continue;
+      if (p.z == wi) return true;
+      for (int ez : p.extra_z)
+        if (ez == wi) return true;
+    }
     return false;
   }
   bool pw_stage_busy(size_t k) const {
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } restore{prepared_device};
     const auto& grp = pipeline->group(k);
     for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
       gpu::Engine& e = pipeline->stage(j);
@@ -1834,23 +2115,59 @@ using namespace vx::kern;
   }
   void pw_settle(size_t k, bool sync = true) {
     if (k >= pw_pend.size() || !pw_pend[k].live) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const auto t0 = std::chrono::steady_clock::now();
-    PwPend p = pw_pend[k];
+    PwPend& pref = pw_pend[k];
     const auto& grp = pipeline->group(k);
-    if (p.z >= 0 && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k]) pw_end(p.z, k, nullptr);
-    pipeline->group_run(k, [&](size_t j) {
-      Impl* s = controller_stages[j];
-      if (p.restore) s->pw_snap_restore(p.snap_of);
-      s->pw_pre_root_clear();
-      s->begin_commit_attached({p.acc});
-    });
-    if (p.restore) ++pw_c.undo_n;
-    for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
-      controller_stages[j]->end_commit_attached({p.acc}, false, sync);
+    if (pref.stage_begun.size() < grp.world()) pref.stage_begun.assign(grp.world(), 0);
+    if (pref.stage_ended.size() < grp.world()) pref.stage_ended.assign(grp.world(), 0);
+    for (int ez : pref.extra_z) {
+      if (ez >= 0 && pw_win[ez].begun[k] && !pw_win[ez].ended[k]) pw_end(ez, k, nullptr);
     }
-    VX_CK(cudaSetDevice(prepared_device));
+    if (pref.z >= 0 && pw_win[pref.z].begun[k] && !pw_win[pref.z].ended[k]) pw_end(pref.z, k, nullptr);
+    bool any_unbegun = false;
+    for (size_t r = 0; r < grp.world(); ++r) {
+      if (!pref.stage_begun[r]) { any_unbegun = true; break; }
+    }
+    if (any_unbegun) {
+      const bool need_restore = pref.restore;
+      pipeline->group_run(k, [&](size_t j) {
+        const size_t r = j - grp.stage_begin;
+        if (pref.stage_begun[r]) return;
+        Impl* s = controller_stages[j];
+        if (need_restore && s->pw_snap_has(pref.snap_of)) s->pw_snap_restore(pref.snap_of);
+        s->pw_pre_root_clear();
+        s->begin_commit_attached({pref.acc});
+        pref.stage_begun[r] = 1;
+      });
+      pref.restore = false;
+      if (need_restore && !pref.undo_counted) { ++pw_c.undo_n; pref.undo_counted = true; }
+    }
+    if (sync) {
+      pipeline->group_run(k, [&](size_t j) {
+        const size_t r = j - grp.stage_begin;
+        if (pref.stage_ended[r]) return;
+        Impl* s = controller_stages[j];
+        VX_CK(cudaSetDevice(s->prepared_device));
+        VX_CK(cudaStreamSynchronize(s->st));
+      });
+    }
+    for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+      const size_t r = j - grp.stage_begin;
+      if (pref.stage_ended[r]) continue;
+      controller_stages[j]->end_commit_attached({pref.acc}, false, false);
+      pref.stage_ended[r] = 1;
+    }
+    const int pz = pref.z;
+    const std::vector<int> pez = std::move(pref.extra_z);
     pw_pend[k] = PwPend{};
-    if (p.z >= 0 && !pw_in_q(p.z) && !pw_pend_uses(p.z)) pw_win[p.z].live = false;
+    if (pz >= 0 && !pw_in_q(pz) && !pw_pend_uses(pz)) pw_win[pz].live = false;
+    for (int ez : pez)
+      if (ez >= 0 && !pw_in_q(ez) && !pw_pend_uses(ez)) pw_win[ez].live = false;
+    VX_CK(cudaSetDevice(prepared_device));
     pw_c.settle_us += pw_us(t0);
     ++pw_c.settle_n;
   }
@@ -1859,16 +2176,44 @@ using namespace vx::kern;
   }
   void pw_abort_inflight() {
     if (!pipeline) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     const size_t N = pw_n_stages();
     std::exception_ptr first_err;
     bool had_pw = !pw_q.empty();
     for (const auto& p : pw_pend)
       if (p.live) had_pw = true;
-    try {
-      pw_settle_all();
-    } catch (...) {
-      if (!first_err) first_err = std::current_exception();
-      for (auto& p : pw_pend) p = PwPend{};
+    for (size_t k = 0; k < pw_pend.size(); ++k) {
+      if (!pw_pend[k].live) continue;
+      const int pz = pw_pend[k].z;
+      const std::vector<int> pez = pw_pend[k].extra_z;
+      try {
+        pw_settle(k);
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+        for (int ez : pez) {
+          if (ez >= 0 && pw_win[ez].begun[k] && !pw_win[ez].ended[k]) {
+            try {
+              pw_end(ez, k, nullptr);
+            } catch (...) {
+              pw_win[ez].ended[k] = 1;
+            }
+          }
+        }
+        if (pz >= 0 && pw_win[pz].begun[k] && !pw_win[pz].ended[k]) {
+          try {
+            pw_end(pz, k, nullptr);
+          } catch (...) {
+            pw_win[pz].ended[k] = 1;
+          }
+        }
+        pw_pend[k] = PwPend{};
+        if (pz >= 0 && !pw_in_q(pz) && !pw_pend_uses(pz)) pw_win[pz].live = false;
+        for (int ez : pez)
+          if (ez >= 0 && !pw_in_q(ez) && !pw_pend_uses(ez)) pw_win[ez].live = false;
+      }
     }
     if (!pw_q.empty()) {
       const int root_wi = pw_x;
@@ -1886,20 +2231,12 @@ using namespace vx::kern;
           }
         }
       }
-      for (size_t r = 0; r < pw_q.size(); ++r) {
-        const int wi = pw_q[r];
-        if (wi < 0) continue;
-        bool any_begun = false;
-        for (size_t k = 0; k < N; ++k)
-          if (pw_win[wi].begun[k]) any_begun = true;
-        if (!any_begun) continue;
-        for (size_t k = 0; k < N; ++k) {
-          if (!pw_win[wi].begun[k]) {
-            const auto& grp = pipeline->group(k);
-            for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) ++pipeline->stage(j).impl().epoch;
-          }
-        }
-      }
+      uint32_t max_ep = 0;
+      const size_t n_phys = pipeline->n_stages();
+      for (size_t j = 0; j < n_phys; ++j)
+        max_ep = std::max(max_ep, pipeline->stage(j).impl().epoch);
+      for (size_t j = 0; j < n_phys; ++j)
+        pipeline->stage(j).advance_epoch_to(max_ep);
       const size_t term_begin = pipeline->group(N - 1).stage_begin;
       for (size_t k = 0; k < controller_stages.size(); ++k) {
         Impl* s = controller_stages[k];
@@ -1951,12 +2288,27 @@ using namespace vx::kern;
         s->attached_tree = {};
       }
     }
-    VX_CK(cudaSetDevice(prepared_device));
     pw_armed = false;
     pw_suppress_window = false;
-    if (first_err) std::rethrow_exception(first_err);
+    try {
+      VX_CK(cudaSetDevice(prepared_device));
+    } catch (...) {
+      if (!first_err) first_err = std::current_exception();
+    }
+    if (first_err) {
+      if (pipeline) {
+        try {
+          pipeline->begin_close();
+        } catch (...) {}
+      }
+      std::rethrow_exception(first_err);
+    }
   }
   void pw_commit_doom(const internal::AcceptedPath& acc, bool more, bool allow_defer = true) {
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     static const bool defer_undo = [] {
       const char* e = std::getenv("VX_L1_DEFER_UNDO");
       return !e || !*e || *e != '0';
@@ -1966,59 +2318,69 @@ using namespace vx::kern;
     PwWin& x = pw_win[pw_x];
     if (pw_q.size() >= 2) ++pw_c.doom;
     const auto t0 = std::chrono::steady_clock::now();
-    pw_mtp_snap.live = false;
-    if (pipeline->has_terminal_tp_ep()) {
-      const size_t tb = pipeline->tp_begin();
-      pipeline->tp_run([&](size_t j) {
-        controller_stages[j]->pw_pre_root_clear();
-        controller_stages[j]->begin_commit_attached({acc});
-      });
-      if (!more || !allow_defer) {
-        pipeline->tp_run([&](size_t j) {
-          VX_CK(cudaSetDevice(controller_stages[j]->prepared_device));
-          VX_CK(cudaStreamSynchronize(controller_stages[j]->st));
-        });
-      }
-      VX_CK(cudaSetDevice(prepared_device));
-      for (size_t j = tb; j < n_phys; ++j)
-        controller_stages[j]->end_commit_attached({acc}, (j + 1 == n_phys), false);
-    } else {
-      pw_pre_root_clear();
-      begin_commit_attached({acc});  // launch terminal stage commit kernels + pass 0 asynchronously first
-      end_commit_attached({acc}, true, !more || !allow_defer);
-    }
     if (pw_pend.size() < N) pw_pend.resize(N);
-    std::vector<uint8_t> later(N, 0);
+    // Validate pw_pend[0..N-2] and pre-build all next_pend entries BEFORE mutating terminal state
+    // so Pass 1 executes purely noexcept moves after terminal GPU commit kernels are launched.
+    for (size_t k = 0; k + 1 < N; ++k) {
+      if (pw_pend[k].live) fail("l1: stage {} still holds an undo", k);
+    }
+    std::vector<PwPend> next_pend(N > 0 ? N - 1 : size_t{0});
     for (size_t k = 0; k + 1 < N; ++k) {
       const auto& grp = pipeline->group(k);
       Impl* s0 = controller_stages[grp.stage_begin];
-      PwPend& p = pw_pend[k];
-      if (p.live) fail("l1: stage {} still holds an undo", k);
-      p = PwPend{};
-      p.live = true;
+      PwPend p{};
       p.acc = acc;
-      int zk = -1;
+      std::vector<int> unended_doomed;
       for (size_t r = 1; r < pw_q.size(); ++r) {
         const int wi = pw_q[r];
-        if (wi >= 0 && pw_win[wi].begun[k] && !pw_win[wi].ended[k]) {
-          if (zk >= 0) pw_end(zk, k, nullptr);
-          zk = wi;
-        }
+        if (wi >= 0 && pw_win[wi].begun[k] && !pw_win[wi].ended[k]) unended_doomed.push_back(wi);
       }
       if (s0->pw_snap_has(pw_x)) {
         p.restore = true;
         p.snap_of = pw_x;
-        p.z = zk;
-      } else if (!x.ended[k]) {
-        pw_end(pw_x, k, nullptr);
+        if (!unended_doomed.empty()) {
+          p.z = unended_doomed.back();
+          unended_doomed.pop_back();
+          p.extra_z = std::move(unended_doomed);
+        }
+      } else {
+        if (x.begun[k] && !x.ended[k]) p.extra_z.push_back(pw_x);
+        for (int wi : unended_doomed) p.extra_z.push_back(wi);
       }
-      const bool z_busy = (allow_defer && defer_undo && p.z >= 0 && more && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k])
-                              ? pw_stage_busy(k)
-                              : false;
-      if (z_busy) {
-        later[k] = 1;
-        ++pw_c.deferred;
+      p.live = true;
+      next_pend[k] = std::move(p);
+    }
+    // Launch terminal-stage GPU commit kernels first (preserving pw_pre_root / pw_mtp_snap if validation throws).
+    const bool term_tp = pipeline->has_terminal_tp_ep();
+    const size_t tb = term_tp ? pipeline->tp_begin() : size_t{0};
+    try {
+      if (term_tp) {
+        pipeline->tp_run([&](size_t j) {
+          controller_stages[j]->begin_commit_attached({acc});
+        });
+      } else {
+        begin_commit_attached({acc});
       }
+    } catch (...) {
+      // Fence pipeline if partial terminal TP/EP launch or unsnapped MTP mutation could leave split state.
+      if (term_tp || (mtp && !pw_mtp_snap.live)) {
+        try {
+          pipeline->begin_close();
+        } catch (...) {}
+      }
+      throw;
+    }
+    // Terminal commit kernels are now in flight: clear terminal rollback state and immediately run Pass 1
+    // (pure noexcept host state: move next_pend[0..N-2], align epochs, clear pw_q) BEFORE any terminal
+    // cudaStreamSynchronize or end_commit_attached/issue_pass0 can throw.
+    pw_mtp_snap.live = false;
+    if (term_tp) {
+      for (size_t j = tb; j < n_phys; ++j) controller_stages[j]->pw_pre_root_clear();
+    } else {
+      pw_pre_root_clear();
+    }
+    for (size_t k = 0; k + 1 < N; ++k) {
+      pw_pend[k] = std::move(next_pend[k]);
     }
     for (size_t r = 1; r < pw_q.size(); ++r) {
       const int wi = pw_q[r];
@@ -2030,6 +2392,50 @@ using namespace vx::kern;
         }
       }
     }
+    {
+      const std::vector<int> old_q = std::move(pw_q);
+      pw_q.clear();
+      pw_sync_xyz();
+      for (int wi : old_q) {
+        if (wi >= 0 && !pw_pend_uses(wi)) pw_win[wi].live = false;
+      }
+    }
+    // Complete terminal-stage sync + host publication + MTP pass 0 now that Pass 1 has secured earlier-stage commits.
+    // Any failure here leaves terminal host state behind pw_pend[0..N-2], so fence the pipeline immediately.
+    try {
+      if (term_tp) {
+        if (!more || !allow_defer) {
+          pipeline->tp_run([&](size_t j) {
+            VX_CK(cudaSetDevice(controller_stages[j]->prepared_device));
+            VX_CK(cudaStreamSynchronize(controller_stages[j]->st));
+          });
+        }
+        VX_CK(cudaSetDevice(prepared_device));
+        for (size_t j = tb; j < n_phys; ++j)
+          controller_stages[j]->end_commit_attached({acc}, (j + 1 == n_phys), false);
+      } else {
+        end_commit_attached({acc}, true, !more || !allow_defer);
+      }
+    } catch (...) {
+      try {
+        pipeline->begin_close();
+      } catch (...) {}
+      throw;
+    }
+    std::vector<uint8_t> later(N, 0);
+    for (size_t k = 0; k + 1 < N; ++k) {
+      PwPend& p = pw_pend[k];
+      for (int ez : p.extra_z) {
+        if (ez >= 0 && pw_win[ez].begun[k] && !pw_win[ez].ended[k]) pw_end(ez, k, nullptr);
+      }
+      const bool z_busy = (allow_defer && defer_undo && p.z >= 0 && more && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k])
+                              ? pw_stage_busy(k)
+                              : false;
+      if (z_busy) {
+        later[k] = 1;
+        ++pw_c.deferred;
+      }
+    }
     // Settle non-deferred earlier macro-stages in parallel with the terminal stage's commit
     {
       const auto ts0 = std::chrono::steady_clock::now();
@@ -2037,25 +2443,55 @@ using namespace vx::kern;
       for (size_t k = 0; k + 1 < N; ++k) {
         if (later[k] || !pw_pend[k].live) continue;
         PwPend& p = pw_pend[k];
+        const auto& grp = pipeline->group(k);
+        if (p.stage_begun.size() < grp.world()) p.stage_begun.assign(grp.world(), 0);
+        if (p.stage_ended.size() < grp.world()) p.stage_ended.assign(grp.world(), 0);
         if (p.z >= 0 && pw_win[p.z].begun[k] && !pw_win[p.z].ended[k]) pw_end(p.z, k, nullptr);
-        pipeline->group_run(k, [&](size_t j) {
-          Impl* s = controller_stages[j];
-          if (p.restore) s->pw_snap_restore(p.snap_of);
-          s->pw_pre_root_clear();
-          s->begin_commit_attached({p.acc});
-        });
-        if (p.restore) ++pw_c.undo_n;
+        bool any_unbegun = false;
+        for (size_t r = 0; r < grp.world(); ++r) {
+          if (!p.stage_begun[r]) { any_unbegun = true; break; }
+        }
+        if (any_unbegun) {
+          const bool need_restore = p.restore;
+          pipeline->group_run(k, [&](size_t j) {
+            const size_t r = j - grp.stage_begin;
+            if (p.stage_begun[r]) return;
+            Impl* s = controller_stages[j];
+            if (need_restore && s->pw_snap_has(p.snap_of)) s->pw_snap_restore(p.snap_of);
+            s->pw_pre_root_clear();
+            s->begin_commit_attached({p.acc});
+            p.stage_begun[r] = 1;
+          });
+          p.restore = false;
+          if (need_restore && !p.undo_counted) { ++pw_c.undo_n; p.undo_counted = true; }
+        }
         ++n_settled;
       }
       for (size_t k = 0; k + 1 < N; ++k) {
         if (later[k] || !pw_pend[k].live) continue;
-        PwPend p = pw_pend[k];
+        PwPend& p = pw_pend[k];
         const auto& grp = pipeline->group(k);
-        for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
-          controller_stages[j]->end_commit_attached({p.acc}, false, !more);
+        if (!more) {
+          pipeline->group_run(k, [&](size_t j) {
+            const size_t r = j - grp.stage_begin;
+            if (p.stage_ended[r]) return;
+            Impl* s = controller_stages[j];
+            VX_CK(cudaSetDevice(s->prepared_device));
+            VX_CK(cudaStreamSynchronize(s->st));
+          });
         }
+        for (size_t j = grp.stage_begin; j < grp.stage_end; ++j) {
+          const size_t r = j - grp.stage_begin;
+          if (p.stage_ended[r]) continue;
+          controller_stages[j]->end_commit_attached({p.acc}, false, false);
+          p.stage_ended[r] = 1;
+        }
+        const int pz = p.z;
+        const std::vector<int> pez = std::move(p.extra_z);
         pw_pend[k] = PwPend{};
-        if (p.z >= 0 && !pw_in_q(p.z) && !pw_pend_uses(p.z)) pw_win[p.z].live = false;
+        if (pz >= 0 && !pw_in_q(pz) && !pw_pend_uses(pz)) pw_win[pz].live = false;
+        for (int ez : pez)
+          if (ez >= 0 && !pw_in_q(ez) && !pw_pend_uses(ez)) pw_win[ez].live = false;
       }
       if (n_settled) {
         pw_c.settle_us += pw_us(ts0);
@@ -2077,14 +2513,6 @@ using namespace vx::kern;
     }
     pw_c.undo_us += pw_us(t0);
     VX_CK(cudaSetDevice(prepared_device));
-    const std::vector<int> old_q = std::move(pw_q);
-    pw_q.clear();
-    pw_sync_xyz();
-    x.live = false;
-    for (size_t r = 1; r < old_q.size(); ++r) {
-      const int wi = old_q[r];
-      if (wi >= 0 && !pw_pend_uses(wi)) pw_win[wi].live = false;  // else it lives until its last deferred end
-    }
   }
   // commit()'s pipeline branch for the overlapped window (false: not ours)
   bool pw_commit(const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths, const std::vector<int32_t>& finals,
@@ -2197,6 +2625,10 @@ using namespace vx::kern;
   void pw_state_hash(int req) {
     static const bool on = [] { const char* e = std::getenv("VX_L1_PW_CK"); return e && *e == '1'; }();
     if (!on || !pipeline) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_guard{prepared_device};
     pw_settle_all();
     for (size_t k = 0; k < controller_stages.size(); ++k) {
       Impl* s = controller_stages[k];
@@ -2237,7 +2669,7 @@ using namespace vx::kern;
     }
     if (!s3) {
       launch(g_main, R, ms);
-      stats_in_host = async_stats_d2h_on() && !attached_steps && E && E->L.size() <= 64;
+      stats_in_host = async_stats_d2h_on() && !attached_steps && E && E->L.size() <= stats_layer_cap;
       gmark(G_MAIN);
       sts_collect();
       l2_collect(R);
@@ -2297,7 +2729,7 @@ using namespace vx::kern;
     gmark(G_S3_BEFORE);
     const auto t0 = std::chrono::steady_clock::now();
     launch(g_main, R, ms, &s3_guard.gpu_launched);
-    stats_in_host = async_stats_d2h_on() && !attached_steps && E && E->L.size() <= 64;
+    stats_in_host = async_stats_d2h_on() && !attached_steps && E && E->L.size() <= stats_layer_cap;
     gmark(G_MAIN);
     sts_collect();
     l2_collect(R);
@@ -2328,8 +2760,9 @@ using namespace vx::kern;
       });
       VX_CK(cudaSetDevice(prepared_device));
       mtp_tp_top1_deferred = false;
+      mtp_scattered = false;
     }
-    if (mtp_scattered || !m_vocab_logits || !m_tf.idx || !mtp_lazy_scatter_on() || mtp_last_scatter_R <= 0) return;
+    if (mtp_scattered || !m_vocab_logits || !m_vocab_ids || mtp_last_scatter_R <= 0) return;
     const int R = mtp_last_scatter_R;
     sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab);
     ck();
@@ -2344,7 +2777,7 @@ using namespace vx::kern;
     pipeline->tp_run([&](size_t k) {
       Impl* stg = controller_stages[k];
       VX_CK(cudaSetDevice(stg->prepared_device));
-      gpu::s7track::tp_push_gather_logits(*stg->E, stg->d_hdr, stg->E->tp_sync_logits() + 10, R,
+      gpu::s7track::tp_push_gather_logits(*stg->E, stg->E->d_hdr, stg->E->tp_sync_logits() + 10, R,
                                           stg->logits_local, stg->E->tp_head_off, stg->E->head.nrows,
                                           D.vocab, stg->non_terminal_stage ? nullptr : logits, 1, stg->st);
       VX_CK(cudaStreamSynchronize(stg->st));
@@ -2367,6 +2800,10 @@ using namespace vx::kern;
     batch.n = 0;
     int pass_j[l3::kMaxTests];
     float pass_zt[l3::kMaxTests], pass_zm[l3::kMaxTests];
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_restore{prepared_device};
     for (int j = 0; j < a.n; ++j) {
       const l3::Test& t = a.t[j];
       const float zm = h_maxv[t.row];
@@ -2505,8 +2942,8 @@ using namespace vx::kern;
         ple_err = std::current_exception();
         ple_pend_ids.clear();
         ple_pend_dst.clear();
-        if (ple_ready_host) {
-          reinterpret_cast<std::atomic<uint32_t>*>(ple_ready_host)->store(ple_pend_epoch, std::memory_order_release);
+        if (ple_ready_host && ple_pend_epoch != 0) {
+          std::atomic_ref<uint32_t>(*ple_ready_host).store(ple_pend_epoch, std::memory_order_release);
         }
       }
     }

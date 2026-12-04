@@ -6,6 +6,7 @@
 #define VX_VERSION_STR "0.1.6"
 #endif
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -93,7 +94,7 @@ struct Args {
 };
 
 const std::set<std::string> kMainBooleanOr01Flags = {
-    "ple-map", "ple-direct", "allow-hdd", "no-relax"};
+    "verify", "ple-map", "ple-direct", "allow-hdd", "no-relax"};
 
 const std::set<std::string> kMainValueOpts = {
     "json", "cpus", "model", "kv", "mode", "ctx", "max-context", "requests", "slots", "max-requests",
@@ -124,15 +125,36 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
         key = key.substr(0, eq);
       }
       if (kMainBooleanOr01Flags.count(key)) {
+        auto norm_bool01 = [](std::string_view sv) -> std::optional<std::string> {
+          std::string lv(sv);
+          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (lv == "1" || lv == "true" || lv == "on") return std::string("1");
+          if (lv == "0" || lv == "false" || lv == "off") return std::string("0");
+          return std::nullopt;
+        };
         if (eq_val.has_value()) {
-          a.opt[key] = *eq_val;
-        } else if (k + 1 < argc && (std::string_view(argv[k + 1]) == "0" || std::string_view(argv[k + 1]) == "1")) {
-          a.opt[key] = argv[++k];
+          if (auto nb = norm_bool01(*eq_val)) a.opt[key] = *nb;
+          else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
+        } else if (k + 1 < argc) {
+          if (auto nb = norm_bool01(argv[k + 1])) {
+            a.opt[key] = *nb;
+            ++k;
+          } else {
+            a.opt[key] = "1";
+          }
         } else {
           a.opt[key] = "1";
         }
       } else if (flags.count(key)) {
-        a.opt[key] = eq_val.value_or("1");
+        if (!eq_val.has_value()) {
+          a.opt[key] = "1";
+        } else {
+          std::string lv = *eq_val;
+          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (lv == "1" || lv == "true" || lv == "on") a.opt[key] = "1";
+          else if (lv == "0" || lv == "false" || lv == "off") a.opt.erase(key);
+          else fail("--{}: invalid boolean value '{}' (expected 1|0|true|false|on|off)", key, *eq_val);
+        }
       } else if (kMainValueOpts.count(key)) {
         if (eq_val.has_value()) {
           a.opt[key] = *eq_val;
@@ -151,16 +173,104 @@ Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) 
   return a;
 }
 
+int parse_strict_int(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  int v = 0;
+  try {
+    v = std::stoi(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return v;
+}
+
+int64_t parse_strict_i64(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  long long v = 0;
+  try {
+    v = std::stoll(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return static_cast<int64_t>(v);
+}
+
+uint64_t parse_strict_u64(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty() || s[0] == '-') fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  unsigned long long v = 0;
+  try {
+    v = std::stoull(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return static_cast<uint64_t>(v);
+}
+
+double parse_strict_double(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected finite number, got '{}'", label, raw);
+  size_t end_pos = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected finite number, got '{}'", label, raw);
+  }
+  if (end_pos != s.size() || !std::isfinite(v)) fail("{}: expected finite number, got '{}'", label, raw);
+  return v;
+}
+
 std::vector<int> parse_cpu_list(const std::string& s) {
+  constexpr int kMaxCpuId = 65535;
+  constexpr size_t kMaxExpandedCpus = 4096;
   std::vector<int> out;
   size_t p = 0;
   while (p < s.size()) {
     size_t q = s.find(',', p);
     if (q == std::string::npos) q = s.size();
     const std::string part = s.substr(p, q - p);
-    const size_t d = part.find('-');
-    if (d == std::string::npos) out.push_back(std::stoi(part));
-    else for (int i = std::stoi(part.substr(0, d)); i <= std::stoi(part.substr(d + 1)); ++i) out.push_back(i);
+    if (!part.empty()) {
+      const size_t d = part.find('-');
+      if (d == std::string::npos) {
+        const int id = parse_strict_int(part, "--cpus");
+        if (id < 0 || id > kMaxCpuId) fail("--cpus {}: CPU index out of range [0, {}]", id, kMaxCpuId);
+        if (out.size() >= kMaxExpandedCpus) fail("--cpus: exceeds maximum of {} CPU entries", kMaxExpandedCpus);
+        out.push_back(id);
+      } else {
+        if (part.find('-', d + 1) != std::string::npos) fail("--cpus: invalid CPU range '{}'", part);
+        const int lo = parse_strict_int(part.substr(0, d), "--cpus");
+        const int hi = parse_strict_int(part.substr(d + 1), "--cpus");
+        if (lo < 0 || hi < lo || hi > kMaxCpuId) {
+          fail("--cpus: invalid CPU range '{}' (expected 0 <= lo <= hi <= {})", part, kMaxCpuId);
+        }
+        const size_t span = static_cast<size_t>(hi - lo) + 1;
+        if (span > kMaxExpandedCpus || out.size() + span > kMaxExpandedCpus) {
+          fail("--cpus: CPU range '{}' exceeds maximum of {} CPU entries", part, kMaxExpandedCpus);
+        }
+        for (int i = lo; i <= hi; ++i) out.push_back(i);
+      }
+    }
     p = q + 1;
   }
   return out;
@@ -315,7 +425,7 @@ int cmd_probe(const Args& a) {
 // ---- plan ---------------------------------------------------------------------------------------
 int cmd_plan(const Args& a) {
   if (a.pos.empty())
-    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s] [--probe]");
+    fail("usage: vx plan <model.gguf> [--cards 32,16 | 2x16] [--ram GB] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s] [--probe] [--notice]");
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::optional<vx::KvMode> explicit_kv;
@@ -357,13 +467,22 @@ int cmd_plan(const Args& a) {
     const plan::StateBytes sb = plan::state_bytes(plan::state_shape(mb), kc);
     if (sb.kv_per_token > 0) in.kv_bytes_per_token = sb.kv_per_token;
   }
-  in.ctx = std::stoi(a.get("ctx", "32768"));
-  in.requests = std::stoi(a.get("requests", a.get("slots", "1")));
-  in.mtp_bytes = static_cast<uint64_t>(std::stod(a.get("mtp-gb", "0")) * 1e9);
+  in.ctx = parse_strict_int(a.get("ctx", "32768"), "--ctx");
+  in.requests = parse_strict_int(a.get("requests", a.get("slots", "1")), "--requests");
+  if (in.ctx < 0) fail("--ctx must be >= 0, got {}", in.ctx);
+  if (in.requests < 1 || in.requests > 4096) fail("--requests must be in [1, 4096], got {}", in.requests);
+  constexpr double kMaxMemGb = 1e6;
+  const double mtp_gb = parse_strict_double(a.get("mtp-gb", "0"), "--mtp-gb");
+  if (!std::isfinite(mtp_gb) || mtp_gb < 0.0 || mtp_gb > kMaxMemGb)
+    fail("--mtp-gb must be in [0, 1000000]");
+  in.mtp_bytes = static_cast<uint64_t>(mtp_gb * 1e9);
   if (a.has("cards")) {  // what-if: "32,16" or "2x16" in GiB of card memory
     const std::string s = a.get("cards");
     auto add = [&](int n, double gib) {
-      for (int k = 0; k < n; ++k) in.cards.push_back({static_cast<uint64_t>(gib * (1ull << 30)), std::to_string(static_cast<int>(gib)) + " GB"});
+      if (n <= 0 || n > 1024 || !std::isfinite(gib) || gib <= 0.0 || gib > kMaxMemGb)
+        fail("--cards: invalid card spec '{}'", s);
+      const std::string lbl = std::format("{:.6g} GB", gib);
+      for (int k = 0; k < n; ++k) in.cards.push_back({static_cast<uint64_t>(gib * (1ull << 30)), lbl});
     };
     size_t p = 0;
     while (p < s.size()) {
@@ -371,11 +490,14 @@ int cmd_plan(const Args& a) {
       if (q == std::string::npos) q = s.size();
       const std::string part = s.substr(p, q - p);
       const size_t x = part.find('x');
-      if (x == std::string::npos) add(1, std::stod(part));
-      else add(std::stoi(part.substr(0, x)), std::stod(part.substr(x + 1)));
+      if (x == std::string::npos) add(1, parse_strict_double(part, "--cards"));
+      else add(parse_strict_int(part.substr(0, x), "--cards"), parse_strict_double(part.substr(x + 1), "--cards"));
       p = q + 1;
     }
-    in.ram_total = static_cast<uint64_t>(std::stod(a.get("ram", "64")) * (1ull << 30));
+    const double ram_gib = parse_strict_double(a.get("ram", "64"), "--ram");
+    if (!std::isfinite(ram_gib) || ram_gib < 0.0 || ram_gib > kMaxMemGb)
+      fail("--ram must be in [0, 1000000]");
+    in.ram_total = static_cast<uint64_t>(ram_gib * (1ull << 30));
     if (!in.cards.empty()) {
       double est_hbm = 0.0;
       for (const auto& c : in.cards) est_hbm = std::max(est_hbm, plan::estimate_unprobed_hbm_gbs(7, 0, c.vram));
@@ -417,7 +539,10 @@ int cmd_plan(const Args& a) {
     if (probed_hbm > 0.0) in.bw_hbm = probed_hbm;
     else if (est_hbm > 0.0) in.bw_hbm = est_hbm;
   }
-  if (a.has("bw-cpu")) in.bw_cpu = std::stod(a.get("bw-cpu"));
+  if (a.has("bw-cpu")) {
+    in.bw_cpu = parse_strict_double(a.get("bw-cpu"), "--bw-cpu");
+    if (in.bw_cpu <= 0.0) fail("--bw-cpu must be > 0, got {}", in.bw_cpu);
+  }
   if (in.cards.empty()) fail("no cards: give --cards (what-if) or --probe on a machine with CUDA GPUs");
   const auto r = plan::compute(in);
   plan::print(in, r);
@@ -432,14 +557,16 @@ int cmd_plan(const Args& a) {
       if (st.kind == platform::StorageKind::NVMe || st.kind == platform::StorageKind::SataSsd)
         policy.storage = plan::Storage::Ssd;
       else if (st.kind == platform::StorageKind::Hdd)
-        policy.storage = a.has("allow-hdd") ? plan::Storage::Ssd : plan::Storage::HddOnly;
+        policy.storage = (a.get("allow-hdd", "0") != "0") ? plan::Storage::Ssd : plan::Storage::HddOnly;
     }
   } else fail("--storage: ssd, hdd or unknown");
-  const double margin = std::stod(a.get("plan-margin-gb", "0.5"));
-  if (!std::isfinite(margin) || margin < 0 || margin > static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9)
-    fail("--plan-margin-gb: finite nonnegative GB");
+  const double margin = parse_strict_double(a.get("plan-margin-gb", "0.5"), "--plan-margin-gb");
+  if (!std::isfinite(margin) || margin < 0.0 || margin > kMaxMemGb)
+    fail("--plan-margin-gb: finite GB in [0, 1000000]");
   policy.margin = static_cast<uint64_t>(margin * 1e9);
-  policy.hit_threshold = std::stod(a.get("plan-hit-threshold", "0.8"));
+  policy.hit_threshold = parse_strict_double(a.get("plan-hit-threshold", "0.8"), "--plan-hit-threshold");
+  if (policy.hit_threshold < 0.0 || policy.hit_threshold > 1.0)
+    fail("--plan-hit-threshold must be in [0, 1], got {}", policy.hit_threshold);
   const auto cs = plan::startup_candidates(in, policy);
   plan::print_startup(cs, policy);
   return std::any_of(cs.begin(), cs.end(), [](const auto& c) { return c.feasible; }) ? 0 : 2;
@@ -454,7 +581,11 @@ std::vector<int32_t> parse_ids(const std::string& s) {
     if (p >= s.size()) break;
     size_t q = p;
     while (q < s.size() && s[q] != ',' && s[q] != ' ' && s[q] != '\n' && s[q] != '\r') ++q;
-    out.push_back(static_cast<int32_t>(std::stol(s.substr(p, q - p))));
+    const int64_t v = parse_strict_i64(s.substr(p, q - p), "token id");
+    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+      fail("token id {} out of int32 range", v);
+    }
+    out.push_back(static_cast<int32_t>(v));
     p = q;
   }
   return out;
@@ -489,6 +620,7 @@ int cmd_ref(const Args& a) {
   if (a.has("tokens")) prompt = parse_ids(a.get("tokens"));
   if (a.has("tokens-file")) {
     std::ifstream f(utf8_path(a.get("tokens-file")));
+    if (!f) fail("cannot read --tokens-file '{}'", a.get("tokens-file"));
     std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     prompt = parse_ids(s);
   }
@@ -496,10 +628,18 @@ int cmd_ref(const Args& a) {
   for (size_t i = 0; i < prompt.size(); ++i)
     if (prompt[i] < 0 || prompt[i] >= mb.hp.n_vocab) fail("prompt token {} = {} is outside the vocabulary (0..{})", i, prompt[i], mb.hp.n_vocab - 1);
   ref::Options o;
-  o.threads = std::stoi(a.get("threads", "0"));
+  o.threads = parse_strict_int(a.get("threads", "0"), "--threads");
+  if (o.threads < 0) fail("--threads must be >= 0, got {}", o.threads);
   o.lookahead_probe = a.has("lookahead");
-  o.max_context = static_cast<int>(prompt.size()) + std::stoi(a.get("gen", "16")) + 8;
-  const int gen = std::stoi(a.get("gen", "16")), top = std::stoi(a.get("top", "5"));
+  const int gen = parse_strict_int(a.get("gen", "16"), "--gen");
+  const int top = parse_strict_int(a.get("top", "5"), "--top");
+  if (gen < 0) fail("--gen must be >= 0, got {}", gen);
+  if (top < 1) fail("--top must be >= 1, got {}", top);
+  const uint64_t need_ctx = static_cast<uint64_t>(prompt.size()) + static_cast<uint64_t>(gen) + 8ULL;
+  if (need_ctx > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    fail("prompt length + --gen exceeds max int context");
+  }
+  o.max_context = static_cast<int>(need_ctx);
   // lossy quality-evaluation variants
   std::optional<gguf::ModelFiles> hcf;
   if (a.has("hc-from")) {
@@ -509,8 +649,10 @@ int cmd_ref(const Args& a) {
   }
   if (a.has("skip-mask")) {
     o.skip_mask = read_skip_mask(a.get("skip-mask"), mb.hp.n_layer, mb.hp.n_expert);
-    o.skip_w = std::stof(a.get("skip-w", "0"));
-    o.skip_rank = std::stoi(a.get("skip-rank", "-1"));
+    const double sw = parse_strict_double(a.get("skip-w", "0"), "--skip-w");
+    if (std::fabs(sw) > static_cast<double>(std::numeric_limits<float>::max())) fail("--skip-w overflows float");
+    o.skip_w = static_cast<float>(sw);
+    o.skip_rank = parse_strict_int(a.get("skip-rank", "-1"), "--skip-rank");
     o.skip_renorm = a.has("skip-renorm");
     size_t nm = 0;
     for (auto v : o.skip_mask) nm += v;
@@ -518,7 +660,8 @@ int cmd_ref(const Args& a) {
                 o.skip_w, o.skip_rank, o.skip_renorm ? 1 : 0);
   }
   if (a.has("defer-n")) {
-    o.defer_n = std::stoi(a.get("defer-n"));
+    o.defer_n = parse_strict_int(a.get("defer-n"), "--defer-n");
+    if (o.defer_n < 0) fail("--defer-n must be >= 0, got {}", o.defer_n);
     if (a.has("defer-mask")) o.defer_mask = read_skip_mask(a.get("defer-mask"), mb.hp.n_layer, mb.hp.n_expert);
     size_t nm = 0;
     for (auto v : o.defer_mask) nm += v;
@@ -526,8 +669,10 @@ int cmd_ref(const Args& a) {
                 a.has("defer-mask") ? a.get("defer-mask").c_str() : "(all)", nm);
   }
   if (a.has("perturb-eps")) {
-    o.perturb_eps = std::stof(a.get("perturb-eps"));
-    o.perturb_seed = std::stoull(a.get("perturb-seed", "1"));
+    const double pe = parse_strict_double(a.get("perturb-eps"), "--perturb-eps");
+    if (std::fabs(pe) > static_cast<double>(std::numeric_limits<float>::max())) fail("--perturb-eps overflows float");
+    o.perturb_eps = static_cast<float>(pe);
+    o.perturb_seed = parse_strict_u64(a.get("perturb-seed", "1"), "--perturb-seed");
     std::printf("control: residual noise %g (relative), seed %llu\n", o.perturb_eps, static_cast<unsigned long long>(o.perturb_seed));
   }
   // routing foresight and causal perturbation probes; masks use the --skip-mask format
@@ -543,17 +688,23 @@ int cmd_ref(const Args& a) {
     std::printf("probe: stage-2 foresight, %zu masks\n", o.stage2_masks.size());
   }
   if (a.has("causal-out")) {
-    const int every = std::stoi(a.get("causal-every", "16"));
-    for (int g = 0; g < gen; g += every) o.causal_pos.push_back(static_cast<int>(prompt.size()) + g);
+    const int every = parse_strict_int(a.get("causal-every", "16"), "--causal-every");
+    if (every <= 0) fail("--causal-every must be > 0, got {}", every);
+    for (int64_t g = 0; g < static_cast<int64_t>(gen); g += static_cast<int64_t>(every))
+      o.causal_pos.push_back(static_cast<int>(static_cast<int64_t>(prompt.size()) + g));
     for (int32_t l : parse_ids(a.get("causal-layers", "2,10,18,26,34,42"))) o.causal_layers.push_back(l);
     std::printf("probe: causal check at %zu generated positions x %zu layers\n", o.causal_pos.size(), o.causal_layers.size());
   }
-  const int chunk = std::stoi(a.get("tf-chunk", "0"));
+  const int chunk = parse_strict_int(a.get("tf-chunk", "0"), "--tf-chunk");
+  if (chunk < 0) fail("--tf-chunk must be >= 0, got {}", chunk);
   if (chunk > 0 && (o.lookahead_probe || a.has("dump-routing"))) fail("--tf-chunk does not take --lookahead / --dump-routing");
   ref::RefModel rm(mf, mb, o);
   std::printf("prompt %zu tokens: %s\n", prompt.size(), ref::detokenize(mf, prompt).c_str());
   std::ofstream lout;
-  if (a.has("logits-out")) lout.open(utf8_path(a.get("logits-out")), std::ios::binary);
+  if (a.has("logits-out")) {
+    lout.open(utf8_path(a.get("logits-out")), std::ios::binary);
+    if (!lout) fail("cannot write --logits-out '{}'", a.get("logits-out"));
+  }
   // --dump-routing FILE (binary routing trace), little-endian int32 / float32:
   //   header  "VXRD", version 1, n_layer, n_expert_used K, predictors P (3, + stage-2 slots with --stage2), top 32
   //   record  pos, token, phase (0 prompt, 1 generated); per layer: ids[K], weights[K] (descending),
@@ -615,12 +766,15 @@ int cmd_ref(const Args& a) {
     }
   };
   auto show_top = [&](const std::vector<float>& lg, int32_t* best) {
+    if (lg.empty()) fail("ref: empty logits vector");
+    const size_t k_top = std::min<size_t>(static_cast<size_t>(top), lg.size());
     std::vector<int32_t> idx(lg.size());
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int32_t>(i);
-    std::partial_sort(idx.begin(), idx.begin() + top, idx.end(), [&](int32_t x, int32_t y) { return lg[x] > lg[y]; });
+    std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(k_top), idx.end(),
+                      [&](int32_t x, int32_t y) { return lg[x] > lg[y]; });
     *best = idx[0];
     std::string s;
-    for (int k = 0; k < top; ++k)
+    for (size_t k = 0; k < k_top; ++k)
       s += std::format(" {}:{:.3f}({})", idx[k], lg[idx[k]], ref::detokenize(mf, {idx[k]}));
     return s;
   };
@@ -628,12 +782,17 @@ int cmd_ref(const Args& a) {
   // prompt[p+1]): pos, token, target, nll(target), argmax, logp(argmax) and, with --kl-ref (the reference run's
   // --logits-out, same prompt), KL(reference || this) and the reference's argmax. Natural log, softmax over the whole
   // vocabulary in double.
-  std::FILE* nout = nullptr;
+  struct FileGuard {
+    std::FILE* f = nullptr;
+    ~FileGuard() { if (f) std::fclose(f); }
+    void close() { if (f) { std::fclose(f); f = nullptr; } }
+  } nout_guard;
   if (a.has("nll-out")) {
-    nout = fopen_utf8(a.get("nll-out"), "w");
-    if (!nout) fail("cannot write {}", a.get("nll-out"));
-    std::fprintf(nout, "pos\ttoken\ttarget\tnll\targmax\tlogp_argmax%s\n", a.has("kl-ref") ? "\tkl_ref\tref_argmax" : "");
+    nout_guard.f = fopen_utf8(a.get("nll-out"), "w");
+    if (!nout_guard.f) fail("cannot write {}", a.get("nll-out"));
+    std::fprintf(nout_guard.f, "pos\ttoken\ttarget\tnll\targmax\tlogp_argmax%s\n", a.has("kl-ref") ? "\tkl_ref\tref_argmax" : "");
   }
+  std::FILE* const nout = nout_guard.f;
   std::ifstream kref;
   if (a.has("kl-ref")) {
     if (!nout) fail("--kl-ref needs --nll-out");
@@ -714,7 +873,7 @@ int cmd_ref(const Args& a) {
       std::fflush(stdout);
     }
   if (nout) {
-    std::fclose(nout);
+    nout_guard.close();
     std::printf("teacher forcing: %zu positions, mean nll %.6f", n_scored, n_scored ? sum_nll / n_scored : 0.0);
     if (kref.is_open()) std::printf(", mean KL(ref||this) %.6g, argmax agreement %zu/%zu", n_scored ? sum_kl / n_scored : 0.0, n_agree, n_scored);
     std::printf("  (prompt part, %.1f s)\n", static_cast<double>(platform::now_ns() - t0) * 1e-9);
@@ -870,6 +1029,7 @@ SimStageEval eval_stage_analytic(const multi::PlanIn& in, int c, int a, int b, b
       if (f <= in.hit[i].first) {
         const auto& [x0, y0] = in.hit[i - 1];
         const auto& [x1, y1] = in.hit[i];
+        if (x1 == x0) return y1;
         return y0 + (y1 - y0) * (f - x0) / (x1 - x0);
       }
     }
@@ -1768,11 +1928,16 @@ int cmd_dequant(const Args& a) {
   const auto mf = gguf::ModelFiles::open(utf8_path(a.pos[0]));
   const auto* t = mf.tensor(a.pos[1]);
   if (!t) fail("no tensor {}", a.pos[1]);
-  const int64_t row0 = std::stoll(a.pos[2]), nrows = std::stoll(a.pos[3]);
-  const int64_t ne0 = static_cast<int64_t>(t->shape.at(0));
-  const int64_t total_rows = static_cast<int64_t>(t->n_elems) / ne0;
-  if (row0 < 0 || nrows <= 0 || row0 + nrows > total_rows) fail("rows {}..{} outside 0..{}", row0, row0 + nrows, total_rows);
-  std::vector<float> buf(static_cast<size_t>(ne0 * nrows));
+  const int64_t row0 = parse_strict_i64(a.pos[2], "row0");
+  const int64_t nrows = parse_strict_i64(a.pos[3], "nrows");
+  if (t->shape.empty() || t->shape[0] == 0) fail("tensor {} has empty or zero-width shape", t->name);
+  const int64_t ne0 = static_cast<int64_t>(t->shape[0]);
+  const int64_t total_rows = static_cast<int64_t>(t->n_elems / t->shape[0]);
+  if (row0 < 0 || nrows <= 0 || row0 > total_rows || nrows > total_rows - row0)
+    fail("rows {}..{} outside 0..{}", row0, row0 + nrows, total_rows);
+  if (static_cast<uint64_t>(ne0) > std::numeric_limits<size_t>::max() / sizeof(float) / static_cast<uint64_t>(nrows))
+    fail("dequant output size overflows memory for {} x {}", nrows, ne0);
+  std::vector<float> buf(static_cast<size_t>(ne0) * static_cast<size_t>(nrows));
   if (quant::dequant_l4_supported(t->type)) {
     const uint8_t* mat = mf.tensor_data(*t);
     for (int64_t r = 0; r < nrows; ++r)
@@ -1785,7 +1950,9 @@ int cmd_dequant(const Args& a) {
       quant::dequant_row(t->type, base + static_cast<uint64_t>(r) * *row_bytes, buf.data() + r * ne0, ne0);
   }
   std::ofstream f(utf8_path(a.pos[4]), std::ios::binary);
+  if (!f) fail("cannot write {}", a.pos[4]);
   f.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size() * sizeof(float)));
+  if (!f) fail("write failed for {}", a.pos[4]);
   std::printf("%s %s: rows %lld..%lld of %lld x %lld -> %s\n", t->name.c_str(), std::string(ggml_type_name(t->type)).c_str(),
               static_cast<long long>(row0), static_cast<long long>(row0 + nrows), static_cast<long long>(total_rows),
               static_cast<long long>(ne0), a.pos[4].c_str());
@@ -1797,13 +1964,21 @@ void usage() {
       "vx — " CX_BRAND_NAME "\n"
       "  vx inspect <model.gguf> [--json FILE]          model files: tensors, roles, bytes\n"
       "  vx probe [--no-mem] [--no-link] [--no-gpu] [--cpus LIST] [--model PATH] [--json FILE] [--remeasure]\n"
-      "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s]\n"
+      "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--notice] [--ctx N] [--kv f16|k32|f32|i8] [--mtp-gb X] [--bw-cpu GB/s]\n"
       "  vx stage-plan <model.gguf> --cards D0,D1,.. | --what-if 16x8,32x8,.. [--max-context N] [--max-requests N] [--keep K]\n"
-      "  vx split <model.gguf> [--stages 0,1] [--split auto] [--kv f16|k32|f32|i8]\n"
+      "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
+      "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]\n"
+      "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8]\n"
+      "  vx gpu-kcheck <model.gguf> [--device D] [--rows N]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8] [--max-active N]\n"
       "  vx chat <model.gguf> [--drafter <vxd>] [--kv f16|k32|f32|i8] [--system <text>] [--max-tokens <N>]\n"
+      "  vx bench [<model.gguf> | --backend mock] [--n 1,2,4,8] [--max-tokens N] [--mode default|exact|reproducible]\n"
+      "  vx ctl <status|sleep|wake|cancel ID> [--url http://127.0.0.1:8080/v1] [--api-key K]\n"
+      "  vx fetch-mtp <out-dir> [--yes] [--check] [--no-hf-token] [--conns N] [--python PATH] [--tool PATH]\n"
+      "  vx export-tokenizer <model.gguf> <out-dir>\n"
+      "  vx ref <model.gguf> --tokens ID,... | --tokens-file FILE [--gen N] [--logits-out FILE]\n"
       "  vx sim                                         full-system hardware & policy optimality simulator\n"
-      "  vx version\n");
+      "  vx version | --version | -V\n");
 }
 
 }  // namespace
@@ -1847,18 +2022,31 @@ int main(int argc, char** argv) {
   }
   {
     bool s6 = cmd == "serve" || cmd == "chat" || cmd == "ctl" || cmd == "bench" || cmd == "fetch-mtp" || cmd == "export-tokenizer";
+    bool plan_notice_on = false;
+    bool plan_notice_invalid = false;
     bool probe_has_json_file = false;
     bool probe_has_partial = false;
     bool probe_has_remeasure = false;
     for (int k = 2; k < argc; ++k) {
       const std::string ak(argv[k]);
-      s6 |= (cmd == "plan" && ak == "--notice");
+      if (cmd == "plan") {
+        if (ak == "--notice") {
+          plan_notice_on = true;
+        } else if (ak.rfind("--notice=", 0) == 0) {
+          std::string lv = ak.substr(9);
+          for (char& ch : lv) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+          if (lv == "1" || lv == "true" || lv == "on") plan_notice_on = true;
+          else if (lv == "0" || lv == "false" || lv == "off") plan_notice_on = false;
+          else plan_notice_invalid = true;  // route invalid value to uniform flag validator
+        }
+      }
       if (cmd == "probe") {
         if (ak == "--remeasure") probe_has_remeasure = true;
         if (ak == "--json" || ak.rfind("--json=", 0) == 0) probe_has_json_file = true;
         if (ak == "--no-mem" || ak == "--no-link" || ak == "--no-gpu" || ak == "--cpus" || ak.rfind("--cpus=", 0) == 0) probe_has_partial = true;
       }
     }
+    if (cmd == "plan" && (plan_notice_on || plan_notice_invalid)) s6 = true;
     if (cmd == "probe" && !probe_has_json_file && (probe_has_remeasure || !probe_has_partial)) s6 = true;
 #if defined(VX_HAVE_CUDA)
     if (s6) return vx::serve::command(cmd, argc, argv, vx::serve::gpu_hooks());
@@ -1878,7 +2066,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "registry", "stage2", "verify", "ple-map", "drop-file-cache", "allow-hdd", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

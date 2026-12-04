@@ -3,12 +3,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -204,6 +206,7 @@ using HIoRingOpaque = void*;
 using FnQueryIoRingCapabilities = HRESULT(WINAPI*)(WinIoRingCapabilities*);
 using FnCreateIoRing = HRESULT(WINAPI*)(uint32_t, WinIoRingCreateFlags, uint32_t, uint32_t, HIoRingOpaque*);
 using FnBuildIoRingReadFile = HRESULT(WINAPI*)(HIoRingOpaque, WinIoRingHandleRef, WinIoRingBufferRef, uint32_t, uint64_t, uintptr_t, uint32_t);
+using FnBuildIoRingCancelRequest = HRESULT(WINAPI*)(HIoRingOpaque, WinIoRingHandleRef, uintptr_t, uintptr_t);
 using FnSubmitIoRing = HRESULT(WINAPI*)(HIoRingOpaque, uint32_t, uint32_t, uint32_t*);
 using FnPopIoRingCompletion = HRESULT(WINAPI*)(HIoRingOpaque, WinIoRingCqe*);
 using FnCloseIoRing = HRESULT(WINAPI*)(HIoRingOpaque);
@@ -212,6 +215,7 @@ struct WinIoRingApi {
   FnQueryIoRingCapabilities query_caps = nullptr;
   FnCreateIoRing create_ring = nullptr;
   FnBuildIoRingReadFile build_read = nullptr;
+  FnBuildIoRingCancelRequest build_cancel = nullptr;
   FnSubmitIoRing submit = nullptr;
   FnPopIoRingCompletion pop_cqe = nullptr;
   FnCloseIoRing close_ring = nullptr;
@@ -226,6 +230,7 @@ struct WinIoRingApi {
     query_caps = reinterpret_cast<FnQueryIoRingCapabilities>(sym("QueryIoRingCapabilities"));
     create_ring = reinterpret_cast<FnCreateIoRing>(sym("CreateIoRing"));
     build_read = reinterpret_cast<FnBuildIoRingReadFile>(sym("BuildIoRingReadFile"));
+    build_cancel = reinterpret_cast<FnBuildIoRingCancelRequest>(sym("BuildIoRingCancelRequest"));
     submit = reinterpret_cast<FnSubmitIoRing>(sym("SubmitIoRing"));
     pop_cqe = reinterpret_cast<FnPopIoRingCompletion>(sym("PopIoRingCompletion"));
     close_ring = reinterpret_cast<FnCloseIoRing>(sym("CloseIoRing"));
@@ -257,31 +262,42 @@ int parse_win_adaptive_direct_env() {
 #endif
 }  // namespace
 
+static uint64_t add_sat_u64(uint64_t a, uint64_t b) {
+  const uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  return b > kMax - a ? kMax : a + b;
+}
+
 void RateMeter::submitted(uint64_t now_ns, int inflight_before) {
-  if (inflight_before == 0 && !busy_) {
+  if (inflight_before <= 0 && !busy_) {
     busy_ = true;
     busy_since_ = now_ns;
   }
 }
 
 void RateMeter::completed(uint64_t now_ns, uint64_t bytes, double lat_us, int inflight_after) {
-  bytes_ += bytes;
-  sample_bytes_ += bytes;
-  lat_sum_ += lat_us;
-  ++lat_n_;
+  bytes_ = add_sat_u64(bytes_, bytes);
+  sample_bytes_ = add_sat_u64(sample_bytes_, bytes);
+  if (std::isfinite(lat_us) && lat_us >= 0.0) {
+    if (lat_n_ < std::numeric_limits<uint64_t>::max()) ++lat_n_;
+    const double delta = lat_us - lat_mean_;
+    const double next = lat_mean_ + delta / static_cast<double>(lat_n_);
+    if (std::isfinite(next)) lat_mean_ = next;
+  }
   if (busy_) {
-    const uint64_t d = now_ns - busy_since_;
-    busy_ns_ += d;
-    sample_busy_ += d;
-    busy_since_ = now_ns;
-    if (inflight_after == 0) busy_ = false;
+    const uint64_t d = now_ns >= busy_since_ ? now_ns - busy_since_ : 0;
+    busy_ns_ = add_sat_u64(busy_ns_, d);
+    sample_busy_ = add_sat_u64(sample_busy_, d);
+    if (now_ns > busy_since_) busy_since_ = now_ns;
+    if (inflight_after <= 0) busy_ = false;
   }
   if (sample_busy_ >= kSampleNs) {
     const double dt = static_cast<double>(sample_busy_) * 1e-9;
     const double r = static_cast<double>(sample_bytes_) / dt * 1e-9;  // GB/s
-    const double as = 1.0 - std::exp(-dt / kShortTau), al = 1.0 - std::exp(-dt / kLongTau);
-    short_ = short_ > 0 ? short_ + as * (r - short_) : r;
-    long_ = long_ > 0 ? long_ + al * (r - long_) : r;
+    if (std::isfinite(r) && r >= 0.0) {
+      const double as = 1.0 - std::exp(-dt / kShortTau), al = 1.0 - std::exp(-dt / kLongTau);
+      short_ = short_ > 0 ? short_ + as * (r - short_) : r;
+      long_ = long_ > 0 ? long_ + al * (r - long_) : r;
+    }
     sample_bytes_ = sample_busy_ = 0;
   }
 }
@@ -294,12 +310,18 @@ double RateMeter::service_gbs() const {
 double RateMeter::busy_s() const { return static_cast<double>(busy_ns_) * 1e-9; }
 
 double RateMeter::utilisation(uint64_t now_ns) {
-  uint64_t busy = busy_ns_ + (busy_ ? now_ns - busy_since_ : 0);
-  const double wall = static_cast<double>(now_ns - util_wall0_);
-  const double u = util_wall0_ && wall > 0 ? static_cast<double>(busy - util_busy0_) / wall : 0.0;
-  util_wall0_ = now_ns;
-  util_busy0_ = busy;
-  return std::clamp(u, 0.0, 1.0);
+  const uint64_t busy = add_sat_u64(busy_ns_, (busy_ && now_ns >= busy_since_ ? now_ns - busy_since_ : 0));
+  double u = 0.0;
+  if (util_init_ && now_ns > util_wall0_) {
+    const double wall = static_cast<double>(now_ns - util_wall0_);
+    u = busy >= util_busy0_ ? static_cast<double>(busy - util_busy0_) / wall : 0.0;
+  }
+  if (!util_init_ || now_ns >= util_wall0_) {
+    util_init_ = true;
+    util_wall0_ = now_ns;
+    util_busy0_ = busy;
+  }
+  return std::isfinite(u) ? std::clamp(u, 0.0, 1.0) : 0.0;
 }
 
 // ---- io_uring + GDS ring (Linux) / IoRing + IOCP ring (Windows) -----------------------------------------------------
@@ -584,6 +606,8 @@ struct SsdQueue::PreadPool {
     void* dst = nullptr;
     uint32_t len = 0;
     uint64_t off = 0;
+    uint64_t expected = 0;
+    bool direct = false;
   };
   struct Done {
     int slot = -1;
@@ -612,9 +636,10 @@ struct SsdQueue::PreadPool {
             j = q.front();
             q.pop_front();
           }
+          const uint64_t target = std::min<uint64_t>(j.len, j.expected);
           uint64_t got_b = 0;
           int64_t res = 0;
-          while (got_b < j.len) {
+          while (got_b < target) {
             const ssize_t n = ::pread(j.fd, static_cast<uint8_t*>(j.dst) + got_b,
                                       static_cast<size_t>(j.len - got_b),
                                       static_cast<off_t>(j.off + got_b));
@@ -625,6 +650,7 @@ struct SsdQueue::PreadPool {
             }
             if (n == 0) break;
             got_b += static_cast<uint64_t>(n);
+            if (got_b >= target || (j.direct && (got_b % kAlign) != 0)) break;
           }
           if (res == 0) res = static_cast<int64_t>(got_b);
           {
@@ -749,7 +775,27 @@ void SsdQueue::ensure_pread_pool() {
 #endif
 }
 
-SsdQueue::SsdQueue(int depth, bool force_sync) : depth_(std::max(1, depth)), force_sync_(force_sync) {
+#if defined(__linux__)
+namespace {
+int64_t pread_full_linux(int fd, void* dst, size_t len, uint64_t off, uint64_t expected, bool direct) {
+  const size_t target = static_cast<size_t>(std::min<uint64_t>(len, expected));
+  size_t got = 0;
+  while (got < target) {
+    const ssize_t n = ::pread(fd, static_cast<uint8_t*>(dst) + got, len - got, static_cast<off_t>(off + got));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return -static_cast<int64_t>(errno ? errno : EIO);
+    }
+    if (n == 0) break;
+    got += static_cast<size_t>(n);
+    if (got >= target || (direct && (got % kAlign) != 0)) break;
+  }
+  return static_cast<int64_t>(got);
+}
+}  // namespace
+#endif
+
+SsdQueue::SsdQueue(int depth, bool force_sync) : depth_(std::clamp(depth, 1, 1 << 20)), force_sync_(force_sync) {
   slots_.resize(static_cast<size_t>(depth_));
   for (int i = depth_ - 1; i >= 0; --i) free_slots_.push_back(i);
   stripe_paths_ = parse_stripe_env(std::getenv("VX_TIER_STRIPE_PATHS"));
@@ -787,9 +833,16 @@ SsdQueue::SsdQueue(int depth, bool force_sync) : depth_(std::max(1, depth)), for
 }
 
 SsdQueue::~SsdQueue() {
+  // Drop any unsubmitted queued reads first so teardown never launches new I/O into unwinding buffers.
+  q0_.clear();
+  qbg_.clear();
+  sync_failed_.clear();
   // in-flight reads write into caller-retained buffers until reaped: drain all completions before closing descriptors
-  std::vector<SsdDone> sink;
-  while (inflight_ > 0) poll(sink, true), sink.clear();
+  try {
+    std::vector<SsdDone> sink;
+    while (inflight_ > 0) poll(sink, true), sink.clear();
+  } catch (...) {
+  }
 #if defined(__linux__)
   if (ring_) ring_->stop_gds_workers();
   if (pread_pool_) pread_pool_->shutdown();
@@ -804,8 +857,8 @@ SsdQueue::~SsdQueue() {
   if (ring_) {
     for (auto& reps : replicas_) {
       for (Replica& rp : reps) {
-        if (rp.fd_direct) CloseHandle(reinterpret_cast<HANDLE>(rp.fd_direct));
-        if (rp.fd) CloseHandle(reinterpret_cast<HANDLE>(rp.fd));
+        if (rp.fd_direct && rp.fd_direct != -1) CloseHandle(reinterpret_cast<HANDLE>(rp.fd_direct));
+        if (rp.fd && rp.fd != -1) CloseHandle(reinterpret_cast<HANDLE>(rp.fd));
       }
     }
   } else {
@@ -891,7 +944,8 @@ void SsdQueue::unregister_gds_buffer(void* dev_base) {
 int64_t SsdQueue::gds_read_sync(int file, uint64_t file_off, void* dev_base, uint64_t dev_off, size_t bytes) {
 #if defined(__linux__)
   if (!gds_active() || file < 0 || static_cast<size_t>(file) >= replicas_.size() || !dev_base) return -ENOSYS;
-  const int rep_idx = pick_replica(file);
+  const int rep_idx = pick_replica(file, true);
+  if (rep_idx < 0) return -ENOSYS;
   Replica& rp = replicas_[static_cast<size_t>(file)][static_cast<size_t>(rep_idx)];
   if (!rp.gds_fh) return -ENOSYS;
   ++rp.inflight;
@@ -992,14 +1046,14 @@ int SsdQueue::open(const std::filesystem::path& p) {
 
 #if defined(__linux__)
   const int od_mode = parse_odirect_env();
-  auto open_one_linux = [&](const std::filesystem::path& fp, bool required, Replica& out_rep) -> uint64_t {
+  auto open_one_linux = [&](const std::filesystem::path& fp, bool required, int eff_od_mode, Replica& out_rep) -> uint64_t {
     int fd = -1;
     uint8_t is_dir = 0;
-    if (od_mode > 0) {
+    if (eff_od_mode > 0) {
       fd = ::open(fp.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
       if (fd >= 0) {
         is_dir = 1;
-      } else if (od_mode == 1 && (errno == EINVAL || errno == EOPNOTSUPP)) {
+      } else if (eff_od_mode == 1 && (errno == EINVAL || errno == EOPNOTSUPP)) {
         fd = ::open(fp.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd >= 0 && required)
           std::fprintf(stderr, "tier: O_DIRECT not supported on %s; falling back to buffered reads\n", fp.string().c_str());
@@ -1032,13 +1086,18 @@ int SsdQueue::open(const std::filesystem::path& p) {
   };
 
   Replica primary{};
-  const uint64_t fsz = open_one_linux(p, true, primary);
+  const uint64_t fsz = open_one_linux(p, true, od_mode, primary);
+  const int rep_od_mode = primary.direct ? od_mode : 0;
   std::vector<Replica> reps;
   reps.push_back(primary);
   for (const auto& cand : resolve_replica_candidates(fsz)) {
     Replica r{};
-    if (open_one_linux(cand, false, r) == fsz && r.fd >= 0) reps.push_back(r);
-    else if (r.fd >= 0) ::close(static_cast<int>(r.fd));
+    if (open_one_linux(cand, false, rep_od_mode, r) == fsz && r.fd >= 0) reps.push_back(r);
+    else {
+      auto& gr = gds_runtime();
+      if (r.gds_fh && gr.ready && gr.handle_dereg) gr.handle_dereg(r.gds_fh);
+      if (r.fd >= 0) ::close(static_cast<int>(r.fd));
+    }
   }
   fds_.push_back(primary.fd);
   sizes_.push_back(fsz);
@@ -1092,10 +1151,10 @@ int SsdQueue::open(const std::filesystem::path& p) {
     reps.push_back(primary);
     for (const auto& cand : resolve_replica_candidates(fsz)) {
       Replica r{};
-      if (open_one_win(cand, false, r) == fsz && r.fd != 0) reps.push_back(r);
+      if (open_one_win(cand, false, r) == fsz && r.fd != 0 && r.fd != -1) reps.push_back(r);
       else {
-        if (r.fd_direct) CloseHandle(reinterpret_cast<HANDLE>(r.fd_direct));
-        if (r.fd) CloseHandle(reinterpret_cast<HANDLE>(r.fd));
+        if (r.fd_direct && r.fd_direct != -1) CloseHandle(reinterpret_cast<HANDLE>(r.fd_direct));
+        if (r.fd && r.fd != -1) CloseHandle(reinterpret_cast<HANDLE>(r.fd));
       }
     }
     fds_.push_back(primary.fd);
@@ -1124,21 +1183,22 @@ int SsdQueue::open(const std::filesystem::path& p) {
 
 uint64_t SsdQueue::file_size(int file) const { return sizes_.at(static_cast<size_t>(file)); }
 
-int SsdQueue::pick_replica(int file) {
+int SsdQueue::pick_replica(int file, bool require_gds) {
   auto& reps = replicas_[static_cast<size_t>(file)];
   const size_t n = reps.size();
-  if (n <= 1) return 0;
+  if (n == 0) return -1;
   const size_t start = static_cast<size_t>(stripe_rr_++ % n);
-  size_t best = start;
-  int best_inf = reps[start].inflight;
-  for (size_t k = 1; k < n; ++k) {
+  int best = -1;
+  int best_inf = std::numeric_limits<int>::max();
+  for (size_t k = 0; k < n; ++k) {
     const size_t idx = (start + k) % n;
-    if (reps[idx].inflight < best_inf) {
+    if (require_gds && !reps[idx].gds_fh) continue;
+    if (best < 0 || reps[idx].inflight < best_inf) {
       best_inf = reps[idx].inflight;
-      best = idx;
+      best = static_cast<int>(idx);
     }
   }
-  return static_cast<int>(best);
+  return best;
 }
 
 void SsdQueue::submit(const SsdRead& r) {
@@ -1159,7 +1219,15 @@ bool SsdQueue::push_one(const SsdRead& r) {
   if (free_slots_.empty()) return false;
   const int s = free_slots_.back();
   const uint64_t t_sub = platform::now_ns();
-  const int rep_idx = pick_replica(r.file);
+  const bool want_gds = (r.gds_dev_base != nullptr);
+  int rep_idx = want_gds ? pick_replica(r.file, true) : pick_replica(r.file, false);
+  if (rep_idx < 0 && want_gds && r.dst != nullptr) {
+    rep_idx = pick_replica(r.file, false);
+  }
+  if (rep_idx < 0) {
+    sync_failed_.push_back(SsdDone{r.tag, -ENOSYS, 0.0});
+    return true;
+  }
   Replica& rep = replicas_[static_cast<size_t>(r.file)][static_cast<size_t>(rep_idx)];
   uint8_t via_gds = 0;
   uint8_t via_ioring = 0;
@@ -1188,18 +1256,30 @@ bool SsdQueue::push_one(const SsdRead& r) {
       ring_->gds_cv.notify_one();
       ++ring_->gds_inflight;
       via_gds = 1;
+    } else if (r.gds_dev_base != nullptr && r.dst == nullptr) {
+      sync_failed_.push_back(SsdDone{r.tag, -ENOSYS, 0.0});
+      return true;
     } else {
       ring_->push(static_cast<int>(rep.fd), r.dst, r.len, r.off, static_cast<uint64_t>(s));
       ++to_submit_;
     }
+  } else if (r.gds_dev_base != nullptr && r.dst == nullptr) {
+    sync_failed_.push_back(SsdDone{r.tag, -ENOSYS, 0.0});
+    return true;
   } else if (pread_pool_) {
+    const uint64_t fsz = sizes_[static_cast<size_t>(r.file)];
+    const uint64_t exp = fsz > r.off ? std::min<uint64_t>(r.len, fsz - r.off) : 0;
     {
       std::lock_guard<std::mutex> lk(pread_pool_->mu);
-      pread_pool_->q.push_back(PreadPool::Job{s, static_cast<int>(rep.fd), r.dst, r.len, r.off});
+      pread_pool_->q.push_back(PreadPool::Job{s, static_cast<int>(rep.fd), r.dst, r.len, r.off, exp, rep.direct != 0});
     }
     pread_pool_->cv.notify_one();
   }
 #elif defined(_WIN32)
+  if (r.gds_dev_base != nullptr && r.dst == nullptr) {
+    sync_failed_.push_back(SsdDone{r.tag, -ENOSYS, 0.0});
+    return true;
+  }
   if (ring_) {
     const bool aligned = (r.off % kAlign == 0) && (r.len % kAlign == 0) &&
                          (reinterpret_cast<uintptr_t>(r.dst) % kAlign == 0);
@@ -1220,6 +1300,7 @@ bool SsdQueue::push_one(const SsdRead& r) {
       bref.u.address = r.dst;
       const HRESULT hr = api.build_read(ring_->ioring, href, bref, r.len, r.off, static_cast<uintptr_t>(s + 1), 0u);
       if (SUCCEEDED(hr)) {
+        ring_->slot_fh[static_cast<size_t>(s)] = fh;
         ++ring_->ioring_unsubmitted;
         ++ring_->ioring_inflight;
         via_ioring = 1;
@@ -1255,6 +1336,11 @@ bool SsdQueue::push_one(const SsdRead& r) {
       }
       ++ring_->iocp_inflight;
     }
+  }
+#else
+  if (r.gds_dev_base != nullptr && r.dst == nullptr) {
+    sync_failed_.push_back(SsdDone{r.tag, -ENOSYS, 0.0});
+    return true;
   }
 #endif
   free_slots_.pop_back();
@@ -1331,14 +1417,19 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
           if (rc < 0) {
             if (errno == EINTR) continue;
             if (errno == EEXIST && (ring_->setup_flags & IORING_SETUP_SINGLE_ISSUER)) {
-              // Another thread entered a SINGLE_ISSUER ring while non-idle: rescue pending slots via pread and downgrade ring.
+              // Another thread entered a SINGLE_ISSUER ring while non-idle: tear down the
+              // old ring first so no kernel taskrun writes to sl.r.dst concurrently, then
+              // rescue pending non-GDS slots via pread and downgrade the ring.
+              ring_->unmap_ring();
               const uint64_t now = platform::now_ns();
               for (int s = 0; s < depth_; ++s) {
                 Slot& sl = slots_[static_cast<size_t>(s)];
                 if (!sl.used || sl.via_gds) continue;
                 Replica& rp = replicas_[static_cast<size_t>(sl.r.file)][static_cast<size_t>(sl.replica)];
-                const ssize_t n = ::pread(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, static_cast<off_t>(sl.r.off));
-                SsdDone d{sl.r.tag, n < 0 ? -errno : static_cast<int64_t>(n), static_cast<double>(now - sl.t_sub) * 1e-3};
+                const uint64_t fsz = sizes_[static_cast<size_t>(sl.r.file)];
+                const uint64_t exp = fsz > sl.r.off ? std::min<uint64_t>(sl.r.len, fsz - sl.r.off) : 0;
+                const int64_t n = pread_full_linux(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, sl.r.off, exp, rp.direct != 0);
+                SsdDone d{sl.r.tag, n, static_cast<double>(now - sl.t_sub) * 1e-3};
                 --rp.inflight;
                 --inflight_;
                 if (sl.r.grade != 0) --inflight_bg_;
@@ -1351,6 +1442,36 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
               to_submit_ = 0;
               if (!ring_->init_with_mode(ring_->req_entries, false)) {
                 ring_->stop_gds_workers();
+                const uint64_t now2 = platform::now_ns();
+                for (const auto& gi : ring_->gds_done) {
+                  Slot& sl = slots_[static_cast<size_t>(gi.slot)];
+                  if (!sl.used) continue;
+                  SsdDone d{sl.r.tag, gi.res, static_cast<double>(now2 - sl.t_sub) * 1e-3};
+                  --replicas_[static_cast<size_t>(sl.r.file)][static_cast<size_t>(sl.replica)].inflight;
+                  --ring_->gds_inflight;
+                  --inflight_;
+                  if (sl.r.grade != 0) --inflight_bg_;
+                  meter_.completed(now2, d.res > 0 ? static_cast<uint64_t>(d.res) : 0, d.lat_us, inflight_);
+                  sl.used = false;
+                  free_slots_.push_back(gi.slot);
+                  out.push_back(d);
+                  ++got;
+                }
+                ring_->gds_done.clear();
+                for (int s = 0; s < depth_; ++s) {
+                  Slot& sl = slots_[static_cast<size_t>(s)];
+                  if (!sl.used || !sl.via_gds) continue;
+                  SsdDone d{sl.r.tag, -EIO, static_cast<double>(now2 - sl.t_sub) * 1e-3};
+                  --replicas_[static_cast<size_t>(sl.r.file)][static_cast<size_t>(sl.replica)].inflight;
+                  --ring_->gds_inflight;
+                  --inflight_;
+                  if (sl.r.grade != 0) --inflight_bg_;
+                  meter_.completed(now2, 0, d.lat_us, inflight_);
+                  sl.used = false;
+                  free_slots_.push_back(s);
+                  out.push_back(d);
+                  ++got;
+                }
                 ring_.reset();
                 ensure_pread_pool();
               }
@@ -1373,9 +1494,25 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
         SsdDone d;
         d.tag = sl.r.tag;
         d.res = c.res;
-        if (d.res == -EINVAL || d.res == -EOPNOTSUPP || d.res == -ENOSYS || d.res == -EFAULT) {
-          const ssize_t n = ::pread(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, static_cast<off_t>(sl.r.off));
-          if (n >= 0) d.res = n;
+        const uint64_t fsz = sizes_[static_cast<size_t>(sl.r.file)];
+        const uint64_t exp = fsz > sl.r.off ? std::min<uint64_t>(sl.r.len, fsz - sl.r.off) : 0;
+        const bool direct = rp.direct != 0;
+        if (d.res == -EINVAL || d.res == -EOPNOTSUPP || d.res == -ENOSYS || d.res == -EFAULT ||
+            d.res == -EINTR || d.res == -EAGAIN) {
+          d.res = pread_full_linux(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, sl.r.off, exp, direct);
+        } else if (d.res >= 0 && static_cast<uint64_t>(d.res) < exp) {
+          const uint64_t got_u = static_cast<uint64_t>(d.res);
+          if (!direct || (got_u % kAlign) == 0) {
+            const int64_t rem = pread_full_linux(static_cast<int>(rp.fd),
+                                                 static_cast<uint8_t*>(sl.r.dst) + got_u,
+                                                 sl.r.len - static_cast<size_t>(got_u),
+                                                 sl.r.off + got_u,
+                                                 exp - got_u,
+                                                 direct);
+            d.res = (rem >= 0) ? (d.res + rem) : rem;
+          } else {
+            d.res = pread_full_linux(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, sl.r.off, exp, direct);
+          }
         }
         d.lat_us = static_cast<double>(now - sl.t_sub) * 1e-3;
         --rp.inflight;
@@ -1430,14 +1567,81 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
 
     if (ring_->ioring && (ring_->ioring_inflight > 0 || ring_->ioring_unsubmitted > 0)) {
       const auto& api = win_ioring_api();
+      auto pop_ioring_cqes = [&]() {
+        WinIoRingCqe cqe{};
+        const uint64_t now_cqe = platform::now_ns();
+        while (api.pop_cqe(ring_->ioring, &cqe) == S_OK) {
+          if (cqe.user_data == 0 || cqe.user_data > slots_.size()) continue;
+          const int s = static_cast<int>(cqe.user_data - 1);
+          Slot& sl = slots_[static_cast<size_t>(s)];
+          if (!sl.used || !sl.via_ioring) continue;
+          SsdDone d;
+          d.tag = sl.r.tag;
+          d.res = SUCCEEDED(cqe.result_code) ? static_cast<int64_t>(cqe.information)
+                                             : -static_cast<int64_t>(static_cast<uint32_t>(cqe.result_code));
+          d.lat_us = static_cast<double>(now_cqe - sl.t_sub) * 1e-3;
+          update_adaptive_lat(d.lat_us);
+          --replicas_[static_cast<size_t>(sl.r.file)][static_cast<size_t>(sl.replica)].inflight;
+          --ring_->ioring_inflight;
+          --inflight_;
+          if (sl.r.grade != 0) --inflight_bg_;
+          meter_.completed(now_cqe, d.res > 0 ? static_cast<uint64_t>(d.res) : 0, d.lat_us, inflight_);
+          sl.used = false;
+          sl.via_ioring = 0;
+          ring_->slot_fh[static_cast<size_t>(s)] = nullptr;
+          free_slots_.push_back(s);
+          out.push_back(d);
+          ++got;
+        }
+      };
+
       const uint32_t wait_ops = (wait && got == 0 && ring_->iocp_inflight == 0 && ring_->ioring_inflight > 0) ? 1u : 0u;
       const uint32_t wait_ms = wait_ops ? INFINITE : 0u;
       if (ring_->ioring_unsubmitted > 0 || wait_ops > 0) {
+        const uint32_t prev_unsubmitted = ring_->ioring_unsubmitted;
+        const int prev_submitted_inflight = std::max(0, ring_->ioring_inflight - static_cast<int>(prev_unsubmitted));
         uint32_t submitted = 0;
         const HRESULT hr = api.submit(ring_->ioring, wait_ops, wait_ms, &submitted);
         ring_->ioring_unsubmitted = 0;
         if (FAILED(hr) && ring_->ioring_inflight > 0) {
-          // Terminal IoRing submit error: fail outstanding IoRing slots cleanly and disable IoRing.
+          // Terminal IoRing submit error: disable IoRing, reap already-completed CQEs, cancel kernel-live ops,
+          // and never recycle slots whose kernel DMA completion could not be verified.
+          ring_->ioring_active = false;
+          pop_ioring_cqes();
+          const bool any_kernel_live = (prev_submitted_inflight > 0) || (submitted > 0);
+          if (any_kernel_live && ring_->ioring_inflight > 0) {
+            std::vector<HANDLE> cancel_handles;
+            bool built_cancel = false;
+            for (int s = 0; s < depth_; ++s) {
+              Slot& sl = slots_[static_cast<size_t>(s)];
+              if (!sl.used || !sl.via_ioring) continue;
+              const HANDLE fh = ring_->slot_fh[static_cast<size_t>(s)];
+              if (!fh || fh == INVALID_HANDLE_VALUE) continue;
+              if (api.build_cancel) {
+                WinIoRingHandleRef href{};
+                href.kind = 0;
+                href.u.handle = fh;
+                if (SUCCEEDED(api.build_cancel(ring_->ioring, href, static_cast<uintptr_t>(s + 1), 0u))) {
+                  built_cancel = true;
+                }
+              }
+              if (std::find(cancel_handles.begin(), cancel_handles.end(), fh) == cancel_handles.end()) {
+                cancel_handles.push_back(fh);
+              }
+            }
+            if (built_cancel) {
+              uint32_t ignored = 0;
+              (void)api.submit(ring_->ioring, 0u, 0u, &ignored);
+            }
+            for (HANDLE fh : cancel_handles) (void)CancelIoEx(fh, nullptr);
+            for (int tries = 0; tries < 64 && ring_->ioring_inflight > 0; ++tries) {
+              pop_ioring_cqes();
+              if (ring_->ioring_inflight <= 0) break;
+              uint32_t ignored = 0;
+              if (FAILED(api.submit(ring_->ioring, 1u, 50u, &ignored))) Sleep(1);
+              pop_ioring_cqes();
+            }
+          }
           const uint64_t now = platform::now_ns();
           for (int s = 0; s < depth_; ++s) {
             Slot& sl = slots_[static_cast<size_t>(s)];
@@ -1446,39 +1650,22 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
             --ring_->ioring_inflight;
             --inflight_;
             if (sl.r.grade != 0) --inflight_bg_;
-            SsdDone d{sl.r.tag, -static_cast<int64_t>(static_cast<uint32_t>(hr)), static_cast<double>(now - sl.t_sub) * 1e-3};
+            // If kernel DMA may still be active, signal permanent -EBADF so callers latch io_fault and do not reuse buffers.
+            const int64_t err_res = any_kernel_live
+                                        ? -static_cast<int64_t>(EBADF)
+                                        : -static_cast<int64_t>(static_cast<uint32_t>(hr));
+            SsdDone d{sl.r.tag, err_res, static_cast<double>(now - sl.t_sub) * 1e-3};
             meter_.completed(now, 0, d.lat_us, inflight_);
             sl.used = false;
-            free_slots_.push_back(s);
+            sl.via_ioring = 0;
+            ring_->slot_fh[static_cast<size_t>(s)] = nullptr;
+            if (!any_kernel_live) free_slots_.push_back(s);  // keep kernel-unretired slots out of free_slots_
             out.push_back(d);
             ++got;
           }
-          ring_->ioring_active = false;
         }
       }
-      WinIoRingCqe cqe{};
-      const uint64_t now = platform::now_ns();
-      while (api.pop_cqe(ring_->ioring, &cqe) == S_OK) {
-        if (cqe.user_data == 0 || cqe.user_data > slots_.size()) continue;
-        const int s = static_cast<int>(cqe.user_data - 1);
-        Slot& sl = slots_[static_cast<size_t>(s)];
-        if (!sl.used) continue;
-        SsdDone d;
-        d.tag = sl.r.tag;
-        d.res = SUCCEEDED(cqe.result_code) ? static_cast<int64_t>(cqe.information)
-                                           : -static_cast<int64_t>(static_cast<uint32_t>(cqe.result_code));
-        d.lat_us = static_cast<double>(now - sl.t_sub) * 1e-3;
-        update_adaptive_lat(d.lat_us);
-        --replicas_[static_cast<size_t>(sl.r.file)][static_cast<size_t>(sl.replica)].inflight;
-        --ring_->ioring_inflight;
-        --inflight_;
-        if (sl.r.grade != 0) --inflight_bg_;
-        meter_.completed(now, d.res > 0 ? static_cast<uint64_t>(d.res) : 0, d.lat_us, inflight_);
-        sl.used = false;
-        free_slots_.push_back(s);
-        out.push_back(d);
-        ++got;
-      }
+      pop_ioring_cqes();
     }
 
     if (ring_->iocp_inflight > 0) {
@@ -1555,8 +1742,9 @@ int SsdQueue::poll(std::vector<SsdDone>& out, bool wait) {
     SsdDone d;
     d.tag = sl.r.tag;
 #if defined(__linux__)
-    const ssize_t n = ::pread(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, static_cast<off_t>(sl.r.off));
-    d.res = n < 0 ? -errno : n;
+    const uint64_t fsz = sizes_[static_cast<size_t>(sl.r.file)];
+    const uint64_t exp = fsz > sl.r.off ? std::min<uint64_t>(sl.r.len, fsz - sl.r.off) : 0;
+    d.res = pread_full_linux(static_cast<int>(rp.fd), sl.r.dst, sl.r.len, sl.r.off, exp, rp.direct != 0);
 #else
     const auto* f = reinterpret_cast<const platform::DirectFile*>(rp.fd);
     try {

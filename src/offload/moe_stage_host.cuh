@@ -93,6 +93,7 @@ namespace vx::offload {
     VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&sh_dev), sh_host, 0));
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&ctl), sizeof(gpu::HostCtl), cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset(static_cast<void*>(ctl), 0, sizeof(gpu::HostCtl));
+    ctl->flags.eff_tail_rank = -2;
     VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&ctl_dev), ctl, 0));
     VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&rep), sizeof(gpu::HostRep), cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset(static_cast<void*>(rep), 0, sizeof(gpu::HostRep));
@@ -102,6 +103,7 @@ namespace vx::offload {
     D.gbar_alpha = 1.f / 16.f;
     D.pred_mode = static_cast<int>(cfg.pred);
     D.flags = dalloc<gpu::RunFlags>(1);
+    VX_CK(cudaMemcpy(D.flags, &ctl->flags, sizeof(gpu::RunFlags), cudaMemcpyHostToDevice));
     D.q2_rank = -1;
     D.q2_live = cfg.q2_live;
     D.plan_ts = cfg.plan_ts ? 1 : 0;
@@ -221,7 +223,9 @@ namespace vx::offload {
         }
         uint64_t total_exp_b = 0;
         for (int l = 0; l < NL; ++l) total_exp_b += static_cast<uint64_t>(L[l].blob) * static_cast<uint64_t>(E);
-        const uint64_t reserve = static_cast<uint64_t>(std::max(0.0, cfg.vram_reserve_gb) * 1e9);
+        const double rev_gb =
+            (std::isfinite(cfg.vram_reserve_gb) && cfg.vram_reserve_gb > 0.0) ? std::min(cfg.vram_reserve_gb, 1e6) : 0.0;
+        const uint64_t reserve = static_cast<uint64_t>(rev_gb * 1e9);
         const uint64_t need_margin = reserve ? (reserve + 140000000ull) : 620000000ull;
         if (total_exp_b + need_margin <= fb_now) D.n_stage = 1;
       }
@@ -257,7 +261,12 @@ namespace vx::offload {
         int64_t max_lane_slab = 0;
         for (const auto& w : L)
           if (kern::lane::is_lane(static_cast<int>(w.t_gu))) max_lane_slab = std::max(max_lane_slab, w.slab_gu);
-        if (max_lane_slab > 0) kern::lane::prepare_canon(cells, max_lane_slab);
+        if (max_lane_slab > 0 && cells > 0) {
+          def_canon.buf = dalloc<uint8_t>(static_cast<size_t>(cells) * 2 * static_cast<size_t>(max_lane_slab));
+          def_canon.cells = dalloc<uint64_t>(static_cast<size_t>(cells));
+          def_canon.max_cells = static_cast<int>(cells);
+          def_canon.max_slab = max_lane_slab;
+        }
       }
       D.dstat = dalloc<uint32_t>(static_cast<size_t>(NL) * 8);
       D.tdef_inj = cfg.defer_inj_src ? 1 : 0;  // into the streams with the source layer's weights (inj_save below)
@@ -469,23 +478,30 @@ namespace vx::offload {
       total_b = cfg.vram_total_cap_bytes;
       free_b = std::min(free_b, cap_free);
     }
+    auto clamp_u64 = [](double v, uint64_t hi = (1ull << 52)) -> uint64_t {
+      if (!std::isfinite(v) || v <= 0.0) return 0;
+      const double capped = std::min(v, static_cast<double>(hi));
+      return static_cast<uint64_t>(capped);
+    };
     const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
     // what other tracks allocate after placement (S4's prefill workspace): left free
-    const uint64_t reserve = static_cast<uint64_t>(std::max(0.0, cfg.vram_reserve_gb) * 1e9);
+    const uint64_t reserve = clamp_u64(cfg.vram_reserve_gb * 1e9, total_b > 0 ? total_b : (1ull << 52));
 #if defined(_WIN32)
     // wddm_proc_cap_bytes already reserves 23.5% (~2.01 GB on 8.5 GB) for Windows DWM/WDDM non-paging headroom.
     // Deduct what wddm_proc_cap already shaved off raw_free_b so we do not subtract the 1.05 GB WDDM margin twice,
     // while still keeping >= 380 MB for post-placement CUDA graphs (R=1,2,4) + S2 buffers and >= 1.05 GB physical free.
     double wddm_post_mb = 380.0;
-    if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm && std::atof(s_pm) > 0.0)
-      wddm_post_mb = std::atof(s_pm);
+    if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+      const double pm = std::atof(s_pm);
+      if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
+    }
     const double low_vram_unspec_margin = std::max(wddm_post_mb * 1e6, 1050e6 - wddm_clamped_off);
 #else
     const double low_vram_unspec_margin = 550e6;
 #endif
     const double margin_b = low_vram ? (reserve ? 180e6 : low_vram_unspec_margin) : 300e6;
     const double unspec_margin_b = low_vram ? (reserve ? 250e6 : low_vram_unspec_margin) : 600e6;
-    uint64_t budget = cfg.vram_budget_gb >= 0 ? static_cast<uint64_t>(cfg.vram_budget_gb * 1e9)
+    uint64_t budget = cfg.vram_budget_gb >= 0 ? clamp_u64(cfg.vram_budget_gb * 1e9, total_b > 0 ? total_b : (1ull << 52))
                                               : (free_b > unspec_margin_b + 100e6 ? static_cast<uint64_t>(free_b - unspec_margin_b) : 0);
     if (budget + margin_b > free_b) budget = free_b > margin_b ? static_cast<uint64_t>(free_b - margin_b) : 0;
     // Keep reserve_extra_mb free alongside any deferred prefill reserve so post-placement allocations (CUDA Graph
@@ -493,7 +509,7 @@ namespace vx::offload {
     // When s3:grow is enabled, placement reserves a wider margin and grow_after_capture() reclaims unused HBM after capture.
     const double base_extra_mb = low_vram ? std::min(cfg.vram_reserve_extra_mb, 120.0) : cfg.vram_reserve_extra_mb;
     const double extra_mb = cfg.grow_margin_mb >= 0 ? std::max(base_extra_mb, kGrowPlaceExtraMb) : base_extra_mb;
-    const uint64_t extra = reserve ? static_cast<uint64_t>(std::max(0.0, extra_mb) * 1e6) : 0;
+    const uint64_t extra = reserve ? clamp_u64(extra_mb * 1e6, total_b > 0 ? total_b : (1ull << 52)) : 0;
     std::vector<int> cnt(cls_bytes.size(), 0);
     uint64_t used = 0, total_experts = 0;
     for (int l = 0; l < NL; ++l) total_experts += static_cast<uint64_t>(L[l].blob) * static_cast<uint64_t>(E);
@@ -543,7 +559,7 @@ namespace vx::offload {
     prepared.placement_budget_bytes = budget; prepared.workspace_bytes = dev_bytes;
     prepared.deferred_reserve_bytes = reserve;
     prepared.ram_budget_bytes = cfg.tier ? cfg.tier->planned_ram_bytes() :
-        ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : static_cast<uint64_t>(cfg.ram_budget_gb * 1e9));
+        ((cfg.uma_zerocopy || cfg.ram_budget_gb < 0) ? total_experts : clamp_u64(cfg.ram_budget_gb * 1e9));
     prepared.planned_global_ids.reserve(placed_order.size());
     for (size_t local : placed_order)
       prepared.planned_global_ids.push_back(static_cast<size_t>(cfg.global_layer_begin) * E + local);
@@ -703,7 +719,11 @@ namespace vx::offload {
       }
     }
     const bool uma_full_pool = cfg.uma_zerocopy && !cfg.tier;
-    const uint64_t ram_cap = (uma_full_pool || cfg.ram_budget_gb < 0) ? total_experts : static_cast<uint64_t>(cfg.ram_budget_gb * 1e9);
+    const uint64_t ram_cap = (uma_full_pool || cfg.ram_budget_gb < 0)
+                                 ? total_experts
+                                 : ((std::isfinite(cfg.ram_budget_gb) && cfg.ram_budget_gb > 0.0)
+                                        ? static_cast<uint64_t>(std::min(cfg.ram_budget_gb * 1e9, static_cast<double>(1ull << 52)))
+                                        : 0ull);
     uint64_t need_static = uma_full_pool ? 0
                          : (all_vram_static ? total_experts
                          : (cfg.tier ? 0 : (total_experts > ram_cap ? total_experts - ram_cap : 0)));
@@ -943,6 +963,13 @@ namespace vx::offload {
       const auto& cpus = !load_cpus.empty() ? load_cpus : cfg.cpu.p_cpus;
       const int nt = std::max<int>(1, std::min<int>(32, cpus.empty() ? 8 : static_cast<int>(cpus.size())));
       std::vector<std::thread> th;
+      struct JoinGuard {
+        std::vector<std::thread>& v;
+        ~JoinGuard() {
+          for (auto& t : v)
+            if (t.joinable()) t.join();
+        }
+      } jg{th};
       for (int t = 0; t < nt; ++t)
         th.emplace_back([&, t] {
           int thr_node = -1;
@@ -1057,6 +1084,7 @@ namespace vx::offload {
           if (span_err != cudaSuccess) {
             for (const auto& [off_s, _] : pool_reg_spans) cudaHostUnregister(static_cast<uint8_t*>(pool) + off_s);
             pool_reg_spans.clear();
+            pool_dev = nullptr;
             bool recovered_ha = false;
             void* ha_pool = nullptr;
             if (uma_full_pool && test_fail_reg == 0 &&
@@ -1195,8 +1223,9 @@ namespace vx::offload {
     if (!all_vram_static) build_cpu_copies(is_static);
     avs_switch = vx_s7_opt_on() && !all_vram_static && (cfg.ws_lend || cfg.grow_margin_mb >= 0) && !cfg.tier && !cfg.reproducible &&
                  (cfg.force == PathForce::None || cfg.force == PathForce::Gpu) && !cfg.in_place && !cfg.pull_async &&
-                 !cfg.pf_slots && cfg.pred == PredMode::Off && !ssd_pf_on && (cfg.a6 & 1) && !slog && !cfg.count_sums &&
-                 !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer && !source_window;
+                 !cfg.pf_slots && cfg.pred == PredMode::Off && !ssd_pf_on && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner &&
+                 !(cfg.tail_rank >= 0 && cfg.tail_mode == 0) && !cfg.late_join &&
+                 !slog && !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer && !source_window;
     if (const char* s = std::getenv("VX_S3_AVS_SWITCH"); s && std::atoi(s) == 0) avs_switch = false;
     if (avs_switch) {
       avs_rt_dev = dalloc<int>(1);
@@ -1381,7 +1410,10 @@ namespace vx::offload {
       size_t n_seed = 0;
       for (auto& v : by_cls) {
         std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        const size_t k = std::min(v.size(), static_cast<size_t>(std::ceil(cfg.excl_seed * static_cast<double>(v.size()))));
+        const double seed_d = (std::isfinite(cfg.excl_seed) && cfg.excl_seed > 0.0)
+                                  ? std::clamp(std::ceil(cfg.excl_seed * static_cast<double>(v.size())), 0.0, static_cast<double>(v.size()))
+                                  : 0.0;
+        const size_t k = std::min(v.size(), static_cast<size_t>(seed_d));
         for (size_t j = 0; j < k; ++j) ram.push_back(v[j].second), excl_seed_bytes += static_cast<uint64_t>(L[v[j].second / E].blob);
         n_seed += k;
       }
@@ -1459,19 +1491,25 @@ namespace vx::offload {
   // only with the helper idle (done) and no job queued; the helper's writes are read after done's acquire.
   bool pre_cancelled = false;
   uint32_t pre_cancelled_epoch = 0;
-  void pre_quiesce() {
-    wait_async_after();
-    if (!pre.live) return;
+  std::exception_ptr pre_quiesce_capture() {
+    std::exception_ptr after_err = wait_async_after_nothrow();
+    if (!pre.live) return after_err;
     {
       std::lock_guard<std::mutex> lk(pre.mu);
       pre.need.store(true, std::memory_order_release);  // ends a pre_launch 1 refill wait at once
     }
     pre.cv.notify_all();
     while (!pre.done.load(std::memory_order_acquire)) std::this_thread::yield();
-    if (pre.err) std::rethrow_exception(pre.err);
+    std::lock_guard<std::mutex> lk(pre.mu);
+    std::exception_ptr err = pre.err;
+    pre.err = nullptr;
+    return after_err ? after_err : err;
+  }
+  void pre_quiesce() {
+    if (std::exception_ptr err = pre_quiesce_capture()) std::rethrow_exception(err);
   }
   void pre_cancel_window() {
-    if (!pre.live || pre_cancelled || all_vram_static_fast()) return;  // static fast: its before_launch opened nothing
+    if (!pre.live || pre_cancelled || all_vram_static_fast() || !mk || !ctl) return;  // static fast: its before_launch opened nothing
     mk->end_window(pre.epoch, {}, {});  // nothing landed or popped: the victims return to Ready
     ctl->armed = 0;
     ctl->n_patch = 0;
@@ -1520,7 +1558,24 @@ namespace vx::offload {
     const double t0 = st_now_s();
     VX_CK(cudaDeviceSynchronize());  // S4's last kernels and copies on these buffers are done
     mk->open_lent();
-    const uint64_t cap = cfg.ws_fill_gb < 0 ? ~0ull : static_cast<uint64_t>(cfg.ws_fill_gb * 1e9);
+    struct LentRollbackGuard {
+      Impl* self;
+      bool committed = false;
+      ~LentRollbackGuard() {
+        if (committed) return;
+        try {
+          (void)self->mk->close_lent(nullptr);
+          self->mk->take_pending_patches();
+          self->upload_full_table();
+        } catch (...) {
+        }
+      }
+    } lent_guard{this, false};
+    const uint64_t cap = cfg.ws_fill_gb < 0
+                             ? ~0ull
+                             : ((std::isfinite(cfg.ws_fill_gb) && cfg.ws_fill_gb > 0.0)
+                                    ? static_cast<uint64_t>(std::min(cfg.ws_fill_gb * 1e9, static_cast<double>(1ull << 52)))
+                                    : 0ull);
     std::vector<std::pair<int, int>> want;
     want.reserve(hints.size());
     for (const auto& [l, e] : hints)
@@ -1541,20 +1596,30 @@ namespace vx::offload {
     }
     const std::vector<Landing> placed = cap ? mk->place_lent(want, cap) : std::vector<Landing>{};
     if (!placed.empty()) {
-      cudaStream_t s;
-      VX_CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+      struct StreamGuard {
+        cudaStream_t s = nullptr;
+        ~StreamGuard() {
+          if (s) {
+            (void)cudaStreamSynchronize(s);
+            (void)cudaStreamDestroy(s);
+          }
+        }
+      } sg;
+      VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
       for (const Landing& d : placed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         const uint8_t* src = hex[i].blob;
         const size_t b = static_cast<size_t>(L[d.layer].blob);
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b, cudaMemcpyHostToDevice, s));
+        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, b, cudaMemcpyHostToDevice, sg.s));
         ws_fill_bytes += b;
       }
-      VX_CK(cudaStreamSynchronize(s));
-      VX_CK(cudaStreamDestroy(s));
+      VX_CK(cudaStreamSynchronize(sg.s));
+      VX_CK(cudaStreamDestroy(sg.s));
+      sg.s = nullptr;
     }
     upload_full_table();         // the filled lent slots enter the device table before the next window
     mk->take_pending_patches();  // already in it
+    lent_guard.committed = true;
     ws_open = true;
     ++ws_lends;
     ws_fill_items += placed.size();
@@ -1575,6 +1640,11 @@ namespace vx::offload {
       if (t.value && t.index < have.size()) have[t.index] = 1;
     if (std::find(have.begin(), have.end(), 0) != have.end()) return;
     VX_CK(cudaDeviceSynchronize());
+    if (D.flags) {
+      const int unset_tr = -2;
+      VX_CK(cudaMemcpy(&D.flags->eff_tail_rank, &unset_tr, sizeof(int), cudaMemcpyHostToDevice));
+      if (ctl) ctl->flags.eff_tail_rank = -2;
+    }
     const int one = 1;
     VX_CK(cudaMemcpy(avs_rt_dev, &one, sizeof(int), cudaMemcpyHostToDevice));
     avs_nodes_enable(false);  // the dynamic S3 kernel nodes stay out of the graphs until the reclaim
@@ -1592,11 +1662,16 @@ namespace vx::offload {
 
   // Workspace reclaim: before a prefill run touches its workspace: no decode kernel, demand pull or g2 copy may still use a lent slot
   void ws_reclaim() {
-    if (!ws_open) return;
+    if (!ws_open) {
+      wait_async_after();
+      return;
+    }
     if (held > 0) fail("s3: ws_lend: reclaim under a placement hold");
-    pre_quiesce();  // Ensure no pre-launched window holds victims or an open market window across close_lent
+    std::exception_ptr deferred_err = pre_quiesce_capture();  // always finish close_lent + table wipe before rethrowing
     pre_cancel_window();
-    if (!pre.live) flush_deferred();
+    if (!pre.live) {
+      try { flush_deferred(); } catch (...) { if (!deferred_err) deferred_err = std::current_exception(); }
+    }
     const double t0 = st_now_s();
     VX_CK(cudaDeviceSynchronize());
     avs_off();  // the next windows run the dynamic kernels: the lent copies leave the table below
@@ -1616,19 +1691,46 @@ namespace vx::offload {
     ++ws_reclaims;
     ws_dropped += dropped.size();
     ws_reclaim_s += st_now_s() - t0;
+    if (deferred_err) std::rethrow_exception(deferred_err);
   }
 
   void ws_uncarve() {
-    if (ws_open) ws_reclaim();
-    if (!ws_carved) return;
+    std::exception_ptr deferred_err;
+    if (ws_open) {
+      try {
+        ws_reclaim();
+      } catch (...) {
+        deferred_err = std::current_exception();
+      }
+    }
+    if (!ws_carved) {
+      if (deferred_err) std::rethrow_exception(deferred_err);
+      return;
+    }
     if (held > 0) fail("s3: ws_lend: uncarve under a placement hold");
-    pre_quiesce();
+    if (std::exception_ptr err2 = pre_quiesce_capture(); err2 && !deferred_err) deferred_err = err2;
     pre_cancel_window();
-    if (!pre.live) flush_deferred();
+    if (!pre.live) {
+      try { flush_deferred(); } catch (...) { if (!deferred_err) deferred_err = std::current_exception(); }
+    }
+    if (ws_open) {
+      (void)cudaDeviceSynchronize();
+      try { avs_off(); } catch (...) {}
+      if (refill_in_flight) {
+        for (const RefillTicket& t : refill_tickets) (void)mk->finish_refill(t, false);
+        refill_tickets.clear();
+        refill_in_flight = false;
+      }
+      (void)mk->close_lent(nullptr);
+      try { upload_full_table(); } catch (...) {}
+      mk->take_pending_patches();
+      ws_open = false;
+    }
     mk->clear_lent();
     ws_carved = false;
     ws_slots = 0;
     ws_bytes_lent = 0;
+    if (deferred_err) std::rethrow_exception(deferred_err);
   }
 
   void upload_full_table() {
@@ -1646,9 +1748,18 @@ namespace vx::offload {
     if (landed.empty()) return;
     const char* env_fl = std::getenv("VX_FAST_LOAD");
     const bool fast_load = !env_fl || !*env_fl || std::atoi(env_fl) != 0;
-    const bool pool_pinned_ok = !cfg.tier && fast_load && (pool_reg || pool_host_alloc || !pool_reg_spans.empty());
-    cudaStream_t s;
-    VX_CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    const bool pool_pinned_ok = !cfg.tier && fast_load && (pool_reg || pool_host_alloc || !pool_reg_spans.empty() || !pool_fallback_chunks.empty());
+    struct StreamGuard {
+      cudaStream_t s = nullptr;
+      ~StreamGuard() {
+        if (s) {
+          (void)cudaStreamSynchronize(s);
+          (void)cudaStreamDestroy(s);
+        }
+      }
+    } sg;
+    VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
+    cudaStream_t const s = sg.s;
     struct PackJob {
       int layer;
       int expert;
@@ -1671,13 +1782,25 @@ namespace vx::offload {
     }
     if (!bounce_landed.empty()) {
       const size_t bounce = 64ull << 20;
-      uint8_t* hb[2];
-      cudaEvent_t ev[2];
+      struct BounceGuard {
+        cudaStream_t st = nullptr;
+        uint8_t* hb[2] = {nullptr, nullptr};
+        cudaEvent_t ev[2] = {nullptr, nullptr};
+        ~BounceGuard() {
+          if (st) (void)cudaStreamSynchronize(st);
+          for (int i = 0; i < 2; ++i) {
+            if (ev[i]) (void)cudaEventDestroy(ev[i]);
+            if (hb[i]) (void)cudaFreeHost(hb[i]);
+          }
+        }
+      } bg{s};
       for (int i = 0; i < 2; ++i) {
-        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&hb[i]), bounce, cudaHostAllocDefault));
-        VX_CK(cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming));
-        VX_CK(cudaEventRecord(ev[i], s));
+        VX_CK_ALLOC(cudaHostAlloc(reinterpret_cast<void**>(&bg.hb[i]), bounce, cudaHostAllocDefault));
+        VX_CK(cudaEventCreateWithFlags(&bg.ev[i], cudaEventDisableTiming));
+        VX_CK(cudaEventRecord(bg.ev[i], s));
       }
+      uint8_t* const hb[2] = {bg.hb[0], bg.hb[1]};
+      cudaEvent_t const ev[2] = {bg.ev[0], bg.ev[1]};
       const std::vector<platform::LogicalCpu> load_cpus = (!cfg.tier && fast_load) ? stage_load_cpus() : std::vector<platform::LogicalCpu>{};
       const int nt_pack = (!cfg.tier && fast_load)
                               ? std::max<int>(1, std::min<int>(32, load_cpus.empty() ? 8 : static_cast<int>(load_cpus.size())))
@@ -1691,6 +1814,23 @@ namespace vx::offload {
       uint64_t batch_gen = 0;
       bool pack_stop = false;
       std::vector<std::thread> pack_workers;
+      struct PackPoolGuard {
+        std::mutex& mu;
+        std::condition_variable& cv;
+        bool& stop;
+        std::vector<std::thread>& workers;
+        ~PackPoolGuard() {
+          if (!workers.empty()) {
+            {
+              std::lock_guard<std::mutex> lk(mu);
+              stop = true;
+            }
+            cv.notify_all();
+            for (auto& tw : workers)
+              if (tw.joinable()) tw.join();
+          }
+        }
+      } pack_guard{pack_mu, pack_cv_go, pack_stop, pack_workers};
       if (nt_pack > 1) {
         pack_workers.reserve(static_cast<size_t>(nt_pack - 1));
         for (int t = 1; t < nt_pack; ++t) {
@@ -1803,23 +1943,12 @@ namespace vx::offload {
         fill += b;
       }
       flush();
-      if (!pack_workers.empty()) {
-        {
-          std::lock_guard<std::mutex> lk(pack_mu);
-          pack_stop = true;
-        }
-        pack_cv_go.notify_all();
-        for (auto& tw : pack_workers) tw.join();
-      }
       VX_CK(cudaStreamSynchronize(s));
-      for (int i = 0; i < 2; ++i) {
-        VX_CK(cudaFreeHost(hb[i]));
-        VX_CK(cudaEventDestroy(ev[i]));
-      }
     } else {
       VX_CK(cudaStreamSynchronize(s));
     }
-    VX_CK(cudaStreamDestroy(s));
+    VX_CK(cudaStreamDestroy(sg.s));
+    sg.s = nullptr;
   }
 
   // CPU-only copies of RAM experts, while the RAM budget has room after the pool: R4 codes of grid gate/up (s3:r4=1:
@@ -1829,7 +1958,9 @@ namespace vx::offload {
     if ((cfg.r4 || cfg.dn_cc) && cfg.ram_budget_gb < 0)  // Emit an explicit note instead of silently skipping auxiliary copies
       place_note += "R4 / down copies requested but the RAM budget is not known (ram_gb / --expert-ram-gb): none made; ";
     if ((!cfg.r4 && !cfg.dn_cc) || cfg.ram_budget_gb < 0) return;
-    const uint64_t total_cap = static_cast<uint64_t>(cfg.ram_budget_gb * 1e9);
+    const uint64_t total_cap = (std::isfinite(cfg.ram_budget_gb) && cfg.ram_budget_gb > 0.0)
+                                   ? static_cast<uint64_t>(std::min(cfg.ram_budget_gb * 1e9, static_cast<double>(1ull << 52)))
+                                   : 0ull;
     uint64_t room = total_cap > ram_expert_bytes ? total_cap - ram_expert_bytes : 0;
     // Allocate auxiliary CPU copies in descending order of P(used in a window) among RAM-resident experts outside
     // initial VRAM placement until the host RAM budget is reached. Populate chunk-contiguous down copies in pass 1
@@ -1909,6 +2040,13 @@ namespace vx::offload {
     const auto& cpus = !load_cpus_cc.empty() ? load_cpus_cc : cfg.cpu.p_cpus;
     const int nt = std::max<int>(1, std::min<int>(32, cpus.empty() ? 8 : static_cast<int>(cpus.size())));
     std::vector<std::thread> th;
+    struct JoinGuard {
+      std::vector<std::thread>& v;
+      ~JoinGuard() {
+        for (auto& t : v)
+          if (t.joinable()) t.join();
+      }
+    } jg{th};
     for (int t = 0; t < nt; ++t)
       th.emplace_back([&, t] {
         if (!cpus.empty()) platform::pin_current_thread(cpus[static_cast<size_t>(t) % cpus.size()]);
@@ -2107,6 +2245,10 @@ namespace vx::offload {
     if (cfg.q2_rank >= 0)
       loss::require_slice(D.q2_targets, cfg.global_layer_begin, NL, E);
     if (v.cell_ptr_pull && !cfg.pull_async) fail("s3: cell_ptr_pull without pull_async");
+    if (cfg.pred_side && !cfg.pf_slots && sel_rec[l & 1]) {
+      // Legacy pred_side writes D.land[l] / D.land_n[l] on side stream; wait for layer l's select before planning layer l.
+      VX_CK(cudaStreamWaitEvent(st, ev_sel[l & 1], 0));
+    }
     const auto* hdr = static_cast<const exec::WindowHeader*>(v.hdr);
     gpu::k_plan<<<1, 512, 0, st>>>(D, hdr, l, v.chosen, v.wts, v.mixed, v.cell_ptr, v.s1_stats, v.prune, v.chosen_w, v.rlog,
                                    static_cast<const exec::Row*>(v.rows), v.cell_ptr_pull);
@@ -2117,11 +2259,13 @@ namespace vx::offload {
       const uint64_t* cp = D.dcell + sl * cells;
       VX_CK(cudaEventRecord(ev_defplan, st));
       VX_CK(cudaStreamWaitEvent(def_st, ev_defplan, 0));
-      if (D.n_dslot > 0)
-        gpu::k_defer_pull<<<cfg.pull_ctas, 256, 0, def_st>>>(D, l, static_cast<uint32_t>(cfg.defer_yield_us * 1e3));
+      if (D.n_dslot > 0) {
+        const double dy_ns = std::isfinite(cfg.defer_yield_us) ? std::clamp(cfg.defer_yield_us * 1e3, 0.0, 4e9) : 0.0;
+        gpu::k_defer_pull<<<cfg.pull_ctas, 256, 0, def_st>>>(D, l, static_cast<uint32_t>(dy_ns));
+      }
       VX_CK(cudaGetLastError());
       vx::kern::launch_expert_gate_up(static_cast<int>(L[l].t_gu), hdr, cp, L[l].slab_gu, D.xdef + static_cast<int64_t>(sl) * MR * H,
-                                      def_dims, def_hbuf, R * NU, def_st);
+                                      def_dims, def_hbuf, R * NU, def_st, &def_canon);
       vx::kern::launch_expert_down(static_cast<int>(L[l].t_down), hdr, cp, L[l].slab_gu, L[l].down_row, def_hbuf, def_dims,
                                    D.dc + sl * cells * H, R * NU, def_st);
       VX_CK(cudaEventRecord(ev_def[static_cast<size_t>(sl)], def_st));
@@ -2142,6 +2286,10 @@ namespace vx::offload {
       loss::require_slice(D.q2_targets, cfg.global_layer_begin, NL, E);
     if (v.cell_ptr_pull && !cfg.pull_async) fail("s3: cell_ptr_pull without pull_async");
     if (R > gpu::kMaxRows) fail("s3: route_plan with {} rows (at most {})", R, gpu::kMaxRows);
+    if (cfg.pred_side && !cfg.pf_slots && sel_rec[l & 1]) {
+      // Legacy pred_side writes D.land[l] / D.land_n[l] on side stream; wait for layer l's select before route_plan(l).
+      VX_CK(cudaStreamWaitEvent(st, ev_sel[l & 1], 0));
+    }
     const auto* hdr = static_cast<const exec::WindowHeader*>(v.hdr);
     const auto& dims = *static_cast<const vx::kern::Dims*>(ra.dims);
     // Fuse bit 8: the two-barrier top-k (same bits) where its shape holds: 16 warps, <= 512 experts, <= 16 used
@@ -2359,6 +2507,21 @@ namespace vx::offload {
   void launch_refill() {
     if (refill_tickets.empty()) return;
     if (!cfg.g2_async || cfg.tier || refill_in_flight) fail("s3: g2 refill owner/batch overlap");
+    struct RefillRollbackGuard {
+      Impl* self;
+      bool committed = false;
+      ~RefillRollbackGuard() {
+        if (committed) return;
+        if (self->refill) (void)cudaStreamSynchronize(self->refill);
+        if (self->mk) {
+          for (const RefillTicket& t : self->refill_tickets) {
+            try { (void)self->mk->finish_refill(t, false); } catch (...) {}
+          }
+        }
+        self->refill_tickets.clear();
+        self->refill_in_flight = false;
+      }
+    } refill_guard{this, false};
     if (refill_tickets.size() > gpu::kMaxG2) fail("s3: g2 refill batch exceeds fixed capacity");
     for (size_t i = 0; i < refill_tickets.size(); ++i) {
       const RefillTicket& t = refill_tickets[i];
@@ -2369,7 +2532,6 @@ namespace vx::offload {
     }
     // This publication owns a separate batch across windows; ctl/rep and D.g2 may be reused immediately.
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    refill_in_flight = true;
     unsigned long long* ts = nullptr;  // sched_log: this batch's copy span on the refill stream
     if (refill_ts_dev) {
       const uint64_t b = refill_batches++ % 64;
@@ -2381,17 +2543,21 @@ namespace vx::offload {
       VX_CK(cudaGetLastError());
     }
     if (cfg.g2_dma && !cfg.g2_yield) {  // the copy engine: same bytes from the pinned pool (host address) to the same slots
-      const uint64_t base = reinterpret_cast<uint64_t>(pool_dev);
+      const bool pool_pinned = pool_reg || pool_host_alloc || !pool_reg_spans.empty() || !pool_fallback_chunks.empty();
       for (size_t i = 0; i < refill_tickets.size(); ++i) {
+        const RefillTicket& t = refill_tickets[i];
         const gpu::PullJob& j = refill_host[i];
-        if (!pool_reg || j.src < base || j.src + j.bytes > base + pool_size) fail("s3: g2 refill source outside the pinned pool");
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(j.dst), static_cast<const uint8_t*>(pool) + (j.src - base), j.bytes,
+        const size_t it = static_cast<size_t>(t.layer) * E + t.expert;
+        const uint8_t* hsrc = (it < hex.size()) ? hex[it].blob : nullptr;
+        if (!pool_pinned || !hsrc) fail("s3: g2 refill source outside the pinned pool");
+        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(j.dst), hsrc, j.bytes,
                               cudaMemcpyHostToDevice, refill));
       }
-    } else if (cfg.g2_yield)  // yields the link to the next window's demand pulls (copies between windows / in pull-free layers)
+    } else if (cfg.g2_yield) {  // yields the link to the next window's demand pulls (copies between windows / in pull-free layers)
+      const double gy_ns = std::isfinite(cfg.g2_yield_us) ? std::clamp(cfg.g2_yield_us * 1e3, 0.0, 4e9) : 0.0;
       gpu::k_g2_refill_yield<<<1, 256, 0, refill>>>(refill_dev, static_cast<int>(refill_tickets.size()), D.n_pulls,
-                                                    static_cast<uint32_t>(std::max(0.0, cfg.g2_yield_us) * 1e3), D.pf_busy);
-    else
+                                                    static_cast<uint32_t>(gy_ns), D.pf_busy);
+    } else
       gpu::k_g2_refill<<<1, 256, 0, refill>>>(refill_dev, static_cast<int>(refill_tickets.size()));
     VX_CK(cudaGetLastError());
     if (ts) {
@@ -2399,7 +2565,9 @@ namespace vx::offload {
       VX_CK(cudaGetLastError());
     }
     VX_CK(cudaEventRecord(ev_refill, refill));
+    refill_in_flight = true;
     refill_issued += refill_tickets.size();
+    refill_guard.committed = true;
   }
 
   // ---- s3:excl: exclusive VRAM / RAM placement with a tier --------------------------------------------------------
@@ -2419,13 +2587,18 @@ namespace vx::offload {
     std::fill(zone_keep.begin(), zone_keep.end(), 0);
     std::fill(wb_worth.begin(), wb_worth.end(), zero_wb_on ? 0 : 1);
     std::vector<std::pair<double, size_t>> cand;
+    const double eff_seed = (std::isfinite(cfg.excl_seed) && cfg.excl_seed > 0.0) ? std::clamp(cfg.excl_seed, 0.0, 1.0) : 0.0;
+    const double eff_zone = (std::isfinite(cfg.excl_zone) && cfg.excl_zone > 0.0) ? std::clamp(cfg.excl_zone, 1e-9, 1e6) : 1.0;
     for (size_t c = 0; c < ncls; ++c) {
       auto& v = by[c];
-      if (!excl_windows) popped_avg[c] = want_avg[c] = cfg.excl_seed * static_cast<double>(v.size()) / std::max(1e-9, cfg.excl_zone);
+      if (!excl_windows) popped_avg[c] = want_avg[c] = eff_seed * static_cast<double>(v.size()) / eff_zone;
       popped_avg[c] = 0.9 * popped_avg[c] + 0.1 * static_cast<double>(c < popped.size() ? popped[c] : 0);
       want_avg[c] = 0.9 * want_avg[c] + 0.1 * static_cast<double>(want_req[c]);
-      const double zn = std::max(cfg.excl_zone * popped_avg[c], want_avg[c]);
-      const size_t z = std::min(v.size(), static_cast<size_t>(std::ceil(zn)) + static_cast<size_t>(std::max(0, cfg.victims_extra)));
+      const double zn = std::max(eff_zone * popped_avg[c], want_avg[c]);
+      const double zn_clamped = std::isfinite(zn) ? std::clamp(std::ceil(zn), 0.0, static_cast<double>(v.size())) : 0.0;
+      const size_t z_base = static_cast<size_t>(zn_clamped);
+      const size_t z_extra = static_cast<size_t>(std::max(0, cfg.victims_extra));
+      const size_t z = (z_base >= v.size() || z_extra >= v.size() - z_base) ? v.size() : (z_base + z_extra);
       const size_t k = std::min(v.size(), 2 * z);
       if (!k) continue;
       auto by_pb = [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; };
@@ -2464,14 +2637,19 @@ namespace vx::offload {
           by[static_cast<size_t>(cls_of_layer[l])].push_back({pb, i});
         }
       }
+    const double eff_seed = (std::isfinite(cfg.excl_seed) && cfg.excl_seed > 0.0) ? std::clamp(cfg.excl_seed, 0.0, 1.0) : 0.0;
+    const double eff_zone = (std::isfinite(cfg.excl_zone) && cfg.excl_zone > 0.0) ? std::clamp(cfg.excl_zone, 1e-9, 1e6) : 1.0;
     for (size_t c = 0; c < ncls; ++c) {
       auto& v = by[c];
       if (!ram_core_windows)
-        ram_core_popped_avg[c] = ram_core_want_avg[c] = cfg.excl_seed * static_cast<double>(v.size()) / std::max(1e-9, cfg.excl_zone);
+        ram_core_popped_avg[c] = ram_core_want_avg[c] = eff_seed * static_cast<double>(v.size()) / eff_zone;
       ram_core_popped_avg[c] = 0.9 * ram_core_popped_avg[c] + 0.1 * static_cast<double>(c < popped.size() ? popped[c] : 0);
       ram_core_want_avg[c] = 0.9 * ram_core_want_avg[c] + 0.1 * static_cast<double>(ram_core_want_req[c]);
-      const double zn = std::max(cfg.excl_zone * ram_core_popped_avg[c], ram_core_want_avg[c]);
-      const size_t z = std::min(v.size(), static_cast<size_t>(std::ceil(zn)) + static_cast<size_t>(std::max(0, cfg.victims_extra)));
+      const double zn = std::max(eff_zone * ram_core_popped_avg[c], ram_core_want_avg[c]);
+      const double zn_clamped = std::isfinite(zn) ? std::clamp(std::ceil(zn), 0.0, static_cast<double>(v.size())) : 0.0;
+      const size_t z_base = static_cast<size_t>(zn_clamped);
+      const size_t z_extra = static_cast<size_t>(std::max(0, cfg.victims_extra));
+      const size_t z = (z_base >= v.size() || z_extra >= v.size() - z_base) ? v.size() : (z_base + z_extra);
       const size_t k = std::min(v.size(), 2 * z);
       if (!k) continue;
       auto by_pb = [](const auto& a, const auto& b) { return a.first != b.first ? a.first < b.first : a.second < b.second; };
@@ -2496,6 +2674,23 @@ namespace vx::offload {
     if (last_fixed || wb_q.size() >= kWbBatches || cfg.excl_wb <= 0) return;
     if (!wb_st) VX_CK(cudaStreamCreateWithFlags(&wb_st, cudaStreamNonBlocking));
     WbBatch b;
+    struct WbRollback {
+      Impl* self;
+      WbBatch* batch;
+      bool armed = true;
+      ~WbRollback() {
+        if (!armed || !batch) return;
+        if (self->wb_st) (void)cudaStreamSynchronize(self->wb_st);
+        for (size_t item : batch->items) {
+          self->cfg.tier->writeback_end(item, false);
+          self->wb_pend[item] = 0;
+        }
+        if (batch->ev) {
+          (void)cudaEventDestroy(batch->ev);
+          batch->ev = nullptr;
+        }
+      }
+    } rollback{this, &b};
     for (size_t k = 0; k < cand.size() && static_cast<int>(b.items.size()) < cfg.excl_wb; ++k) {
       if (!worth[k]) continue;
       const size_t i = cand[k];
@@ -2505,15 +2700,19 @@ namespace vx::offload {
         ++wb_refused;
         continue;
       }
-      VX_CK(cudaMemcpyAsync(dst, reinterpret_cast<const void*>(mk->ptr(l, e)), static_cast<size_t>(L[l].blob), cudaMemcpyDeviceToHost, wb_st));
       b.items.push_back(i);
       wb_pend[i] = 1;
+      VX_CK(cudaMemcpyAsync(dst, reinterpret_cast<const void*>(mk->ptr(l, e)), static_cast<size_t>(L[l].blob), cudaMemcpyDeviceToHost, wb_st));
     }
-    if (b.items.empty()) return;
+    if (b.items.empty()) {
+      rollback.armed = false;
+      return;
+    }
     if (!wb_ev_free.empty()) b.ev = wb_ev_free.back(), wb_ev_free.pop_back();
     else VX_CK(cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming));
     VX_CK(cudaEventRecord(b.ev, wb_st));
     wb_q.push_back(std::move(b));
+    rollback.armed = false;
     ++wb_batches;
   }
   size_t wb_open() const {

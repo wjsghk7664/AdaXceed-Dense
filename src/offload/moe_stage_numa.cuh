@@ -52,6 +52,7 @@ std::string st_nodes_str(const std::vector<uint64_t>& by) {
 #if defined(__linux__)
 // mbind(MPOL_PREFERRED = 1) of a region, before its first touch (no move flags)
 bool st_prefer_node(void* p, size_t bytes, int node) {
+  if (node < 0 || node >= kPlaceNodes) return false;
   unsigned long mask[kPlaceNodes / 64 + 1] = {};
   mask[node / 64] |= 1ul << (node % 64);
   return syscall(SYS_mbind, p, bytes, 1, mask, static_cast<unsigned long>(kPlaceNodes + 1), 0u) == 0;
@@ -267,7 +268,8 @@ struct MoeStage::Impl {
                          reinterpret_cast<const void*>(&gpu::k_join),
                          reinterpret_cast<const void*>(&gpu::k_fallback), reinterpret_cast<const void*>(&gpu::k_assemble),
                          reinterpret_cast<const void*>(&gpu::k_post), reinterpret_cast<const void*>(&gpu::k_g2_pull<true>),
-                         reinterpret_cast<const void*>(&gpu::k_g2_pull<false>), reinterpret_cast<const void*>(&gpu::k_window_end)};
+                         reinterpret_cast<const void*>(&gpu::k_g2_pull<false>), reinterpret_cast<const void*>(&gpu::k_carry_inj),
+                         reinterpret_cast<const void*>(&gpu::k_window_end)};
     size_t n = 0;
     VX_CK(cudaGraphGetNodes(g, nullptr, &n));
     std::vector<cudaGraphNode_t> nodes(n);
@@ -298,12 +300,18 @@ struct MoeStage::Impl {
     return !s || !*s || std::atoi(s) != 0;
   }
   bool all_vram_static_fast() const {  // per window (host work, S7 CPU-window handoff, stats): static at load or now
-    return (all_vram_static || avs_now) && !slog && !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 &&
-           cfg.q2_rank < 0 && !cfg.tail_defer && !source_window;
+    return (all_vram_static || avs_now) && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+           !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
+           !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
+             prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
+           !source_window;
   }
   bool static_at_load() const {  // Graph-capture static state (runtime-switched stages capture dynamic graphs)
-    return all_vram_static && !slog && !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 &&
-           cfg.q2_rank < 0 && !cfg.tail_defer && !source_window;
+    return all_vram_static && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+           !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
+           !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
+             prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
+           !source_window;
   }
   int held = 0;         // hold(true) count: no victims while > 0
   // s3:ws_lend: S4's prefill workspace as lent market slots between prefill runs
@@ -360,6 +368,7 @@ struct MoeStage::Impl {
   cudaEvent_t ev_defplan = nullptr;
   std::vector<cudaEvent_t> ev_def;    // [def_nb] the defer stream's work of the ring slot's source layer
   float* def_hbuf = nullptr;          // [MR * n_used][ff] gate/up results of the defer stream
+  vx::kern::lane::CanonBuf def_canon; // per-stage defer-stream scratch for L4 gate/up fallback (freed via allocs)
   // defer_cpu: the CPU queue in pinned RAM (offload/defer_queue.h; device views in D), partials in plain RAM
   DqSlot* dq_host = nullptr;
   float *dq_xh = nullptr, *dq_resh = nullptr;
@@ -399,9 +408,9 @@ struct MoeStage::Impl {
     double memcpy_bytes = 0.0;
     double memcpy_us = 0.0;
   } dec_acc;
-  FILE* wlog = nullptr;  // cfg.win_log
+  std::FILE* wlog = nullptr;  // cfg.win_log
   // cfg.sched_log (scheduler audit, diagnostic): binary records, CPU publication records, refill copy spans (mapped ring)
-  FILE* slog = nullptr;
+  std::FILE* slog = nullptr;
   std::unique_ptr<CpuPubDiag[]> cpu_diag;
   unsigned long long *refill_ts = nullptr, *refill_ts_dev = nullptr;  // [64][2] batch start / end (GPU clock)
   struct RefillMeta { uint32_t epoch, n; uint64_t bytes; };
@@ -512,8 +521,8 @@ struct MoeStage::Impl {
     if (cfg.defer_cpu && (!cfg.tail_defer || !cfg.defer_inj_src || cfg.defer_fetch || cfg.reproducible))
       fail("s3: defer_cpu needs tail_defer, defer_inj=src, defer_fetch=0 and the CPU lane (not in reproducible mode)");
     if (cfg.late_join && (cfg.layer_drain || cfg.tier_active || (cfg.tail_defer && !cfg.defer_inj_src) || cfg.late_rank < 0 ||
-                          cfg.late_rank > cfg.n_used || cfg.late_us < 0))
-      fail("s3: late join needs no layer drain, no tier, defer_inj=src with tail_defer, 0 <= late_rank <= n_used, late_us >= 0");
+                          cfg.late_rank > cfg.n_used || !std::isfinite(cfg.late_us) || cfg.late_us < 0 || cfg.late_us > 1e6))
+      fail("s3: late join needs no layer drain, no tier, defer_inj=src with tail_defer, 0 <= late_rank <= n_used, finite late_us in [0, 1e6]");
     if (cfg.defer_skip && (!cfg.tail_defer || cfg.defer_skip <= cfg.tail_rank || cfg.defer_skip > cfg.n_used))
       fail("s3: defer_skip={} needs tail_defer and tail_skip < defer_skip <= n_used", cfg.defer_skip);
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
@@ -564,6 +573,16 @@ struct MoeStage::Impl {
         }
       }
     }
+    if (cfg.ssd_pf > 0 && (cfg.pred != PredMode::Off || cfg.pred0))
+      fail("s3: ssd_pf (SSD prefetch) runs its own FFN-time predictor; with pred / pred0 it is not supported");
+    if (cfg.ssd_pf < 0 || cfg.ssd_pf > gpu::kMaxSsdPf || cfg.ssd_pf_d < 1 || cfg.ssd_pf_d > 2 || cfg.ssd_pf_top < 1 || cfg.ssd_pf_top > 64)
+      fail("s3: ssd_pf={} (0..{}), ssd_pf_d={} (1 or 2), ssd_pf_top={} (1..64)", cfg.ssd_pf, gpu::kMaxSsdPf, cfg.ssd_pf_d, cfg.ssd_pf_top);
+    struct CtorCleanup {
+      Impl* self;
+      ~CtorCleanup() {
+        if (self) self->release_all_resources();
+      }
+    } ctor_guard{this};
     VX_CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     VX_CK(cudaEventCreateWithFlags(&ev_main, cudaEventDisableTiming));
     VX_CK(cudaEventCreateWithFlags(&ev_side, cudaEventDisableTiming));
@@ -574,15 +593,11 @@ struct MoeStage::Impl {
       VX_CK(cudaEventCreateWithFlags(&ev_plan, cudaEventDisableTiming));
     }
     if (cfg.pull_async || cfg.pred_side) VX_CK(cudaEventCreateWithFlags(&ev_pulled, cudaEventDisableTiming));
-    if (cfg.ssd_pf > 0 && (cfg.pred != PredMode::Off || cfg.pred0))
-      fail("s3: ssd_pf (SSD prefetch) runs its own FFN-time predictor; with pred / pred0 it is not supported");
-    if (cfg.ssd_pf < 0 || cfg.ssd_pf > gpu::kMaxSsdPf || cfg.ssd_pf_d < 1 || cfg.ssd_pf_d > 2 || cfg.ssd_pf_top < 1 || cfg.ssd_pf_top > 64)
-      fail("s3: ssd_pf={} (0..{}), ssd_pf_d={} (1 or 2), ssd_pf_top={} (1..64)", cfg.ssd_pf, gpu::kMaxSsdPf, cfg.ssd_pf_d, cfg.ssd_pf_top);
     if (const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT"))
       if (*s_pt) pf_transient = std::max(0, std::atoi(s_pt));
     if (const char* s_pr = std::getenv("VX_PF_ROUTE_PLAN"))
       if (*s_pr) pf_route_plan = std::atoi(s_pr) > 0;
-    if ((cfg.pred_side && pf_transient != 1) || (cfg.ssd_pf > 0 && cfg.tier && cfg.tier->pf_dev()))
+    if ((cfg.pred_side && (!cfg.pf_slots || pf_transient != 1)) || (cfg.ssd_pf > 0 && cfg.tier && cfg.tier->pf_dev()))
       for (auto& e : ev_sel) VX_CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     if (cfg.pf_slots && pf_transient != 1) {
       VX_CK(cudaEventCreateWithFlags(&ev_pulldone, cudaEventDisableTiming));
@@ -618,6 +633,7 @@ struct MoeStage::Impl {
 #if defined(__linux__)
     stage_worker_registry(this, true);
 #endif
+    ctor_guard.self = nullptr;
   }
 
   ~Impl() {
@@ -633,57 +649,106 @@ struct MoeStage::Impl {
       pin_init_state(cur, init_ok, true);
     }
 #endif
-    if (slog) std::fclose(slog);
-    if (refill_ts) cudaFreeHost(refill_ts);
+    if (!wb_q.empty()) {
+      int prev_dev = -1;
+      const bool got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+      if (!got_prev) (void)cudaGetLastError();
+      const bool switched = (!got_prev || prev_dev != device);
+      if (switched && cudaSetDevice(device) != cudaSuccess) (void)cudaGetLastError();
+      if (wb_st) (void)cudaStreamSynchronize(wb_st);
+      if (cfg.tier) {
+        for (const auto& b : wb_q) {
+          for (size_t item : b.items) {
+            try { cfg.tier->writeback_end(item, false); } catch (...) {}
+            if (item < wb_pend.size()) wb_pend[item] = 0;
+          }
+        }
+      }
+      if (got_prev && switched) (void)cudaSetDevice(prev_dev);
+    }
+    release_all_resources();
+  }
+
+  void release_all_resources() noexcept {
+    if (slog) { std::fclose(slog); slog = nullptr; }
+    if (wlog) { std::fclose(wlog); wlog = nullptr; }
+    int prev_dev = -1;
+    const bool got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!got_prev) (void)cudaGetLastError();
+    const bool switched = (!got_prev || prev_dev != device);
+    if (switched && cudaSetDevice(device) != cudaSuccess) (void)cudaGetLastError();
+    // Synchronize all owned streams before freeing any pinned host or device memory.
+    if (wb_st) (void)cudaStreamSynchronize(wb_st);
+    if (refill) (void)cudaStreamSynchronize(refill);
+    if (side) (void)cudaStreamSynchronize(side);
+    if (pull_st) (void)cudaStreamSynchronize(pull_st);
+    if (pred_st) (void)cudaStreamSynchronize(pred_st);
+    if (def_st) (void)cudaStreamSynchronize(def_st);
+    if (refill_ts) { (void)cudaFreeHost(refill_ts); refill_ts = nullptr; }
     // S1 must have drained GPU/IO and unbound borrowed Source consumers before stage destruction.
-    if (drain_records) cudaFreeHost(drain_records);
-    if (source_window) cudaFreeHost(source_window);
-    for (void* p : dallocs) cudaFree(p);
-    for (void* p : arenas) cudaFree(p);
-    for (void* p : pool_fallback_chunks) if (p) cudaFreeHost(p);
+    if (drain_records) { (void)cudaFreeHost(drain_records); drain_records = nullptr; }
+    if (source_window) { (void)cudaFreeHost(source_window); source_window = nullptr; }
+    for (void* p : dallocs) (void)cudaFree(p);
+    dallocs.clear();
+    for (void* p : arenas) (void)cudaFree(p);
+    arenas.clear();
+    for (void* p : pool_fallback_chunks) if (p) (void)cudaFreeHost(p);
     pool_fallback_chunks.clear();
     if (pool_host_alloc) {
-      if (pool) cudaFreeHost(pool);
+      if (pool) (void)cudaFreeHost(pool);
       pool = nullptr;
     } else {
-      if (pool_reg) cudaHostUnregister(pool);
-      for (const auto& [off, _] : pool_reg_spans) cudaHostUnregister(static_cast<uint8_t*>(pool) + off);
+      if (pool_reg) { (void)cudaHostUnregister(pool); pool_reg = false; }
+      for (const auto& [off, _] : pool_reg_spans) (void)cudaHostUnregister(static_cast<uint8_t*>(pool) + off);
+      pool_reg_spans.clear();
       st_pool_free(pool, pool_size);
+      pool = nullptr;
     }
     st_pool_free(r4buf, r4_size);
+    r4buf = nullptr;
     st_pool_free(ccbuf, cc_size);
+    ccbuf = nullptr;
     if (sh_reg) {
-      cudaHostUnregister(sh_host);
+      (void)cudaHostUnregister(sh_host);
+      sh_reg = false;
       st_pool_free(sh_host, sh_alloc_size);
+      sh_host = nullptr;
     } else if (sh_host) {
-      cudaFreeHost(sh_host);
+      (void)cudaFreeHost(sh_host);
+      sh_host = nullptr;
     }
-    if (ctl) cudaFreeHost(ctl);
-    if (rep) cudaFreeHost(rep);
-    if (p1_ready_host) cudaFreeHost(p1_ready_host);
-    if (ev_main) cudaEventDestroy(ev_main);
-    if (ev_side) cudaEventDestroy(ev_side);
-    if (side) cudaStreamDestroy(side);
-    if (ev_plan) cudaEventDestroy(ev_plan);
-    if (ev_pulled) cudaEventDestroy(ev_pulled);
-    for (auto e : ev_sel) if (e) cudaEventDestroy(e);
-    if (ev_pulldone) cudaEventDestroy(ev_pulldone);
-    if (ev_pmain) cudaEventDestroy(ev_pmain);
-    if (ev_pend) cudaEventDestroy(ev_pend);
-    if (pred_st) cudaStreamDestroy(pred_st);
-    if (pull_st) cudaStreamDestroy(pull_st);
-    if (ev_defplan) cudaEventDestroy(ev_defplan);
-    for (cudaEvent_t ev : ev_def)
-      if (ev) cudaEventDestroy(ev);
-    if (def_st) cudaStreamDestroy(def_st);
-    if (refill_host) cudaFreeHost(refill_host);
-    for (void* p : {static_cast<void*>(dq_host), static_cast<void*>(dq_xh), static_cast<void*>(dq_resh), static_cast<void*>(dq_headh)})
-      if (p) cudaFreeHost(p);
-    if (ev_refill) cudaEventDestroy(ev_refill);
-    if (refill) cudaStreamDestroy(refill);
-    if (wb_st) cudaStreamSynchronize(wb_st), cudaStreamDestroy(wb_st);  // copies into the tier's arena (it outlives us)
-    for (auto& b : wb_q) cudaEventDestroy(b.ev);
-    for (auto e : wb_ev_free) cudaEventDestroy(e);
+    if (ctl) { (void)cudaFreeHost(ctl); ctl = nullptr; }
+    if (rep) { (void)cudaFreeHost(rep); rep = nullptr; }
+    if (p1_ready_host) { (void)cudaFreeHost(p1_ready_host); p1_ready_host = nullptr; }
+    if (ev_main) { (void)cudaEventDestroy(ev_main); ev_main = nullptr; }
+    if (ev_side) { (void)cudaEventDestroy(ev_side); ev_side = nullptr; }
+    if (side) { (void)cudaStreamDestroy(side); side = nullptr; }
+    if (ev_plan) { (void)cudaEventDestroy(ev_plan); ev_plan = nullptr; }
+    if (ev_pulled) { (void)cudaEventDestroy(ev_pulled); ev_pulled = nullptr; }
+    for (auto& e : ev_sel) if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+    if (ev_pulldone) { (void)cudaEventDestroy(ev_pulldone); ev_pulldone = nullptr; }
+    if (ev_pmain) { (void)cudaEventDestroy(ev_pmain); ev_pmain = nullptr; }
+    if (ev_pend) { (void)cudaEventDestroy(ev_pend); ev_pend = nullptr; }
+    if (pred_st) { (void)cudaStreamDestroy(pred_st); pred_st = nullptr; }
+    if (pull_st) { (void)cudaStreamDestroy(pull_st); pull_st = nullptr; }
+    if (ev_defplan) { (void)cudaEventDestroy(ev_defplan); ev_defplan = nullptr; }
+    for (cudaEvent_t& ev : ev_def)
+      if (ev) { (void)cudaEventDestroy(ev); ev = nullptr; }
+    ev_def.clear();
+    if (def_st) { (void)cudaStreamDestroy(def_st); def_st = nullptr; }
+    if (refill_host) { (void)cudaFreeHost(refill_host); refill_host = nullptr; }
+    if (dq_host) { (void)cudaFreeHost(dq_host); dq_host = nullptr; }
+    if (dq_xh) { (void)cudaFreeHost(dq_xh); dq_xh = nullptr; }
+    if (dq_resh) { (void)cudaFreeHost(dq_resh); dq_resh = nullptr; }
+    if (dq_headh) { (void)cudaFreeHost(dq_headh); dq_headh = nullptr; }
+    if (ev_refill) { (void)cudaEventDestroy(ev_refill); ev_refill = nullptr; }
+    if (refill) { (void)cudaStreamDestroy(refill); refill = nullptr; }
+    if (wb_st) { (void)cudaStreamSynchronize(wb_st); (void)cudaStreamDestroy(wb_st); wb_st = nullptr; }  // copies into the tier's arena (it outlives us)
+    for (auto& b : wb_q) if (b.ev) { (void)cudaEventDestroy(b.ev); b.ev = nullptr; }
+    wb_q.clear();
+    for (auto& e : wb_ev_free) if (e) { (void)cudaEventDestroy(e); e = nullptr; }
+    wb_ev_free.clear();
+    if (got_prev && switched) (void)cudaSetDevice(prev_dev);
   }
 
   // ---- learned predictor file: "VXLA0001", int32 n_layers, E, H, HC, then per target layer m: uint8 present, then
@@ -951,7 +1016,7 @@ struct MoeStage::Impl {
     thp_after_kb = linux_anon_hugepages_kb();
     thp_ok = thp_after_kb > thp_before_kb;
 #if defined(__linux__)
-    if (cfg.pool_node >= 0 && by[static_cast<size_t>(cfg.pool_node)] < pool_size) {
+    if (cfg.pool_node >= 0 && cfg.pool_node < kPlaceNodes && by[static_cast<size_t>(cfg.pool_node)] < pool_size) {
       const auto [moved, stayed] = st_move_to_node(pool, pool_size, cfg.pool_node);
       by = st_page_nodes(pool, pool_size);
       place_note += std::format(" -> pool_node {}: moved {:.2f} GB, could not move {:.2f} GB, now {}", cfg.pool_node, moved / 1e9, stayed / 1e9,
@@ -992,7 +1057,7 @@ struct MoeStage::Impl {
     if (cfg.uma_zerocopy || cfg.grow_margin_mb < 0) return "";
     if (!placement_ready || !mk) fail("s3: grow after capture needs a loaded stage");
     if (cfg.reproducible) return "s3 grow after capture: off in reproducible mode (fixed VRAM set)\n";
-    if (cfg.tier || !pool) return "s3 grow after capture: off with the S5 tier (the experts would come from the SSD at load end)\n";
+    if (cfg.tier || (!pool && pool_fallback_chunks.empty())) return "s3 grow after capture: off with the S5 tier (the experts would come from the SSD at load end)\n";
     size_t f0 = 0, total_b = 0;
     VX_CK(cudaMemGetInfo(&f0, &total_b));
     if (cfg.vram_total_cap_bytes > 0 && cfg.vram_total_cap_bytes < total_b) {
@@ -1001,7 +1066,10 @@ struct MoeStage::Impl {
       total_b = cfg.vram_total_cap_bytes;
       f0 = std::min(f0, cap_free);
     }
-    const uint64_t keep = prepared.deferred_reserve_bytes + static_cast<uint64_t>(cfg.grow_margin_mb * 1e6);
+    const double grow_b = (std::isfinite(cfg.grow_margin_mb) && cfg.grow_margin_mb > 0.0)
+                              ? std::min(cfg.grow_margin_mb * 1e6, static_cast<double>(total_b))
+                              : 0.0;
+    const uint64_t keep = prepared.deferred_reserve_bytes + static_cast<uint64_t>(grow_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;
     std::vector<char> planned(p_use.size(), 0);
@@ -1037,16 +1105,25 @@ struct MoeStage::Impl {
     // the warm-up: the picked experts into their new slots from the pinned RAM pool, then the device table
     const std::vector<Landing> landed = added ? mk->seed_extension(pick) : std::vector<Landing>{};
     if (!landed.empty()) {
-      cudaStream_t s;
-      VX_CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+      struct StreamGuard {
+        cudaStream_t s = nullptr;
+        ~StreamGuard() {
+          if (s) {
+            (void)cudaStreamSynchronize(s);
+            (void)cudaStreamDestroy(s);
+          }
+        }
+      } sg;
+      VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
       for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
         const uint8_t* src = hex[i].blob;
         VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, static_cast<size_t>(L[d.layer].blob),
-                              cudaMemcpyHostToDevice, s));
+                              cudaMemcpyHostToDevice, sg.s));
       }
-      VX_CK(cudaStreamSynchronize(s));
-      VX_CK(cudaStreamDestroy(s));
+      VX_CK(cudaStreamSynchronize(sg.s));
+      VX_CK(cudaStreamDestroy(sg.s));
+      sg.s = nullptr;
       upload_full_table();
       mk->take_pending_patches();  // already in it
       vram_expert_bytes += bytes;
@@ -1095,9 +1172,16 @@ struct MoeStage::Impl {
         while (cpu::down_col_offset(L[l].t_down, bs) % 2 != 0 && FF % (2 * bs) == 0) bs *= 2;
       }
       const int nb = FF / bs;
-      const int n = (want > 0 && (cfg.cpu_nc > 0 || bs == 32 || (nb % want == 0)))
-                        ? std::clamp(want, 1, std::min(nb, kMaxChunks))
-                        : std::min(nb, FF / cpu::kChunk);
+      // k_post / k_fallback use dynamic shared memory = IR * 2 * max_nn * 4 bytes plus static __shared__ in k_post.
+      // Clamp chunk neuron width so dynamic shared memory stays within the universal 48 KB per-block limit.
+      constexpr size_t kMaxDynSmemBytes = 48128;
+      const int max_nn_raw = static_cast<int>(kMaxDynSmemBytes / static_cast<size_t>(std::max(1, IR) * 8));
+      const int max_nn_smem = std::max(bs, (max_nn_raw / bs) * bs);
+      const int min_n_smem = std::clamp((FF + max_nn_smem - 1) / max_nn_smem, 1, std::min(nb, kMaxChunks));
+      int n = (want > 0 && (cfg.cpu_nc > 0 || bs == 32 || (nb % want == 0)))
+                  ? std::clamp(want, 1, std::min(nb, kMaxChunks))
+                  : std::min(nb, FF / cpu::kChunk);
+      n = std::max(n, min_n_smem);
       geom.n[l] = static_cast<uint8_t>(n);
       int at = 0;
       for (int c = 0; c < n; ++c) {
@@ -1117,6 +1201,10 @@ struct MoeStage::Impl {
       geom_plain &= n == FF / cpu::kChunk && geom.b[l][1] == cpu::kChunk;
     }
     if (NC > kMaxChunks) fail("s3: {} chunks per expert (at most {})", NC, kMaxChunks);
+    const size_t need_smem = static_cast<size_t>(IR) * 2 * static_cast<size_t>(geom.max_nn) * 4;
+    if (need_smem > 48128)
+      fail("s3: fallback dynamic shared memory {} bytes (IR={}, max_nn={}) exceeds 48 KB per-block limit",
+           need_smem, IR, geom.max_nn);
   }
   // The lane's makespan of k items of layer l in 64-neuron chunk times: the item's chunks claimed in order by W equal
   // workers (list schedule, scheduler cost model).

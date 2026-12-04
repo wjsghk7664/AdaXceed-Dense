@@ -1,9 +1,11 @@
 // Deterministic toy backend for the serving layer's host tests (backend.h MockConfig).
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <map>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #include "core/error.h"
@@ -125,8 +127,11 @@ class MockBackend final : public Backend {
       }
     }
     sleep_ms(c_.prefill_ms_per_token * static_cast<double>(n));
-    st_.prefill_tokens += n;
-    st_.prefill_ms += ms_since(t0);
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.prefill_tokens += n;
+      st_.prefill_ms += ms_since(t0);
+    }
   }
 
   void decode(std::vector<DecodeItem>& items) override {
@@ -136,7 +141,7 @@ class MockBackend final : public Backend {
     account(items.size(), ms_since(t0));
   }
 
-  int max_lanes() const override { return std::max(1, c_.lanes); }
+  int max_lanes() const override { return std::clamp(c_.lanes, 1, static_cast<int>(lanes_.size())); }
   void decode_launch(int lane, std::vector<DecodeItem>& items) override {
     if (lane < 0 || lane >= max_lanes()) fail("mock: lane {} of {}", lane, max_lanes());
     if (lanes_[static_cast<size_t>(lane)].joinable()) fail("mock: lane {} is still in flight", lane);
@@ -162,7 +167,10 @@ class MockBackend final : public Backend {
     Slot copy = at(slot);
     copy.pages.clear();
     snaps_[id] = std::move(copy);
-    st_.snapshots++;
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.snapshots++;
+    }
     return id;
   }
   bool restore(SnapshotId id, int slot) override {
@@ -197,11 +205,15 @@ class MockBackend final : public Backend {
         }
       }
       while (static_cast<int>(s.pages.size()) < want_p) s.pages.push_back(fresh[idx++]);
+      while (idx < fresh.size()) unref_page(fresh[idx++]);
     }
     s.ctx = f->second.ctx;
     s.generated = f->second.generated;
     s.has_pending_root = true;
-    st_.restores++;
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.restores++;
+    }
     return true;
   }
   void drop(SnapshotId id) override { snaps_.erase(id); }
@@ -234,7 +246,10 @@ class MockBackend final : public Backend {
     s.pages = f->second.pages;
     for (int phys : s.pages) ++page_ref_[static_cast<size_t>(phys)];
     s.has_pending_root = true;
-    st_.restores++;
+    {
+      std::lock_guard lk(stat_mu_);
+      st_.restores++;
+    }
     return true;
   }
   void drop_prefix(PrefixId id) override {
@@ -253,14 +268,14 @@ class MockBackend final : public Backend {
   }
 
   bool sleep() override {
-    sleeping_ = true;
+    sleeping_.store(true, std::memory_order_release);
     return true;
   }
   bool wake() override {
-    sleeping_ = false;
+    sleeping_.store(false, std::memory_order_release);
     return true;
   }
-  bool sleeping() const override { return sleeping_; }
+  bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;
@@ -404,6 +419,7 @@ class MockBackend final : public Backend {
       }
     }
     while (static_cast<int>(s.pages.size()) < want_p) s.pages.push_back(fresh[idx++]);
+    while (idx < fresh.size()) unref_page(fresh[idx++]);
   }
   // the window's time: GPU work and link work alternating per layer piece, each resource one at a time
   void simulate(size_t rows) {
@@ -472,7 +488,7 @@ class MockBackend final : public Backend {
   std::map<PrefixId, Prefix> prefixes_;
   PrefixId next_prefix_ = 1;
   std::function<int(int)> evict_cb_;
-  bool sleeping_ = false;
+  std::atomic<bool> sleeping_{false};
   bool injected_decode_err_ = false;
   BackendStats st_;
   mutable std::mutex stat_mu_;

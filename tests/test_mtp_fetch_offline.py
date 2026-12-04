@@ -10,6 +10,7 @@ import socketserver
 import struct
 import subprocess
 import sys
+sys.dont_write_bytecode = True
 import tempfile
 import threading
 from pathlib import Path
@@ -300,7 +301,7 @@ def main() -> int:
     if not script_path.is_file():
         raise AssertionError(f"missing script: {script_path}")
 
-    with tempfile.TemporaryDirectory(prefix="vx_mtp_e2e_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="vx_mtp_offline_") as tmp_str:
         tmp_root = Path(tmp_str)
         hf_dir = tmp_root / "hf_shards"
         expected_sha = build_synthetic_hf_repo(hf_dir)
@@ -416,6 +417,39 @@ def main() -> int:
                     raise AssertionError(f"slice sha256 mismatch for {tname}: {got_sha} != {expected_sha[tname]}")
 
             # 3. Check & --verify-manifest pass on clean files, and fail when 1 byte is corrupted.
+            # Also verify symlink refusal on output file & manifest.json.tmp when symlinks are supported.
+            sym_dir = tmp_root / "sym_test"
+            sym_dir.mkdir(parents=True, exist_ok=True)
+            outside = tmp_root / "outside_target.txt"
+            outside.write_text("do-not-overwrite", encoding="utf-8")
+            sym_tmp = sym_dir / "manifest.json.tmp"
+            sym_ok = False
+            try:
+                sym_tmp.symlink_to(outside)
+                sym_ok = True
+            except OSError:
+                sym_ok = False
+            if sym_ok:
+                run_checked(
+                    [
+                        sys.executable,
+                        "-I",
+                        str(script_path),
+                        "--out",
+                        str(sym_dir),
+                        "--yes",
+                        "--no-hf-token",
+                        "--conns",
+                        "2",
+                        "--allow-custom-manifest-hashes",
+                    ],
+                    env=fetch_env,
+                    expect_zero=False,
+                    label="refuse symlink manifest.json.tmp",
+                )
+                if outside.read_text(encoding="utf-8") != "do-not-overwrite":
+                    raise AssertionError("symlink target outside output dir was modified!")
+
             if args.vx:
                 run_checked(
                     [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check"],
@@ -502,5 +536,113 @@ def main() -> int:
     return 0
 
 
+def test_safe_redirect_handler(script_path: Path) -> None:
+    import importlib.util
+    import urllib.request
+
+    spec = importlib.util.spec_from_file_location("vx_mtp_fetch_mod", str(script_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    handler = mod._SafeRedirectHandler()
+    # 1. Cross-origin HTTPS->HTTPS redirect strips Authorization cleanly (no AttributeError on header_items tuples)
+    req_x = urllib.request.Request(
+        "https://huggingface.co/org/repo/resolve/rev/model.safetensors",
+        headers={"Authorization": "Bearer secret-tok", "Range": "bytes=0-15"},
+    )
+    red_x = handler.redirect_request(
+        req_x, None, 302, "Found", {}, "https://cdn-lfs.hf.co/blobs/abc"
+    )
+    assert red_x is not None
+    assert not any(k.lower() == "authorization" for k, _ in red_x.header_items()), red_x.header_items()
+
+    # 2. Same-origin HTTPS->HTTPS redirect preserves Authorization
+    req_s = urllib.request.Request(
+        "https://huggingface.co/org/repo/resolve/rev/a",
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    red_s = handler.redirect_request(
+        req_s, None, 302, "Found", {}, "https://huggingface.co/org/repo/resolve/rev/b"
+    )
+    assert red_s is not None
+    assert any(k.lower() == "authorization" for k, _ in red_s.header_items()), red_s.header_items()
+
+    # 3. HTTPS->HTTP downgrade with Authorization raises NonRetryableFetchError
+    req_d = urllib.request.Request(
+        "https://huggingface.co/org/repo/resolve/rev/a",
+        headers={"Authorization": "Bearer secret-tok"},
+    )
+    try:
+        handler.redirect_request(req_d, None, 302, "Found", {}, "http://evil.example/a")
+        raise AssertionError("expected NonRetryableFetchError on HTTPS->HTTP downgrade with Authorization")
+    except mod.NonRetryableFetchError:
+        pass
+
+    # 4. Unauthenticated HTTPS->HTTPS redirect succeeds cleanly
+    req_u = urllib.request.Request("https://huggingface.co/org/repo/resolve/rev/a")
+    red_u = handler.redirect_request(req_u, None, 302, "Found", {}, "https://cdn-lfs.hf.co/blobs/def")
+    assert red_u is not None
+
+    # 5. Unauthenticated HTTPS->HTTP downgrade, non-HTTP(S) schemes, missing host, userinfo, malformed IPv6, and invalid ports are blocked
+    for bad_target in (
+        "http://evil.example/a",
+        "ftp://evil.example/a",
+        "file:///etc/passwd",
+        "https:///missing-host",
+        "https://[invalid",
+        "https://attacker@huggingface.co/x",
+        "https://cdn-lfs.hf.co:99999/blobs/abc",
+        "https://cdn-lfs.hf.co:abc/blobs/abc",
+    ):
+        try:
+            handler.redirect_request(req_u, None, 302, "Found", {}, bad_target)
+            raise AssertionError(f"expected NonRetryableFetchError on redirect to {bad_target}")
+        except mod.NonRetryableFetchError:
+            pass
+
+    # 5b. Relative redirect resolves cleanly against origin URL and preserves Authorization on same origin
+    red_rel = handler.redirect_request(req_s, None, 302, "Found", {}, "/org/repo/resolve/rev/c")
+    assert red_rel is not None and red_rel.full_url == "https://huggingface.co/org/repo/resolve/rev/c", red_rel.full_url
+    assert any(k.lower() == "authorization" for k, _ in red_rel.header_items()), red_rel.header_items()
+
+    # 6. Base URL validation blocks file://, non-loopback http://, userinfo, and invalid ports; case-insensitive pinned repo
+    mod.validate_fetch_url("https://huggingface.co")
+    mod.validate_fetch_url("http://127.0.0.1:8080")
+    assert mod.is_pinned_target("qwen/qwen3.8-flash-next", "DE4B8E4D1234")
+    for bad_url in (
+        "file:///etc/passwd",
+        "ftp://example.com/a",
+        "http://example.com",
+        "http://evil.com@127.0.0.1:8080",
+        "https://user:pass@huggingface.co",
+        "https://huggingface.co:99999",
+    ):
+        try:
+            mod.validate_fetch_url(bad_url)
+            raise AssertionError(f"expected NonRetryableFetchError for {bad_url}")
+        except mod.NonRetryableFetchError:
+            pass
+
+    # 7. Shard path traversal and invalid Content-Range are rejected
+    for bad_shard in ("../secret", "/etc/passwd", "a\\b", "a?x=1", "a#frag", "a/./b", ""):
+        try:
+            mod.validate_shard_path(bad_shard)
+            raise AssertionError(f"expected NonRetryableFetchError for shard {bad_shard!r}")
+        except mod.NonRetryableFetchError:
+            pass
+    class _FakeResp:
+        def __init__(self, hdr):
+            self.headers = {"Content-Range": hdr} if hdr is not None else {}
+    mod.verify_content_range(_FakeResp("bytes 8-15/100"), 8, 16, "ok")
+    for bad_cr in (None, "bytes 0-7/100", "bytes 8-14/100", "items 8-15/100"):
+        try:
+            mod.verify_content_range(_FakeResp(bad_cr), 8, 16, "bad")
+            raise AssertionError(f"expected NonRetryableFetchError for Content-Range {bad_cr!r}")
+        except mod.NonRetryableFetchError:
+            pass
+
+
 if __name__ == "__main__":
+    test_safe_redirect_handler(Path(__file__).resolve().parent.parent / "scripts" / "vx_mtp_fetch.py")
     sys.exit(main())

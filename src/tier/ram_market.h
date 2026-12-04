@@ -22,9 +22,12 @@
 //    because in-flight GPU kernels may read their mapped device pointers. Free reserves are replenished between windows
 //    via make_free().
 // Threading: owned serially by the tier's window thread, with concurrent demand-miss allocation serialized under the tier mutex.
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -61,7 +64,7 @@ class UseModel {
   double alpha() const { return alpha_; }
   uint64_t ghost_hits_r() const { return gh_r_; }
   uint64_t ghost_hits_f() const { return gh_f_; }
-  uint32_t last_use_window(size_t item) const { return long_last_[item]; }
+  uint32_t last_use_window(size_t item) const { return item < long_last_.size() ? long_last_[item] : 0u; }
   size_t n_items() const { return long_.size(); }
 
  private:
@@ -84,9 +87,13 @@ class UseModel {
   std::vector<uint32_t> long_last_;
   std::unordered_map<int, Conv> conv_;
   double alpha_;
-  // ghosts: item -> label (1 = held up by recency, 2 = by frequency), FIFO of the order
-  std::unordered_map<size_t, uint8_t> ghost_;
-  std::deque<size_t> ghost_fifo_;
+  // ghosts: item -> {label (1 = recency, 2 = frequency), FIFO node iterator}
+  struct GhostEntry {
+    uint8_t label = 0;
+    std::list<size_t>::iterator it;
+  };
+  std::list<size_t> ghost_fifo_;
+  std::unordered_map<size_t, GhostEntry> ghost_;
   size_t ghost_cap_;
   uint64_t gh_r_ = 0, gh_f_ = 0;
 };
@@ -128,7 +135,7 @@ class RamMarket final : public mem::Market {
   // ---- tier protocol ---------------------------------------------------------------------------------------------
   bool bid_demand(size_t item, double value_us);        // free slot only; Reserved on success
   bool bid_keep(const mem::Bid& b, int keep_free);      // bid() that leaves at least keep_free slots of the class free
-  void set_value(size_t item, double value_us) { val_[item] = value_us; }
+  void set_value(size_t item, double value_us) { val_[item] = (std::isfinite(value_us) && value_us >= 0.0) ? value_us : 0.0; }
   double value(size_t item) const { return val_[item]; }
   double per_byte(size_t item) const;
   // between windows: make at least `want[c]` slots of every class free by evicting the cheapest unleased residents;
@@ -139,7 +146,7 @@ class RamMarket final : public mem::Market {
   };
   void make_free(const std::vector<int>& want, std::vector<size_t>* out,
                  const std::vector<uint8_t>* zero_core = nullptr, CoreZeroStats* core_stats = nullptr);
-  void set_hysteresis(double h) { hyst_ = h; }
+  void set_hysteresis(double h) { hyst_ = (std::isfinite(h) && h >= 0.0) ? std::min(h, 1e6) : 0.10; }
   // Admission guard (s3:tier_guard=N): a resident admitted within the last N windows is evicted by make_free()
   // only when no unguarded candidate remains, and is never evicted by bid_keep(), preventing newly fetched experts
   // with low single-touch history from thrashing out at the next window boundary.
@@ -154,7 +161,13 @@ class RamMarket final : public mem::Market {
   bool s3_fifo_on() const { return s3_fifo_on_; }
   const S3FifoPolicy& s3_fifo() const { return s3_fifo_; }
   void set_tick(uint32_t completed_windows) { tick_ = completed_windows, ticking_ = true; }
-  bool guarded(size_t item) const { return guard_ && admit_[item] && tick_ + 1 - admit_[item] <= guard_; }
+  void clear_guard_history() {
+    std::fill(admit_.begin(), admit_.end(), 0u);
+    std::fill(last_use_.begin(), last_use_.end(), 0u);
+  }
+  bool guarded(size_t item) const {
+    return guard_ && admit_[item] && tick_ + 1 >= admit_[item] && tick_ + 1 - admit_[item] <= guard_;
+  }
   bool recency_pinned(size_t item) const {
     return recency_pin_ && last_use_[item] && tick_ + 1 >= last_use_[item] && tick_ + 1 - last_use_[item] <= recency_pin_;
   }

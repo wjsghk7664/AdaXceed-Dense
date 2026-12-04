@@ -74,6 +74,7 @@
   };
   // GEMV over R rows in chunks of kGemvRows (sub-headers give each chunk its active rows); `sub` = d_sub or d_sub4
   void gemv(const std::vector<Seg>& segs, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
+    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
     const std::vector<Seg>* active_segs = &segs;
     std::vector<Seg> rem_segs;
     if (R >= gpu::Engine::Impl::pf_r_min_rows() && sub == d_sub && sc.diag_s1 == 0 && E && E->pf_r_gemm_on) {
@@ -144,7 +145,8 @@
       return env && *env && std::atoi(env) != 0;
     }();
     std::vector<Seg> t16_rem;
-    if (s2_gemv_t16_on && R == 16 && sub == d_sub && sc.diag_s1 == 0) {
+    const bool sm61_dp4a_active = E && E->cfg.card.cc_major == 6 && (dense::gemv2_sm61_dp4a_flag() != 0);
+    if (s2_gemv_t16_on && !sm61_dp4a_active && R == 16 && sub == d_sub && sc.diag_s1 == 0) {
       const auto& svec = *active_segs;
       size_t i = 0;
       bool any_t16 = false;
@@ -219,7 +221,7 @@
         if (allow_l1x && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && sc.diag_s1 == 0 &&
             dense::p15::l1x_try_launch(static_cast<int>(t), a, rows, st)) { ck(); continue; }
         if (E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-            dense::tc2x::tx_dispatch(static_cast<int>(t), a, rows, dense::EpStore{}, st)) continue;
+            dense::tc2x::tx_dispatch(static_cast<int>(t), a, rows, dense::EpStore{}, st)) { ck(); continue; }
         if (own) reinterpret_cast<gpu::Engine::Impl::GemvLaunch>(e->launcher)(static_cast<int>(t), a, rows, st);
         else launch_gemv(static_cast<int>(t), a, st);
       }
@@ -228,6 +230,7 @@
   // merge only the original main-QSA Q6 K/V gemv2 calls, preserving their per-segment shape and registry choice.
   // Every false path is launch-free and falls through to the original gemv() calls below.
   bool try_h7_q6_kv(const gpu::W& k, const gpu::W& v, int R) {
+    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
     if (!h7_q6_kv || (!floor_capture && !(attached_steps && vx_s7_opt_on())) ||
         ((attached_steps || pipeline) && !vx_s7_opt_on()) || attn_mtp || sc.diag_s1 != 0 ||
         R < 1 || R > 4 || D.H != 2560 || D.kv_heads * D.hd != 512 ||
@@ -260,12 +263,14 @@
   }
   // the dense track's GEMV with a fused epilogue (Engine::Impl::gemv with Fuse::Inject / Fuse::Combine) on S2's buffers
   void gemv_ep(const gpu::W& w, float* y, const float* x, int ldx, int R, bool combine, float* hyp = nullptr) {
+    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
     float* dst_hyp = hyp ? hyp : hyper;
     static const bool s2_gemv_t16_ep_on = [] {
       const char* env = std::getenv("VX_GEMV_T16");
       return env && *env && std::atoi(env) != 0;
     }();
-    if (s2_gemv_t16_ep_on && R == 16 && dense::gemv2_t16_supported(static_cast<int>(w.type), w.ncols)) {
+    const bool sm61_dp4a_active = E && E->cfg.card.cc_major == 6 && (dense::gemv2_sm61_dp4a_flag() != 0);
+    if (s2_gemv_t16_ep_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(static_cast<int>(w.type), w.ncols)) {
       GemvArgs a{};
       a.nseg = 1;
       a.ncols = w.ncols;
@@ -325,11 +330,12 @@
     if (w.exp_ff > 0) de.ff = w.exp_ff;
     // int8-activation (q8_1) experts where they serve and the registry allows them (hc3_expert: default mode only,
     // not the reproducible / exact modes; --disable hc3_expert/hc3)
-    const int layer = &w >= E->L.data() && &w < E->L.data() + E->L.size() ? static_cast<int>(&w - E->L.data()) : -1;
-    // NL3 gate / up (types 51-53): hc3's gulop_g3 only, on the hc3_expert grade (default mode; see launch_experts)
+    const int layer = &w >= E->L.data() && &w < E->L.data() + E->L.size() ? (E->lb + static_cast<int>(&w - E->L.data())) : -1;
+    // NL3/NL4 gate / up (types 51-54): hc3's gulop_g3/g4 only, on the hc3_expert grade (default mode; see launch_experts)
+    const bool nl3 = kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu));
     const int rb = std::min(R, kGemvRows);
     if (hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, rb) &&
-        E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2" &&
+        (nl3 || E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2") &&
         kern::hc3::serves(static_cast<int>(w.t_gu), de, C, layer)) {
       const auto* dn_e = E->need("expert_down", w.t_down, rb);
       const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
@@ -337,7 +343,7 @@
         E->hc3_active = true;
         if (E->cfg.sel.mode != kern::Mode::Exact) E->record_lossy("hc3-int8");
         kern::hc3::launch(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), d_hdr, cp, w.slab_gu, w.down_row, mixed, de, hbuf, dbuf, C,
-                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep);
+                          hc3_sc[cells ? 1 : 0], st, layer, all_vram, skip_prep, &s2_canon[cells ? 1 : 0]);
         ck();
         return;
       }
@@ -353,10 +359,10 @@
     }
     if (dense::expert_gate_up2_supported(static_cast<int>(w.t_gu), de, w.slab_gu) &&
         E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb)->impl == "dense2")
-      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st);
+      dense::launch_expert_gate_up2(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0]);
     else {
       (void)E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), rb);
-      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st);
+      launch_expert_gate_up(static_cast<int>(w.t_gu), d_hdr, cp, w.slab_gu, mixed, de, hbuf, C, st, &s2_canon[cells ? 1 : 0]);
     }
     ck();
     if (dense::expert_down2_supported(static_cast<int>(w.t_down), de, w.down_row) &&
@@ -429,7 +435,8 @@
   bool s2_hc_q8s_will_run(const gpu::HcW& h) const {
     if (!E || (E->tp_dense_active && E->tp_shard_hc)) return false;
     return h.down.hc_q8s && h.up.hc_q8s && h.norm &&
-           dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC);
+           dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC,
+                                        h.has_inject, static_cast<int>(h.inject.type), h.inject.ncols, h.inject.nrows);
   }
   bool s2_hc_tc_will_run(const gpu::HcW& h, int R) const {
     if (!E || (E->tp_dense_active && E->tp_shard_hc)) return false;
@@ -440,6 +447,8 @@
                                          static_cast<int>(it), h.has_inject, h.down.ncols, h.down.nrows, D.H, D.HC, R);
   }
   void hc_mix(const gpu::HcW& h, int R, float* hyp, int sync_base = -1) {
+    if (h.down.nrows > t320_stride)
+      fail("spec: HC down rows {} exceeds t320 capacity {}", h.down.nrows, t320_stride);
     const bool pre_normed = s2_hc_prenormed;
     s2_hc_prenormed = false;
     if (s2_hc_q8s_will_run(h)) {
@@ -871,7 +880,7 @@
            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
           E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
-          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, l, true)) {
+          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
         kern::hc3::launch_fused_route_prep_ep4(
             R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, 128,
             chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st);
@@ -1001,7 +1010,7 @@
     if (s3 && !attached_steps) s3->window_end(st);  // joins the side stream, the window's report
     VX_CK(cudaMemcpyAsync(h_out, d_out, sizeof(int32_t) * R, cudaMemcpyDeviceToHost, st));
     VX_CK(cudaMemcpyAsync(h_pruned, d_pruned, sizeof(int32_t) * R, cudaMemcpyDeviceToHost, st));
-    if (async_stats_d2h_on() && !attached_steps && E && E->L.size() <= 64) {
+    if (async_stats_d2h_on() && !attached_steps && E && E->L.size() <= static_cast<size_t>(stats_layer_cap)) {
       if (s3 && s3_stats && h_s3_stats && !s3->all_vram_static())
         VX_CK(cudaMemcpyAsync(h_s3_stats, s3_stats, 4 * E->L.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost, st));
       else if (!s3 && pstats && h_pstats)
@@ -1055,7 +1064,7 @@
   // kernels on the same cells: bits unchanged.
   void moe_s3(int l, const gpu::LayerW& w, int R, int C) {
     offload::DeviceView v = s3_view();
-    if (E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // the fused HC mix writes no mw (S3's mean gates read it)
+    if (s2_hc_q8s_will_run(w.hc_ffn) || E->hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // fused/Q8S HC mix writes no mw (S3's mean gates read it)
     cudaEvent_t sh_done = nullptr;
     bool down_done = false;
     // s3:shared_at: where the shared gate/up + silu (+ down) forks onto sh_st - 0 the MoE step start
@@ -1187,7 +1196,8 @@
     }
     const bool fork = qsa_fork_on(R);
     const bool shrt = cap_short && !((sc.diag_s1 & 4) && slots == E->d_slots);
-    const bool lng = (cap_long || sd::vx_qsa_lsa_mode() > 0) && R >= 2 && pools.window_blocks <= 0 && !((sc.diag_s1 & 4) && slots == E->d_slots);
+    const bool lsa_allowed = E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
+    const bool lng = (cap_long || (lsa_allowed && sd::vx_qsa_lsa_mode() > 0)) && R >= 2 && pools.window_blocks <= 0 && !((sc.diag_s1 & 4) && slots == E->d_slots);
     auto kvi = [&] {
       if (!try_h7_q6_kv(k, v, R)) {
         if (kv_fuse) gemv({{&k, kb, ad.kv_heads * ad.hd, EPI_NONE}, {&v, vb, ad.kv_heads * ad.hd, EPI_NONE}}, mixed, ad.H, R, d_sub);
@@ -1246,7 +1256,7 @@
     }
     if (!shrt) {
     if (lng)
-      sd::tree_qsa_scores_long_launch(R, nreq_grid(), d_thdr, d_treq, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql, iq_out, ad, scores, s, st);
+      sd::tree_qsa_scores_long_launch(R, nreq_grid(), d_thdr, d_treq, d_hdr, d_rows, slots, d_trow, d_anc, pools, ql, iq_out, ad, scores, s, st, attn_mtp, lsa_allowed, &lsa_state);
     else if (const int gx = (ad.max_blocks + 7) / 8, cap = kern::qsa_score_cap(R); ad.ix_heads == 4 && gx > cap)
       sd::tree_qsa_scores_fast_kernel<1><<<dim3(cap, R), 256, 0, st>>>(d_hdr, d_rows, slots, d_trow, d_anc, pools, ql, iq_out, ad, scores, s);
     else
@@ -1434,9 +1444,9 @@
     if (m_exp_ff > 0) dm.ff = m_exp_ff;
     if (!mtp_s1 && (m_gu_e && m_gu_e->impl == "dense2") &&
         dense::expert_gate_up2_supported(static_cast<int>(m_t_gu), dm, m_slab_gu))
-      dense::launch_expert_gate_up2(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st);
+      dense::launch_expert_gate_up2(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st, &s2_canon[0]);
     else
-      launch_expert_gate_up(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st);
+      launch_expert_gate_up(static_cast<int>(m_t_gu), d_hdr, cell_ptr, m_slab_gu, mixed, dm, hbuf, C, st, &s2_canon[0]);
     if (!mtp_s1 && (m_dn_e && m_dn_e->impl == "dense2") &&
         dense::expert_down2_supported(static_cast<int>(m_t_down), dm, m_down_row))
       dense::launch_expert_down2(static_cast<int>(m_t_down), d_hdr, cell_ptr, m_slab_gu, m_down_row, hbuf, dm, dbuf, C, st);
@@ -1533,6 +1543,12 @@
         sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab); ck();
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head_full_rows, D.vocab, logits); ck();
       }
+    } else if (m_tp_active && non_terminal_stage) {
+      // Non-terminal TP rank with unsharded MTP head: terminal rank computes the head locally and
+      // alloc_activations() only reserved a 1-float dummy `logits` buffer here, so never write into `logits`.
+      if (hide_store) VX_CK(cudaStreamWaitEvent(st, ev_mm1, 0));
+      if (miss_skip) VX_CK(cudaStreamWaitEvent(st, ev_mp1, 0));
+      return;
     } else if (m_vocab_logits) {
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
       if (!m_tf.idx || !mtp_lazy_scatter_on()) {
@@ -1541,11 +1557,6 @@
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head.nrows, D.vocab, logits); ck();
       }
     } else gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-    if (m_tp_active && non_terminal_stage) {
-      if (hide_store) VX_CK(cudaStreamWaitEvent(st, ev_mm1, 0));
-      if (miss_skip) VX_CK(cudaStreamWaitEvent(st, ev_mp1, 0));
-      return;
-    }
     const int K = std::max(1, sc.draft_topk);
     int32_t* tk_tok = h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok;  // mapped pinned memory, read after the pass's sync
     float* tk_p = h_topk_p_dev ? h_topk_p_dev : d_topk_p;
@@ -1570,16 +1581,75 @@
   }
 
   void capture() {
-    sd::qsa_lsa_init_device();
+    if (!s2_canon[0].buf && E) {
+      const int C_s2 = max_rows_all * D.n_used;
+      int64_t max_lane_slab = 0;
+      bool need_lane_canon = false;
+      for (size_t l = 0; l < E->L.size(); ++l) {
+        const auto& lw = E->L[l];
+        if (kern::lane::is_lane(static_cast<int>(lw.t_gu))) {
+          max_lane_slab = std::max(max_lane_slab, lw.slab_gu);
+          const int bt = kern::lane::base(static_cast<int>(lw.t_gu));
+          Dims de = D;
+          if (lw.exp_ff > 0) de.ff = lw.exp_ff;
+          bool use_gu4_all = dense::g_expert_gu4 && dense::expert4_gate_up_supported(bt, de.H, lw.slab_gu, de.ff);
+          if (use_gu4_all) {
+            for (int R_b : buckets) {
+              const int rb = std::min(R_b, kGemvRows);
+              const kern::Entry* ge = E->reg.find("expert_gate_up", static_cast<uint32_t>(bt), rb, E->cfg.card, E->cfg.sel);
+              if (!ge || ge->impl != "dense2") {
+                use_gu4_all = false;
+                break;
+              }
+            }
+          }
+          if (!use_gu4_all) need_lane_canon = true;
+        }
+      }
+      if (mtp && kern::lane::is_lane(static_cast<int>(m_t_gu))) {
+        max_lane_slab = std::max(max_lane_slab, m_slab_gu);
+        need_lane_canon = true;
+      }
+      if (need_lane_canon && max_lane_slab > 0 && C_s2 > 0) {
+        for (auto& cb : s2_canon) {
+          cb.buf = dalloc<uint8_t>(static_cast<size_t>(C_s2) * 2 * static_cast<size_t>(max_lane_slab));
+          cb.cells = dalloc<uint64_t>(static_cast<size_t>(C_s2));
+          cb.max_cells = C_s2;
+          cb.max_slab = max_lane_slab;
+        }
+      }
+    }
+    if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      lsa_state.init();
+    }
     if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance && mtp) {
+      const std::array<const gpu::W*, 14> m_weights = {&m_fc_e, &m_fc_h, &m_q, &m_k, &m_v, &m_o, &m_ixq, &m_ixk,
+                                                        &m_router, &m_shg, &m_gate_sh, &m_up_sh, &m_down_sh, &m_head};
       uint32_t m_mask = 0;
-      for (const gpu::W* w : {&m_fc_e, &m_fc_h, &m_q, &m_k, &m_v, &m_o, &m_ixq, &m_ixk,
-                              &m_router, &m_shg, &m_gate_sh, &m_up_sh, &m_down_sh, &m_head}) {
+      for (const gpu::W* w : m_weights) {
         if (!w->d) continue;
         const int fi = dense::tc2_fmt_idx(static_cast<int>(w->type));
         if (fi >= 0) m_mask |= (1u << static_cast<unsigned>(fi));
       }
-      if (m_mask) dense::tc2_maybe_autotune(st, &E->reg, &E->cfg.card, m_mask);
+      if (m_mask) {
+        dense::tc2_maybe_autotune(st, &E->reg, &E->cfg.card, m_mask);
+        for (const gpu::W* w : m_weights) {
+          if (!w->d || dense::tc2_fmt_idx(static_cast<int>(w->type)) < 0) continue;
+          for (int b : {2, 4, 8}) {
+            GemvArgs a{};
+            a.ncols = w->ncols;
+            a.total_rows = w->nrows;
+            a.rows = b;
+            a.nseg = 1;
+            a.seg[0].rows = w->nrows;
+            a.seg[0].row_bytes = w->row_bytes;
+            if (const kern::Entry* e = E->pick("gemv", w->type, b); e && e->impl == dense::kTc2Impl)
+              dense::prepare_tc2_dispatch<dense::EpStore>(static_cast<int>(w->type), a, b, st);
+            if (const kern::Entry* e = E->pick("gemv_inject", w->type, b); e && e->impl == dense::kTc2Impl)
+              dense::prepare_tc2_dispatch<dense::EpInject>(static_cast<int>(w->type), a, b, st);
+          }
+        }
+      }
     }
     if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
       if (dense::tc2x::tx_on() || dense::tc2x::l2_txq_on()) dense::tc2x::tx_init_device();

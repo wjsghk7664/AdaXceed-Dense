@@ -22,11 +22,13 @@
 //   - Partition: `Small (S)` = 10%, `Main (M)` = 90%, `Ghost (G)` = 90% (IDs only).
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <vector>
 
 namespace vx::offload {
@@ -70,7 +72,7 @@ class S3FifoPolicy {
 
   void init(size_t n_items, const std::vector<size_t>& class_capacities, double small_ratio = 0.10) {
     n_items_ = n_items;
-    small_ratio_ = std::clamp(small_ratio, 0.05, 0.25);
+    small_ratio_ = std::isfinite(small_ratio) ? std::clamp(small_ratio, 0.05, 0.25) : 0.10;
     tag_.assign(n_items, kOut);
     freq_.assign(n_items, 0);
     class_of_.assign(n_items, 0);
@@ -264,19 +266,19 @@ class S3FifoPolicy {
 
   // Adapter for `RamMarket::make_free` price-based victim selection.
   double effective_price(size_t item, double base_price) const noexcept {
+    if (!std::isfinite(base_price) || base_price < 0.0) return 0.0;
     if (item >= n_items_) return base_price;
     const QueueTag t = tag_[item];
     const uint8_t f = freq_[item];
+    double out = base_price;
     if (t == kSmall && f == 0) {
-      return base_price * 1e-6;
+      out = base_price * 1e-6;
+    } else if (t == kSmall && f > 0) {
+      out = 1e-3 + base_price * (1.0 + 0.5 * f);
+    } else if (t == kMain) {
+      out = 2e-3 * (1.0 + 0.5 * f) + base_price * (2.0 + 1.5 * f);
     }
-    if (t == kSmall && f > 0) {
-      return 1e-3 + base_price * (1.0 + 0.5 * f);
-    }
-    if (t == kMain) {
-      return 2e-3 * (1.0 + 0.5 * f) + base_price * (2.0 + 1.5 * f);
-    }
-    return base_price;
+    return std::isfinite(out) ? out : std::numeric_limits<double>::max();
   }
 
   QueueTag tag(size_t item) const noexcept {

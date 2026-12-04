@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -350,15 +351,15 @@ class ExpertTier {
   // uses and placed as background bids by value
   void prefill_routing(int layer, const uint32_t* counts, int conv);
   // when the cold start's RAM fill is done (every background read landed), seconds since start(); < 0 while filling
-  double warm_done_s() const { return warm_done_s_; }
+  double warm_done_s() const { std::lock_guard<std::mutex> g(mu_); return warm_done_s_; }
   void set_window_running(bool on) { running_.store(on, std::memory_order_release); }
 
   // ---- prices ------------------------------------------------------------------------------------------------------
   double ssd_gbs() const;                        // measured sustained service rate
   double ssd_us(int layer) const;                // one expert of the layer from the SSD
-  double exposure() const { return exposure_; }  // share of SSD read time the gate waited (critical path)
-  double p_use(size_t item) const { return use_.p_use(item); }
-  double rent() const { return mk_->rent(); }
+  double exposure() const { std::lock_guard<std::mutex> g(mu_); return exposure_; }  // share of SSD read time the gate waited (critical path)
+  double p_use(size_t item) const { std::lock_guard<std::mutex> g(mu_); return use_.p_use(item); }
+  double rent() const { std::lock_guard<std::mutex> g(mu_); return mk_->rent(); }
   UseModel& use_model() { return use_; }
   const RamMarket& market() const { return *mk_; }
   TierStats stats() const;
@@ -455,6 +456,8 @@ class ExpertTier {
   uint8_t* l2_slot_host(int cls, int slot) const;
   void l2_drop(size_t item);
   void l2_put(size_t item, const uint8_t* src);
+  double ssd_gbs_unlocked() const;
+  double ssd_us_unlocked(int layer) const;
   double value_of(size_t item, bool vram, double leave) const;
   bool pump_unlocked(std::unique_lock<std::mutex>& lk, bool wait);  // feed + poll + parallel unlocked xform + finalize
 
@@ -592,6 +595,7 @@ class ExpertTier {
   int xform_active_ = 0;
   bool xform_busy_ = false;
   bool xform_stop_ = false;
+  std::exception_ptr xform_err_;
 };
 
 }  // namespace vx::tier

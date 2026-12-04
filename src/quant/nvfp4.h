@@ -126,7 +126,7 @@ VX_NVFP_HD float ue8m0_to_f32(uint8_t e) {
 
 // Unsigned UE4M3 half-scale (upstream ggml GGML_TYPE_NVFP4 id 40: 4 exp bits bias 7, 3 mantissa bits, * 0.5 for kMxfp4Val2)
 VX_NVFP_HD float ue4m3_to_f32_half(uint8_t x) {
-  if (x == 0u || x == 0x7fu) return 0.0f;
+  if ((x & 0x7fu) == 0u || (x & 0x7fu) == 0x7fu) return 0.0f;
   const int exp = (x >> 3) & 0x0f;
   const int man = x & 0x07;
   if (exp == 0) return static_cast<float>(man) * u32_as_f32((127u - 10u) << 23);

@@ -1,6 +1,7 @@
 #pragma once
 // CPU-only P3 table validation/remapping. The input uses model-global layers; each output uses stage-local layers.
 // Validate the entire table and partition before probing/loading a GPU, including rows outside a given stage.
+#include <cstddef>
 #include <sstream>
 #include <string>
 #include <utility>

@@ -92,6 +92,7 @@ void rope(float* x, int rot, int pos, const std::vector<float>& inv_freq) {
 }
 
 int64_t py_mod(int64_t a, int64_t m) {
+  if (m <= 0) fail("ref: invalid modulo divisor {}", m);
   const int64_t r = a % m;
   return r < 0 ? r + m : r;
 }
@@ -122,6 +123,10 @@ struct RefModel::Impl {
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
     if (!rb) fail("ref: {} rows are not whole blocks", name);
     m.row_bytes = *rb;
+    if (quant::dequant_l4_supported(m.type)) {
+      if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
+        fail("ref: lane-laid tensor {} requires ne0 == 2560 and rows % 4 == 0 (got ne0={}, rows={})", name, m.ne0, m.rows);
+    }
     return m;
   }
   std::vector<float> vec(const std::string& name) const {  // a small tensor fully dequantized
@@ -133,7 +138,7 @@ struct RefModel::Impl {
   std::string blk(int l, const char* role) const { return "blk." + std::to_string(l) + "." + role; }
 
   static void deq_mat_row(const Mat& w, int64_t r, float* dst, int64_t ne0) {
-    if (quant::dequant_l4_supported(w.type)) quant::dequant_row_l4(w.type, w.data, r, dst, ne0);
+    if (quant::dequant_l4_supported(w.type)) quant::dequant_row_l4(w.type, w.data, r, dst, ne0, w.rows);
     else quant::dequant_row(w.type, w.data + static_cast<uint64_t>(r) * w.row_bytes, dst, ne0);
   }
 
@@ -250,6 +255,10 @@ struct RefModel::Impl {
     const auto rb = ggml_tensor_bytes(t->type, static_cast<uint64_t>(m.ne0));
     if (!rb) fail("ref: {} rows are not whole blocks", name);
     m.row_bytes = *rb;
+    if (quant::dequant_l4_supported(m.type)) {
+      if (m.ne0 != 2560 || (m.rows % 4) != 0 || (t->shape.size() >= 2 && (t->shape[1] % 4) != 0))
+        fail("ref: lane-laid tensor {} requires ne0 == 2560 and rows % 4 == 0 (got ne0={}, rows={})", name, m.ne0, m.rows);
+    }
     return m;
   }
   Mat hc_mat(const std::string& name) const {  // Q1: the HC projection from --hc-from (same shape required)
@@ -396,8 +405,28 @@ struct RefModel::Impl {
       ple_dim = hp.ple_dim;
       if (const auto* v = mf.kv(a + "conv_kernel")) ple_kernel = static_cast<int>(v->as_int());
       if (const auto* v = mf.kv(a + "eos_token_id")) eos = v->as_int();
-      if (static_cast<int>(ple_offsets.size()) != (ple_ngram - 1) * ple_heads_per)
-        fail("ref: PLE head tables have {} entries, expected {}", ple_offsets.size(), (ple_ngram - 1) * ple_heads_per);
+      if (ple_ngram < 2 || ple_heads_per <= 0 || ple_dim <= 0 || ple_kernel <= 0)
+        fail("ref: invalid PLE parameters (ngram={}, heads_per={}, dim={}, kernel={})", ple_ngram, ple_heads_per, ple_dim,
+             ple_kernel);
+      const int n_ple_heads = (ple_ngram - 1) * ple_heads_per;
+      if (static_cast<int>(ple_mult.size()) < ple_ngram)
+        fail("ref: PLE layer_multipliers has {} entries, need >= {}", ple_mult.size(), ple_ngram);
+      if (static_cast<int>(ple_offsets.size()) != n_ple_heads || static_cast<int>(ple_sizes.size()) != n_ple_heads)
+        fail("ref: PLE head tables have offsets={}, sizes={}, expected {}", ple_offsets.size(), ple_sizes.size(), n_ple_heads);
+      if (ple_table.ne0 != ple_dim)
+        fail("ref: PLE table ne0 {} != ple_dim {}", ple_table.ne0, ple_dim);
+      for (int h = 0; h < n_ple_heads; ++h) {
+        if (ple_sizes[h] <= 0 || ple_offsets[h] < 0 || ple_sizes[h] > ple_table.rows ||
+            ple_offsets[h] > ple_table.rows - ple_sizes[h])
+          fail("ref: PLE head {} range [{}, +{}) exceeds table rows {}", h, ple_offsets[h], ple_sizes[h], ple_table.rows);
+      }
+      const int64_t ple_emb_dim = static_cast<int64_t>(n_ple_heads) * ple_dim;
+      if (ple_key.ne0 != ple_emb_dim || ple_key.rows != HCH)
+        fail("ref: ple_key shape ({}, {}) != ({}, {})", ple_key.rows, ple_key.ne0, HCH, ple_emb_dim);
+      if (ple_value.ne0 != ple_emb_dim || ple_value.rows != H)
+        fail("ref: ple_value shape ({}, {}) != ({}, {})", ple_value.rows, ple_value.ne0, H, ple_emb_dim);
+      if (ple_conv_w.size() != static_cast<size_t>(HCH) * static_cast<size_t>(ple_kernel))
+        fail("ref: ple_conv1d size {} != {}", ple_conv_w.size(), static_cast<size_t>(HCH) * static_cast<size_t>(ple_kernel));
     }
     reset();
   }
@@ -465,9 +494,11 @@ struct RefModel::Impl {
       s += L.conv_w[ch * conv_k + conv_k - 1] * qkv[ch];
       c[ch] = silu(s);
     }
-    for (int k = 0; k + 1 < conv_k - 1; ++k)
-      std::memcpy(&L.conv_state[k * conv_dim], &L.conv_state[(k + 1) * conv_dim], sizeof(float) * conv_dim);
-    std::memcpy(&L.conv_state[(conv_k - 2) * conv_dim], qkv.data(), sizeof(float) * conv_dim);
+    if (conv_k > 1) {
+      for (int k = 0; k + 1 < conv_k - 1; ++k)
+        std::memcpy(&L.conv_state[k * conv_dim], &L.conv_state[(k + 1) * conv_dim], sizeof(float) * conv_dim);
+      std::memcpy(&L.conv_state[(conv_k - 2) * conv_dim], qkv.data(), sizeof(float) * conv_dim);
+    }
 
     const int qoff = 0, koff = k_heads * kd, voff = 2 * k_heads * kd;
     std::vector<float> qn(static_cast<size_t>(k_heads) * kd), kn(static_cast<size_t>(k_heads) * kd);
@@ -712,8 +743,11 @@ struct RefModel::Impl {
       }
       hyper[c] += gv[c] + silu(s);
     }
-    std::memmove(ple_conv_hist.data(), ple_conv_hist.data() + HCH, sizeof(float) * static_cast<size_t>(span - 1) * HCH);
-    std::memcpy(ple_conv_hist.data() + static_cast<size_t>(span - 1) * HCH, gvn.data(), sizeof(float) * HCH);
+    if (span > 0) {
+      if (span > 1)
+        std::memmove(ple_conv_hist.data(), ple_conv_hist.data() + HCH, sizeof(float) * static_cast<size_t>(span - 1) * HCH);
+      std::memcpy(ple_conv_hist.data() + static_cast<size_t>(span - 1) * HCH, gvn.data(), sizeof(float) * HCH);
+    }
   }
 
   // ---- offload-sim probes ----------------------------------------------------------------------
@@ -771,10 +805,11 @@ struct RefModel::Impl {
     for (auto& e : p) e /= sum;
     std::vector<int> idx(E);
     std::iota(idx.begin(), idx.end(), 0);
-    std::partial_sort(idx.begin(), idx.begin() + K + 1, idx.end(), [&](int a, int b) { return p[a] > p[b]; });
-    std::vector<std::vector<float>> d(K + 1, std::vector<float>(H));  // ranks 0..K
+    const int K_ext = std::min(E, K + 1);
+    std::partial_sort(idx.begin(), idx.begin() + K_ext, idx.end(), [&](int a, int b) { return p[a] > p[b]; });
+    std::vector<std::vector<float>> d(K_ext, std::vector<float>(H));  // ranks 0..K_ext-1
     std::vector<float> g(F), u(F), h(F);
-    for (int k = 0; k <= K; ++k) {
+    for (int k = 0; k < K_ext; ++k) {
       const int e = idx[k];
       matvec(L.gate_exps, x.data(), g.data(), static_cast<int64_t>(e) * F, F);
       matvec(L.up_exps, x.data(), u.data(), static_cast<int64_t>(e) * F, F);
@@ -798,17 +833,20 @@ struct RefModel::Impl {
       std::vector<int> set;  // ranks kept, in moe()'s summation order
       for (int k = 0; k < K; ++k)
         if (!((kind == 1 || kind == 2) && k == 0) && !((kind == 3 || kind == 4) && k == K - 1) && kind != 5) set.push_back(k);
-      if (kind == 1 || kind == 3) set.push_back(K);
+      const bool has_swap_in = (kind == 1 || kind == 3) && K < K_ext;
+      if (has_swap_in) set.push_back(K);
       double denom = 0;
       for (int k : set) denom += p[idx[k]];
       std::vector<float> ya(H, 0.f);
-      for (int k : set) {
-        const float w = static_cast<float>(p[idx[k]] / denom);
-        for (int i = 0; i < H; ++i) ya[i] += w * d[k][i];
+      if (denom > 0.0) {
+        for (int k : set) {
+          const float w = static_cast<float>(p[idx[k]] / denom);
+          for (int i = 0; i < H; ++i) ya[i] += w * d[k][i];
+        }
       }
       for (int i = 0; i < H; ++i) ya[i] += sg * ds[i];
       CausalRecord r;
-      r.pos = pos, r.layer = l, r.kind = kind, r.swapped_in = (kind == 1 || kind == 3) ? idx[K] : -1;
+      r.pos = pos, r.layer = l, r.kind = kind, r.swapped_in = has_swap_in ? idx[K] : -1;
       double dd = 0;
       for (int i = 0; i < H; ++i) dd += static_cast<double>(ya[i] - y[i]) * (ya[i] - y[i]);
       r.rel_dy = static_cast<float>(ny > 0 ? std::sqrt(dd / ny) : 0.0);
@@ -852,6 +890,8 @@ struct RefModel::Impl {
   }
 
   void forward(int32_t token, int pos, std::vector<double>& norms, std::vector<std::vector<int>>& experts) {
+    if (token < 0 || static_cast<int64_t>(token) >= tok_embd.rows)
+      fail("ref: token id {} out of range [0, {})", token, tok_embd.rows);
     history.push_back(token);
     std::vector<float> x(H);
     quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(token) * tok_embd.row_bytes, x.data(), H);
@@ -961,9 +1001,11 @@ struct RefModel::Impl {
       s += L.conv_w[ch * conv_k + conv_k - 1] * qkv[ch];
       c[ch] = silu(s);
     }
-    for (int k = 0; k + 1 < conv_k - 1; ++k)
-      std::memcpy(&L.conv_state[k * conv_dim], &L.conv_state[(k + 1) * conv_dim], sizeof(float) * conv_dim);
-    std::memcpy(&L.conv_state[(conv_k - 2) * conv_dim], qkv, sizeof(float) * conv_dim);
+    if (conv_k > 1) {
+      for (int k = 0; k + 1 < conv_k - 1; ++k)
+        std::memcpy(&L.conv_state[k * conv_dim], &L.conv_state[(k + 1) * conv_dim], sizeof(float) * conv_dim);
+      std::memcpy(&L.conv_state[(conv_k - 2) * conv_dim], qkv, sizeof(float) * conv_dim);
+    }
 
     const int qoff = 0, koff = k_heads * kd, voff = 2 * k_heads * kd;
     std::vector<float> qn(static_cast<size_t>(k_heads) * kd), kn(static_cast<size_t>(k_heads) * kd);
@@ -1219,6 +1261,8 @@ struct RefModel::Impl {
   void forward_chunk(const int32_t* tok, int N, int pos0) {
     std::vector<float> hyper(static_cast<size_t>(N) * HCH), x(H);
     for (int t = 0; t < N; ++t) {
+      if (tok[t] < 0 || static_cast<int64_t>(tok[t]) >= tok_embd.rows)
+        fail("ref: token id {} out of range [0, {})", tok[t], tok_embd.rows);
       quant::dequant_row(tok_embd.type, tok_embd.data + static_cast<uint64_t>(tok[t]) * tok_embd.row_bytes, x.data(), H);
       for (int s = 0; s < HC; ++s) std::memcpy(&hyper[static_cast<size_t>(t) * HCH + s * H], x.data(), sizeof(float) * H);
     }

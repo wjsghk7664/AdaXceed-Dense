@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -69,7 +70,7 @@ struct TpEpView {
   float* terminal_logits_s2 = nullptr;      // terminal rank S2 logits [rows_cap * vocab] (P2P)
   float* terminal_logits_mtp = nullptr;     // terminal rank S2 MTP compact logits [rows_cap * mtp_vocab] (P2P)
   float* terminal_logits_hbox = nullptr;    // host-mailbox logits [2][rows_cap * vocab] (host fallback)
-  uint64_t* terminal_logits_flag = nullptr; // terminal rank flags [2][world][kFlagStride64]
+  uint64_t* terminal_logits_flag = nullptr; // terminal rank flags [6][world][kFlagStride64] (2 epochs x {main argmax, logits, MTP top1})
   uint4* terminal_top1 = nullptr;           // terminal rank tiny [4][world][kTop1RowsCap] (16 KB P2P) for dist argmax & MTP top1
   float* tp_red_data = nullptr;             // shared host-L3 reduced output [kTpPushSlots][rows_cap * H]
   uint64_t* tp_red_flag = nullptr;          // shared host-L3 done flags [kTpPushSlots][kFlagStride64]
@@ -227,7 +228,7 @@ __device__ __forceinline__ uint64_t tp_push_seq(uint32_t epoch, int sync_id) {
   return (static_cast<uint64_t>(epoch) << 12) | static_cast<uint64_t>(sync_id + 1);
 }
 __device__ __forceinline__ uint64_t tp_red_pkt(uint32_t epoch, int sync_id, uint32_t n4, uint32_t fmode) {
-  return (tp_push_seq(epoch, sync_id) << 21) | (static_cast<uint64_t>(fmode & 3u) << 19) | (static_cast<uint64_t>(n4) & 0x7FFFFull);
+  return (tp_push_seq(epoch, sync_id) << 23) | (static_cast<uint64_t>(fmode & 3u) << 21) | (static_cast<uint64_t>(n4) & 0x1FFFFFull);
 }
 // 1-CTA zero-atomic GPU -> Host L3 CPU reducer -> GPU barrier (only 1 write + 1 poll per GPU!)
 __device__ __forceinline__ int tp_push_cpu_signal_and_wait(const TpEpView* tv, int slot, uint64_t pkt,
@@ -517,17 +518,32 @@ __global__ void __launch_bounds__(256) tp_push_allreduce_hc_mix_kernel(
       }
     }
   }
-  if (tp_push_signal_and_wait(tv, slot, seq, ctr, seen, st)) return;
+  const bool h_f16 = (tv->host & 2u) != 0u;
+  const bool h_f16_out_f32 = (tv->host & 8u) != 0u;
+  const bool use_cpu = (tv->host & 4u) != 0u && tv->tp_red_data != nullptr;
+  if (use_cpu) {
+    const uint32_t fmode = h_f16 ? (h_f16_out_f32 ? 2u : 1u) : 0u;
+    const uint64_t pkt = tp_red_pkt(hdr->epoch, sync_id, static_cast<uint32_t>(n4), fmode);
+    if (tp_push_cpu_signal_and_wait(tv, slot, pkt, ctr, seen, st)) return;
+  } else {
+    if (tp_push_signal_and_wait(tv, slot, seq, ctr, seen, st)) return;
+  }
   const float inv_hc = 1.f / static_cast<float>(d.HC);
   float4* out4 = reinterpret_cast<float4*>(mixed);
-  const bool h_f16 = (tv->host & 2u) != 0u;
+  const float4* red_base = use_cpu ? (reinterpret_cast<const float4*>(tv->tp_red_data) + static_cast<size_t>(slot) * stride4) : nullptr;
+  const bool red_out_f16 = h_f16 && !h_f16_out_f32;
   for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n4;
        idx += static_cast<size_t>(gridDim.x) * blockDim.x) {
-    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (int p = 0; p < world; ++p) {
-      const float4 v = h_f16 ? s7_ld_cv_h4(reinterpret_cast<const uint2*>(my_base + static_cast<size_t>(p) * stride4) + idx)
-                             : ((p == rank) ? my_self[idx] : s7_ld_cv4(my_base + static_cast<size_t>(p) * stride4 + idx));
-      acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+    float4 acc;
+    if (use_cpu) {
+      acc = red_out_f16 ? s7_ld_cv_h4(reinterpret_cast<const uint2*>(red_base) + idx) : s7_ld_cv4(red_base + idx);
+    } else {
+      acc = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (int p = 0; p < world; ++p) {
+        const float4 v = h_f16 ? s7_ld_cv_h4(reinterpret_cast<const uint2*>(my_base + static_cast<size_t>(p) * stride4) + idx)
+                               : ((p == rank) ? my_self[idx] : s7_ld_cv4(my_base + static_cast<size_t>(p) * stride4 + idx));
+        acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+      }
     }
     acc.x *= inv_hc; acc.y *= inv_hc; acc.z *= inv_hc; acc.w *= inv_hc;
     out4[idx] = acc;
@@ -1604,10 +1620,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_ss4_kernel(
     if (rank != 3) s7_st_u2_vol(tv->peer_ll8[3] + off_s, pkt);
   }
   const uint2* my_base = tv->peer_ll8[rank] + static_cast<size_t>(slot) * 4 * stride + idx;
-  float acc = val;
+  float acc = 0.f;
   unsigned long long t_end = 0ull;
+  bool timed_out = false;
 #pragma unroll
-  for (int p = 0; p < 4; ++p) if (p != rank) {
+  for (int p = 0; p < 4; ++p) {
+    if (p == rank) {
+      acc += val;
+      continue;
+    }
     const uint2* mp = my_base + static_cast<size_t>(p) * stride;
     uint2 rv;
     uint32_t spins = 0;
@@ -1615,11 +1636,13 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_inject_ss4_kernel(
       if (is_host) __nanosleep(256);
       if ((++spins & 16383u) == 0u) {
         if (!t_end) t_end = s7_gtime() + kWaitNs;
-        else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
+        else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
       }
     }
+    if (timed_out) break;
     acc += __uint_as_float(rv.x);
   }
+  if (__syncthreads_or(timed_out)) return;
   __shared__ float ws[4][8];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
@@ -1678,10 +1701,15 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_ss4_kernel(
     if (rank != 3) s7_st_u2_vol(tv->peer_ll8[3] + off_s, pkt);
   }
   const uint2* my_base = tv->peer_ll8[rank] + static_cast<size_t>(slot) * 4 * stride + idx;
-  float acc = part;
+  float acc = 0.f;
   unsigned long long t_end = 0ull;
+  bool timed_out = false;
 #pragma unroll
-  for (int p = 0; p < 4; ++p) if (p != rank) {
+  for (int p = 0; p < 4; ++p) {
+    if (p == rank) {
+      acc += part;
+      continue;
+    }
     const uint2* mp = my_base + static_cast<size_t>(p) * stride;
     uint2 rv;
     uint32_t spins = 0;
@@ -1689,11 +1717,13 @@ __global__ void __launch_bounds__(256) tp_ll8_allreduce_moe_inject_ss4_kernel(
       if (is_host) __nanosleep(256);
       if ((++spins & 16383u) == 0u) {
         if (!t_end) t_end = s7_gtime() + kWaitNs;
-        else if (s7_gtime() > t_end) { st[5] = 1ull; return; }
+        else if (s7_gtime() > t_end) { st[5] = 1ull; timed_out = true; break; }
       }
     }
+    if (timed_out) break;
     acc += __uint_as_float(rv.x);
   }
+  if (__syncthreads_or(timed_out)) return;
   if (!sh_sharded) acc = fmaf(sg[r], shared[idx], acc);
   __shared__ float ws[4][8];
 #pragma unroll
@@ -1762,9 +1792,12 @@ __global__ void __launch_bounds__(256, 4) tp_ll8_allreduce_inject_hcnorm_kernel(
 
   auto poll_upd = [&](int i4, float& ss) -> float4 {
     const float4 yv = __ldg(reinterpret_cast<const float4*>(yr) + i4);
-    float a0 = yv.x, a1 = yv.y, a2 = yv.z, a3 = yv.w;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
     for (int p = 0; p < world; ++p) {
-      if (p == rank) continue;
+      if (p == rank) {
+        a0 += yv.x; a1 += yv.y; a2 += yv.z; a3 += yv.w;
+        continue;
+      }
       const uint2* mp = my_base + static_cast<size_t>(p) * stride + 4 * i4;
       float pv[4];
 #pragma unroll
@@ -2000,6 +2033,7 @@ __global__ void __launch_bounds__(256) tp_push_logits_kernel(
     int head_off, int head_nrows, int vocab, int use_s2, uint32_t* ctr) {
   const int n = hdr->n_rows;
   const int sl = static_cast<int>(hdr->epoch & 1u);
+  const int fsl = sl * 3 + 1;  // disjoint flag/ctr slot from main argmax (0) and MTP top-1 (2)
   const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
   const size_t row4 = static_cast<size_t>(head_nrows) / 4;
   const size_t v4 = static_cast<size_t>(vocab) / 4;
@@ -2020,14 +2054,14 @@ __global__ void __launch_bounds__(256) tp_push_logits_kernel(
   __syncthreads();
   if (gridDim.x == 1) {
     if (threadIdx.x == 0) {
-      uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * tv->world + tv->rank) * kFlagStride64;
+      uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * tv->world + tv->rank) * kFlagStride64;
       s7_st_vol64(pf, seq);
     }
     return;
   }
-  if (threadIdx.x == 0 && atomicAdd(&ctr[sl], 1u) == gridDim.x - 1) {
-    ctr[sl] = 0u;
-    uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * tv->world + tv->rank) * kFlagStride64;
+  if (threadIdx.x == 0 && atomicAdd(&ctr[fsl], 1u) == gridDim.x - 1) {
+    ctr[fsl] = 0u;
+    uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * tv->world + tv->rank) * kFlagStride64;
     s7_st_vol64(pf, seq);
   }
 }
@@ -2039,6 +2073,7 @@ __global__ void __launch_bounds__(256) tp_wait_logits_kernel(
   const int n = hdr->n_rows;
   const int rank = tv->rank, world = tv->world;
   const int sl = static_cast<int>(hdr->epoch & 1u);
+  const int fsl = sl * 3 + 1;
   const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
   const bool host = tv->host != 0;
   const size_t row4 = static_cast<size_t>(head_nrows) / 4;
@@ -2060,7 +2095,7 @@ __global__ void __launch_bounds__(256) tp_wait_logits_kernel(
   __syncthreads();
   if (blockIdx.x == 0) {
     if (static_cast<int>(threadIdx.x) < world && static_cast<int>(threadIdx.x) != rank) {
-      const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * world + threadIdx.x) * kFlagStride64;
+      const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * world + threadIdx.x) * kFlagStride64;
       const unsigned long long t_end = s7_gtime() + kWaitNs;
       uint32_t spins = 0;
       while (s7_ld_acq_sys64(mf) != seq) {
@@ -2073,12 +2108,12 @@ __global__ void __launch_bounds__(256) tp_wait_logits_kernel(
       }
     }
     __syncthreads();
-    if (host && !s_to && threadIdx.x == 0) s7_st_rel_gpu64(seen + sl * kFlagStride64, seq);
+    if (host && !s_to && threadIdx.x == 0) s7_st_rel_gpu64(seen + fsl * kFlagStride64, seq);
   } else {
     if (threadIdx.x == 0) {
       const unsigned long long t_end = s7_gtime() + kWaitNs;
       uint32_t spins = 0;
-      while (s7_ld_acq_gpu64(seen + sl * kFlagStride64) != seq) {
+      while (s7_ld_acq_gpu64(seen + fsl * kFlagStride64) != seq) {
         __nanosleep(32);
         if ((++spins & 1023u) == 0 && s7_gtime() > t_end) {
           s_to = 1;
@@ -2119,7 +2154,7 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
   __shared__ int sm_to;
   const int n = hdr->n_rows;
   const int r = static_cast<int>(blockIdx.x);
-  if (r >= n) return;
+  if (r >= n || r >= kTop1RowsCap) return;
   const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, w = tid >> 5;
   const float* z = logits_local + static_cast<int64_t>(r) * head_nrows;
 
@@ -2181,19 +2216,28 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
   const float m_loc = sm_m;
 
   float se = 0.f;
-  if (cached) {
-    const int n4 = head_nrows >> 2;
+  if (isfinite(m_loc)) {
+    if (cached) {
+      const int n4 = head_nrows >> 2;
 #pragma unroll
-    for (int u = 0; u < 4; ++u) {
-      if (tid + u * 1024 < n4) {
-        se += expf(vreg[u * 4 + 0] - m_loc);
-        se += expf(vreg[u * 4 + 1] - m_loc);
-        se += expf(vreg[u * 4 + 2] - m_loc);
-        se += expf(vreg[u * 4 + 3] - m_loc);
+      for (int u = 0; u < 4; ++u) {
+        if (tid + u * 1024 < n4) {
+          const float v0 = vreg[u * 4 + 0];
+          const float v1 = vreg[u * 4 + 1];
+          const float v2 = vreg[u * 4 + 2];
+          const float v3 = vreg[u * 4 + 3];
+          se += isfinite(v0) ? expf(v0 - m_loc) : 0.f;
+          se += isfinite(v1) ? expf(v1 - m_loc) : 0.f;
+          se += isfinite(v2) ? expf(v2 - m_loc) : 0.f;
+          se += isfinite(v3) ? expf(v3 - m_loc) : 0.f;
+        }
+      }
+    } else {
+      for (int i = tid; i < head_nrows; i += 1024) {
+        const float v = z[i];
+        se += isfinite(v) ? expf(v - m_loc) : 0.f;
       }
     }
-  } else {
-    for (int i = tid; i < head_nrows; i += 1024) se += expf(z[i] - m_loc);
   }
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) se += __shfl_xor_sync(0xffffffffu, se, o);
@@ -2209,6 +2253,7 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
 
   const int rank = tv->rank, world = tv->world;
   const int sl = static_cast<int>(hdr->epoch & 1u);
+  const int fsl = sl * 3 + 2;  // disjoint flag/ctr slot for MTP top-1
   const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
   uint4* base = tv->terminal_top1 + static_cast<size_t>(2 * world * kTop1RowsCap);
 
@@ -2219,9 +2264,9 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
     }
     __threadfence_system();
     if (tid == 0) {
-      if (n == 1 || atomicAdd(&ctr[sl], 1u) == static_cast<uint32_t>(n - 1)) {
-        if (n > 1) ctr[sl] = 0u;
-        uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * world + rank) * kFlagStride64;
+      if (n == 1 || atomicAdd(&ctr[fsl], 1u) == static_cast<uint32_t>(n - 1)) {
+        if (n > 1) ctr[fsl] = 0u;
+        uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * world + rank) * kFlagStride64;
         s7_st_vol64(pf, seq);
       }
     }
@@ -2230,7 +2275,7 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
 
   // Terminal rank: wait on 3 peer flags, merge 4 pairs in 1 thread -> exact global top-1 token & probability
   if (tid < world && tid != rank) {
-    const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * world + tid) * kFlagStride64;
+    const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * world + tid) * kFlagStride64;
     const unsigned long long t_end = s7_gtime() + kWaitNs;
     uint32_t spins = 0;
     while (s7_ld_acq_sys64(mf) != seq) {
@@ -2254,20 +2299,28 @@ __global__ void __launch_bounds__(1024, 1) tp_mtp_top1_kernel(
     pi[rank] = sm_idx;
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      const uint4 raw = base[(static_cast<size_t>(sl) * world + p) * kTop1RowsCap + r];
-      pm[p] = __uint_as_float(raw.x);
-      ps[p] = __uint_as_float(raw.y);
-      pi[p] = static_cast<int>(raw.z);
+      const float4 rawf = s7_ld_cv4(reinterpret_cast<const float4*>(
+          base + (static_cast<size_t>(sl) * world + p) * kTop1RowsCap + r));
+      pm[p] = rawf.x;
+      ps[p] = rawf.y;
+      pi[p] = __float_as_int(rawf.z);
     }
-    float gm = pm[0];
-    int gi = pi[0];
-    for (int p = 1; p < world; ++p) {
+    float gm = -INFINITY;
+    int gi = 0x7fffffff;
+    for (int p = 0; p < world; ++p) {
       if (pm[p] > gm || (pm[p] == gm && pi[p] < gi)) { gm = pm[p]; gi = pi[p]; }
     }
     double gsum = 0.0;
-    for (int p = 0; p < world; ++p) gsum += static_cast<double>(ps[p]) * exp(static_cast<double>(pm[p]) - static_cast<double>(gm));
-    out_tok[r] = vocab_ids ? vocab_ids[gi] : gi;
-    out_p[r] = static_cast<float>(1.0 / gsum);
+    if (isfinite(gm)) {
+      for (int p = 0; p < world; ++p) {
+        if (isfinite(pm[p]) && isfinite(ps[p])) {
+          gsum += static_cast<double>(ps[p]) * exp(static_cast<double>(pm[p]) - static_cast<double>(gm));
+        }
+      }
+    }
+    const int safe_gi = (gi >= 0 && gi < 0x7fffffff) ? gi : 0;
+    out_tok[r] = vocab_ids ? vocab_ids[safe_gi] : safe_gi;
+    out_p[r] = (gsum > 0.0 && isfinite(gsum)) ? static_cast<float>(1.0 / gsum) : 0.f;
   }
 }
 
@@ -2332,7 +2385,7 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
     int32_t* __restrict__ d_out, float* __restrict__ d_maxv, uint32_t* ctr, unsigned long long* st) {
   const int n = hdr->n_rows;
   const int r = static_cast<int>(blockIdx.x);
-  if (r >= n) return;
+  if (r >= n || r >= kTop1RowsCap) return;
   const int lane = static_cast<int>(threadIdx.x);
   float bv = lane < nparts ? am_v[r * nparts + lane] : -INFINITY;
   int bi = lane < nparts ? am_i[r * nparts + lane] : 0x7fffffff;
@@ -2344,6 +2397,7 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   }
   const int rank = tv->rank, world = tv->world;
   const int sl = static_cast<int>(hdr->epoch & 1u);
+  const int fsl = sl * 3;  // disjoint flag/ctr slot for main argmax
   const uint64_t seq = tp_push_seq(hdr->epoch, sync_id);
   uint4* base = tv->terminal_top1;  // Main head region [0 .. 2*world*kTop1RowsCap)
 
@@ -2354,9 +2408,9 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
     }
     __threadfence_system();
     if (lane == 0) {
-      if (n == 1 || atomicAdd(&ctr[sl], 1u) == static_cast<uint32_t>(n - 1)) {
-        if (n > 1) ctr[sl] = 0u;
-        uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * world + rank) * kFlagStride64;
+      if (n == 1 || atomicAdd(&ctr[fsl], 1u) == static_cast<uint32_t>(n - 1)) {
+        if (n > 1) ctr[fsl] = 0u;
+        uint64_t* pf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * world + rank) * kFlagStride64;
         s7_st_vol64(pf, seq);
       }
     }
@@ -2364,8 +2418,9 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
   }
 
   int timed_out = 0;
-  if (lane < world && lane != rank) {
-    const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(sl) * world + lane) * kFlagStride64;
+  for (int p = lane; p < world; p += 32) {
+    if (p == rank) continue;
+    const uint64_t* mf = tv->terminal_logits_flag + (static_cast<size_t>(fsl) * world + p) * kFlagStride64;
     const unsigned long long t_end = s7_gtime() + kWaitNs;
     uint32_t spins = 0;
     while (s7_ld_acq_sys64(mf) != seq) {
@@ -2375,22 +2430,25 @@ __global__ void __launch_bounds__(32) tp_main_argmax_merge_kernel(
         break;
       }
     }
+    if (timed_out) break;
   }
   if (__any_sync(0xffffffffu, timed_out != 0)) {
     if (r == 0 && lane == 0) st[5] = 1ull;
     return;
   }
   if (lane == 0) {
-    float gm = bv;
-    int gi = bi;
+    float gm = -INFINITY;
+    int gi = 0x7fffffff;
+    if (bv > gm || (bv == gm && bi < gi)) { gm = bv; gi = bi; }
     for (int p = 0; p < world; ++p) {
       if (p == rank) continue;
-      const uint4 raw = base[(static_cast<size_t>(sl) * world + p) * kTop1RowsCap + r];
-      const float pv = __uint_as_float(raw.x);
-      const int pi = static_cast<int>(raw.y);
+      const float4 rawf = s7_ld_cv4(reinterpret_cast<const float4*>(
+          base + (static_cast<size_t>(sl) * world + p) * kTop1RowsCap + r));
+      const float pv = rawf.x;
+      const int pi = __float_as_int(rawf.y);
       if (pv > gm || (pv == gm && pi < gi)) { gm = pv; gi = pi; }
     }
-    d_out[r] = gi;
+    d_out[r] = (gi >= 0 && gi < 0x7fffffff) ? gi : 0;
     if (d_maxv) d_maxv[r] = gm;
   }
 }
@@ -2735,12 +2793,18 @@ static inline uint16_t s7_f32_to_f16_scalar(float x) {
   uint32_t f;
   std::memcpy(&f, &x, 4);
   const uint16_t sign = static_cast<uint16_t>((f >> 16) & 0x8000u);
-  const int32_t exp = static_cast<int32_t>((f >> 23) & 0xffu) - 127 + 15;
+  const uint32_t raw_exp = (f >> 23) & 0xffu;
   const uint32_t man = f & 0x7fffffu;
+  if (raw_exp == 0xffu) return static_cast<uint16_t>(sign | (man ? 0x7e00u : 0x7c00u));
+  int32_t exp = static_cast<int32_t>(raw_exp) - 127 + 15;
   if (exp <= 0) return sign;
+  uint32_t mant = (man + 0x1000u) >> 13;
+  if (mant >= 0x400u) {
+    mant = 0u;
+    ++exp;
+  }
   if (exp >= 31) return static_cast<uint16_t>(sign | 0x7c00u);
-  const uint32_t round_bit = (man + 0x1000u) >> 13;
-  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (round_bit & 0x3ffu));
+  return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant & 0x3ffu));
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -2920,6 +2984,7 @@ static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_de
 #if defined(__linux__) && defined(SYS_mbind)
   const long raw_psz = sysconf(_SC_PAGESIZE);
   const size_t psz = (raw_psz > 0) ? static_cast<size_t>(raw_psz) : 4096ull;
+  if (bytes > std::numeric_limits<size_t>::max() - (psz - 1ull)) return cudaErrorMemoryAllocation;
   const size_t aligned = (bytes + psz - 1ull) & ~(psz - 1ull);
   void* p = mmap(nullptr, aligned, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (p != MAP_FAILED) {
@@ -2942,8 +3007,14 @@ static inline cudaError_t numa_pinned_alloc(void** out, size_t bytes, int gpu_de
     std::memset(p, 0, aligned);
     const cudaError_t reg_err = cudaHostRegister(p, aligned, cudaHostRegisterPortable | cudaHostRegisterMapped);
     if (reg_err == cudaSuccess) {
-      std::lock_guard<std::mutex> lk(numa_mmap_mutex());
-      numa_mmap_sizes()[p] = aligned;
+      try {
+        std::lock_guard<std::mutex> lk(numa_mmap_mutex());
+        numa_mmap_sizes()[p] = aligned;
+      } catch (...) {
+        (void)cudaHostUnregister(p);
+        munmap(p, aligned);
+        throw;
+      }
       *out = p;
       return cudaSuccess;
     }
@@ -2981,6 +3052,10 @@ static inline cudaError_t numa_pinned_free(void* ptr) {
 
 template <typename T>
 static inline cudaError_t numa_pinned_alloc_t(T** out, size_t elems, int gpu_dev) {
+  if (elems > std::numeric_limits<size_t>::max() / sizeof(T)) {
+    *out = nullptr;
+    return cudaErrorMemoryAllocation;
+  }
   return numa_pinned_alloc(reinterpret_cast<void**>(out), elems * sizeof(T), gpu_dev);
 }
 
@@ -3034,10 +3109,18 @@ struct HostL3Reducer {
     if (!local_cpus.empty() && static_cast<int>(local_cpus.size()) < req_nt)
       req_nt = static_cast<int>(local_cpus.size());
     n_threads = req_nt;
-    for (int wi = 1; wi < n_threads; ++wi) {
-      workers.emplace_back([this, wi] { run_worker(wi); });
+    try {
+      for (int wi = 1; wi < n_threads; ++wi) {
+        workers.emplace_back([this, wi] { run_worker(wi); });
+      }
+      th = std::thread([this] { run(); });
+    } catch (...) {
+      stop.store(true, std::memory_order_release);
+      if (th.joinable()) th.join();
+      for (auto& w : workers)
+        if (w.joinable()) w.join();
+      throw;
     }
-    th = std::thread([this] { run(); });
   }
   ~HostL3Reducer() {
     stop.store(true, std::memory_order_release);
@@ -3158,8 +3241,8 @@ struct HostL3Reducer {
       }
       if (!ready) break;
       std::atomic_thread_fence(std::memory_order_acquire);
-      const size_t n_elems = static_cast<size_t>(pkt & 0x7FFFFull) * 4;
-      const uint32_t fmode = static_cast<uint32_t>((pkt >> 19) & 3ull);
+      const size_t n_elems = static_cast<size_t>(pkt & 0x1FFFFFull) * 4;
+      const uint32_t fmode = static_cast<uint32_t>((pkt >> 21) & 3ull);
       const float* src_slot = h_in + static_cast<size_t>(found) * static_cast<size_t>(world) * stride;
       float* dst_slot = h_out + static_cast<size_t>(found) * stride;
       if (n_elems > 0 && n_elems <= stride) {
@@ -3204,8 +3287,10 @@ struct Stage {
   Inbox* inview = nullptr;             // device: where the receive kernel reads (VRAM inbox, or the host mailbox below)
   Inbox h_inview{};                    // host mirror of inview
   uint32_t* seen = nullptr;            // VRAM [2 * kFlagStride]: relay words of the host mailbox
-  float* hbox = nullptr;               // host mailbox (pinned, mapped, portable): [2][slot_floats] + flags, when linked so
+  float* hbox = nullptr;               // incoming host mailbox (pinned, mapped, portable): [2][slot_floats] + flags
   uint32_t* hflag = nullptr;
+  float* out_hbox = nullptr;           // outgoing broadcast host mailbox (Hybrid pp -> tp_ep): [2][slot_floats] + flags
+  uint32_t* out_hflag = nullptr;
   bool host_link = false;              // this stage's incoming link is the host mailbox
   Link* link = nullptr;                // device (stage K < N-1)
   Link h_link{};                       // host mirror of link
@@ -3240,20 +3325,22 @@ struct Stage {
   float* tp_red_hbox = nullptr;        // shared host-L3 reduced output [kTpPushSlots][slot_floats]
   uint64_t* tp_red_hflag = nullptr;    // shared host-L3 done flags [kTpPushSlots][kFlagStride64]
   std::unique_ptr<HostL3Reducer> host_reducer;
-  uint64_t* tp_logits_flag = nullptr;  // terminal rank [2][world][kFlagStride64], VRAM
-  uint64_t* tp_logits_seen = nullptr;  // terminal rank [2 * kFlagStride64], VRAM
+  uint64_t* tp_logits_flag = nullptr;  // terminal rank [6][world][kFlagStride64], VRAM
+  uint64_t* tp_logits_seen = nullptr;  // terminal rank [6 * kFlagStride64], VRAM
   uint4* tp_top1_buf = nullptr;        // terminal rank [4][world][kTop1RowsCap], VRAM (16 KB P2P)
   uint4* tp_top1_hbox = nullptr;       // terminal rank host-mailbox fallback [4][world][kTop1RowsCap]
-  uint32_t* tp_logits_ctr = nullptr;   // sender rank [2], VRAM
+  uint32_t* tp_logits_ctr = nullptr;   // sender rank [6], VRAM
   float* tp_logits_hbox = nullptr;     // terminal rank host mailbox [2][rows_cap * vocab]
-  uint64_t* tp_logits_hflag = nullptr; // terminal rank host flags [2][world][kFlagStride64]
+  uint64_t* tp_logits_hflag = nullptr; // terminal rank host flags [6][world][kFlagStride64]
   int vocab = 0;
   unsigned long long* stamps = nullptr;      // pinned, mapped: the kernels write the window's stamps here
   unsigned long long* stamps_dev = nullptr;  // its device address
   multi::StageTimes acc;
 };
+std::mutex g_stages_mu;
 std::vector<std::pair<const Engine::Impl*, Stage*>> g_stages;
 Stage* stage_of(const Engine::Impl& e) {
+  std::lock_guard<std::mutex> lk(g_stages_mu);
   for (auto& [k, v] : g_stages)
     if (k == &e) {
       if (v->lifetime->identity().engine != e.engine_id) fail("s7: stale engine address in stage registry");
@@ -3315,7 +3402,11 @@ void tp_push_allreduce_hc_down(Engine::Impl& e, const exec::WindowHeader* hdr, i
                                float* t320, int hc_rank, float* inj, int has_inject, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_hc_down on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_hc_down R={} exceeds rows_cap={}", R, s->rows_cap);
   const int row_len = hc_rank + (has_inject ? e.D.HC : 0);
+  if (row_len > e.D.H) fail("s7: tp_push_allreduce_hc_down row_len={} exceeds H={}", row_len, e.D.H);
+  if ((hc_rank & 3) != 0 || (has_inject && (e.D.HC & 3) != 0))
+    fail("s7: tp_push_allreduce_hc_down requires hc_rank ({}) and HC ({}) divisible by 4", hc_rank, e.D.HC);
   if (tp_ll8_enabled(s, R) && row_len <= e.D.H) {
     const int g = static_cast<int>((static_cast<size_t>(R) * static_cast<size_t>(row_len) + 255) / 256);
     tp_ll8_allreduce_hc_down_kernel<<<g, 256, 0, st>>>(hdr, s->tpep_view, sync_id, t320, hc_rank, inj, has_inject, e.D, s->stamps_dev);
@@ -3332,6 +3423,7 @@ void tp_push_allreduce_hc_mix(Engine::Impl& e, const exec::WindowHeader* hdr, in
                               const float* mw, const float* normed, int s_local, float* mixed, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_hc_mix on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_hc_mix R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll8_enabled(s, R)) {
     const int g = static_cast<int>((static_cast<size_t>(R) * static_cast<size_t>(e.D.H) + 255) / 256);
     tp_ll8_allreduce_hc_mix_kernel<<<g, 256, 0, st>>>(hdr, s->tpep_view, sync_id, mw, normed, s_local, e.D, s->stamps_dev, mixed);
@@ -3348,6 +3440,7 @@ void tp_push_allreduce_inject(Engine::Impl& e, const exec::WindowHeader* hdr, in
                               const float* ybuf, const float* inj, float* hyper, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_inject on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll8_enabled(s, R)) {
     const int g = static_cast<int>((static_cast<size_t>(R) * static_cast<size_t>(e.D.H) + 255) / 256);
     tp_ll8_allreduce_inject_kernel<<<g, 256, 0, st>>>(hdr, s->tpep_view, sync_id, ybuf, inj, e.D, s->stamps_dev, hyper);
@@ -3384,6 +3477,7 @@ void tp_push_allreduce_moe_inject(Engine::Impl& e, const exec::WindowHeader* hdr
                                   float* hyper, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_moe_inject on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject R={} exceeds rows_cap={}", R, s->rows_cap);
   if (tp_ll8_enabled(s, R)) {
     const int g = static_cast<int>((static_cast<size_t>(R) * static_cast<size_t>(e.D.H) + 255) / 256);
     tp_ll8_allreduce_moe_inject_kernel<<<g, 256, 0, st>>>(
@@ -3403,8 +3497,9 @@ void tp_push_allreduce_moe_inject(Engine::Impl& e, const exec::WindowHeader* hdr
       tp_pcie_sync_1warp_kernel<<<1, 32, 0, st>>>(hdr, s->tpep_view, sync_id, s->stamps_dev);
       tp_pcie_pull_inject_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(hdr, s->tpep_view, sync_id, inj, e.D, hyper);
     } else {
+      const int include_sh = (sh_sharded != 0 || s->h_tpep.rank == 0) ? 1 : 0;
       tp_local_moe_combine_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(
-          hdr, cell_ptr, dbuf, wts, sg, shared, sh_sharded, e.D.n_used, e.D.H, s->tp_ar_vram);
+          hdr, cell_ptr, dbuf, wts, sg, shared, include_sh, e.D.n_used, e.D.H, s->tp_ar_vram);
       tp_pcie_ar_1cta_kernel<<<1, 256, 0, st>>>(
           hdr, s->tpep_view, sync_id, s->tp_ar_vram, s->tp_ar_vram, s->tp_push_ctr, s->tp_push_seen, s->stamps_dev);
       tp_local_inject_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(hdr, s->tp_ar_vram, inj, e.D, hyper);
@@ -3438,6 +3533,7 @@ bool tp_push_allreduce_inject_hcnorm(Engine::Impl& e, const exec::WindowHeader* 
                                      bool ss4_mode) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_inject_hcnorm on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
         e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
@@ -3487,6 +3583,7 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
                                          cudaStream_t st, bool ss4_mode) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_allreduce_moe_inject_hcnorm on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_allreduce_moe_inject_hcnorm R={} exceeds rows_cap={}", R, s->rows_cap);
   if (ss4_mode) {
     if (vx::kern::dense::p15::ss4_on() && tp_ll8_enabled(s, R) && next_nw && xn &&
         e.D.H == 2560 && e.D.HC == 4 && R >= 1 && R <= 16 && ss4_ll8_view_ready(s)) {
@@ -3511,8 +3608,9 @@ bool tp_push_allreduce_moe_inject_hcnorm(Engine::Impl& e, const exec::WindowHead
         tp_pcie_sync_1warp_kernel<<<1, 32, 0, st>>>(hdr, s->tpep_view, sync_id, s->stamps_dev);
         tp_pcie_pull_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tpep_view, sync_id, inj, hyper, next_nw, xn, ss_slot);
       } else {
+        const int include_sh = (sh_sharded != 0 || s->h_tpep.rank == 0) ? 1 : 0;
         tp_local_moe_combine_kernel<<<dim3(bpr, static_cast<unsigned>(R)), 64, 0, st>>>(
-            hdr, cell_ptr, dbuf, wts, sg, shared, sh_sharded, e.D.n_used, e.D.H, s->tp_ar_vram);
+            hdr, cell_ptr, dbuf, wts, sg, shared, include_sh, e.D.n_used, e.D.H, s->tp_ar_vram);
         tp_pcie_ar_1cta_kernel<<<1, 256, 0, st>>>(
             hdr, s->tpep_view, sync_id, s->tp_ar_vram, s->tp_ar_vram, s->tp_push_ctr, s->tp_push_seen, s->stamps_dev);
         tp_local_inject_ss4_kernel<<<10 * R, 256, 0, st>>>(hdr, s->tp_ar_vram, inj, hyper, next_nw, xn, ss_slot);
@@ -3540,6 +3638,7 @@ void tp_push_gather_logits(Engine::Impl& e, const exec::WindowHeader* hdr, int s
                            float* dst_logits, int use_s2, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_gather_logits on non-tp_ep engine");
+  if (R <= 0 || R > s->rows_cap) fail("s7: tp_push_gather_logits R={} exceeds rows_cap={}", R, s->rows_cap);
   const size_t n4 = static_cast<size_t>(R) * static_cast<size_t>(head_nrows) / 4;
   const int g = static_cast<int>(std::clamp<size_t>((n4 + 1023) / 1024, 1, 16));
   if (s->k < s->n - 1) {
@@ -3577,6 +3676,7 @@ void tp_push_mtp_top1(Engine::Impl& e, const exec::WindowHeader* hdr, int sync_i
                       int32_t* out_tok, float* out_p, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_mtp_top1 on non-tp_ep engine");
+  if (R <= 0 || R > kTop1RowsCap) fail("s7: tp_push_mtp_top1 R={} outside [1, {}]", R, kTop1RowsCap);
   tp_mtp_top1_kernel<<<R, 1024, 0, st>>>(
       hdr, s->tpep_view, sync_id, logits_local, head_off, head_nrows, vocab_ids, out_tok, out_p,
       s->tp_logits_ctr, s->stamps_dev);
@@ -3588,6 +3688,7 @@ void tp_push_main_argmax(Engine::Impl& e, const exec::WindowHeader* hdr, int syn
                          float* am_v, int32_t* am_i, int32_t* d_out, float* d_maxv, cudaStream_t st) {
   Stage* s = stage_of(e);
   if (!s || !s->tp_ep) fail("s7: tp_push_main_argmax on non-tp_ep engine");
+  if (R <= 0 || R > kTop1RowsCap) fail("s7: tp_push_main_argmax R={} outside [1, {}]", R, kTop1RowsCap);
   constexpr int kParts = 16;
   tp_main_argmax_part_kernel<<<dim3(kParts, R), 256, 0, st>>>(hdr, logits_local, head_off, head_nrows, am_v, am_i);
   e.ck();
@@ -3776,12 +3877,23 @@ void prepare_load(Engine::Impl& e) {
   const auto it = e.cfg.track_opts.find("s7");
   if (it == e.cfg.track_opts.end()) return;
   const auto o = parse(it->second);
-  const int n = o.count("stages") ? std::stoi(o.at("stages")) : 1;
-  const int k = o.count("stage") ? std::stoi(o.at("stage")) : 0;
+  auto parse_s7_i = [](const char* k, const std::string& sv) -> int {
+    size_t pos = 0;
+    int v = 0;
+    try {
+      v = std::stoi(sv, &pos);
+    } catch (const std::exception&) {
+      fail("s7: invalid integer '{}' for {}", sv, k);
+    }
+    if (pos != sv.size()) fail("s7: invalid integer '{}' for {}", sv, k);
+    return v;
+  };
+  const int n = o.count("stages") ? parse_s7_i("stages", o.at("stages")) : 1;
+  const int k = o.count("stage") ? parse_s7_i("stage", o.at("stage")) : 0;
   const bool tp_ep = o.count("mode") && o.at("mode") == "tp_ep";
-  const bool pp_in = tp_ep && o.count("pp_in") && std::stoi(o.at("pp_in")) != 0;
-  const bool pp_out = tp_ep && o.count("pp_out") && std::stoi(o.at("pp_out")) != 0;
-  const bool opt_host = tp_ep && o.count("host") && std::stoi(o.at("host")) != 0;
+  const bool pp_in = tp_ep && o.count("pp_in") && parse_s7_i("pp_in", o.at("pp_in")) != 0;
+  const bool pp_out = tp_ep && o.count("pp_out") && parse_s7_i("pp_out", o.at("pp_out")) != 0;
+  const bool opt_host = tp_ep && o.count("host") && parse_s7_i("host", o.at("host")) != 0;
   if (n <= 1) return;
   if (k < 0 || k >= n) fail("s7: stage {} of {}", k, n);
   if (tp_ep) {
@@ -3848,11 +3960,11 @@ void prepare_load(Engine::Impl& e) {
                              static_cast<size_t>(s->ll8_rows_cap) * static_cast<size_t>(s->H);
     s->tp_ll8 = e.dalloc<uint2>(ll8_elems, &bytes);
     if (k == n - 1) {
-      s->tp_logits_flag = e.dalloc<uint64_t>(2 * static_cast<size_t>(n) * kFlagStride64, &bytes);
-      s->tp_logits_seen = e.dalloc<uint64_t>(2 * kFlagStride64, &bytes);
+      s->tp_logits_flag = e.dalloc<uint64_t>(6 * static_cast<size_t>(n) * kFlagStride64, &bytes);
+      s->tp_logits_seen = e.dalloc<uint64_t>(6 * kFlagStride64, &bytes);
       s->tp_top1_buf = e.dalloc<uint4>(4 * static_cast<size_t>(n) * kTop1RowsCap, &bytes);
     } else {
-      s->tp_logits_ctr = e.dalloc<uint32_t>(2, &bytes);
+      s->tp_logits_ctr = e.dalloc<uint32_t>(6, &bytes);
     }
     s->h_tpep.rank = k;
     s->h_tpep.world = n;
@@ -3911,7 +4023,10 @@ void prepare_load(Engine::Impl& e) {
   std::memset(s->stamps, 0, kStamps * sizeof(unsigned long long));
   VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->stamps_dev), s->stamps, 0));
   e.ledger_extra(std::format("s7 {} {}/{} buffers", tp_ep ? "tp_ep" : "stage", k, n), bytes);
-  g_stages.emplace_back(&e, s);
+  {
+    std::lock_guard<std::mutex> lk(g_stages_mu);
+    g_stages.emplace_back(&e, s);
+  }
   owned.release();
   } catch (...) {
     // Not yet published/captured: no kernel can refer to this host allocation.
@@ -4051,36 +4166,49 @@ void end_window(Engine::Impl& e, const WindowIn&, StepOut&) {
 
 // the engine goes away before the process (start-up trial): its device buffers are the engine's; the stamps are ours
 void on_unload(Engine::Impl& e) {
-  for (size_t i = 0; i < g_stages.size(); ++i)
-    if (g_stages[i].first == &e) {
-      Stage* s = g_stages[i].second;
-      if (s->lifetime->identity().engine != e.engine_id) fail("s7: stale unload identity");
-      if (s->lifetime->drain() != exec::DrainState::Complete) fail("s7: unload before peer completion");
-      e.tp_ep_moe_fn = nullptr;
-      e.tp_ep_ctx = nullptr;
-      for (void*& p : s->probe_allocs) if (p) { VX_CK(cudaFree(p)); p = nullptr; }
-      if (s->stamps) { VX_CK(cudaFreeHost(s->stamps)); s->stamps = nullptr; }
-      VX_CK(numa_pinned_free_t(s->hbox));
-      VX_CK(numa_pinned_free_t(s->hflag));
-      VX_CK(numa_pinned_free_t(s->tpep_hbox));
-      VX_CK(numa_pinned_free_t(s->tpep_hflag));
-      s->host_reducer.reset();
-      VX_CK(numa_pinned_free_t(s->tp_push_hbox));
-      VX_CK(numa_pinned_free_t(s->tp_push_hflag));
-      VX_CK(numa_pinned_free_t(s->tp_red_hbox));
-      VX_CK(numa_pinned_free_t(s->tp_red_hflag));
-      VX_CK(numa_pinned_free_t(s->tp_ll8_hbox));
-      VX_CK(numa_pinned_free_t(s->tp_logits_hbox));
-      VX_CK(numa_pinned_free_t(s->tp_top1_hbox));
-      VX_CK(numa_pinned_free_t(s->tp_logits_hflag));
-      s->lifetime->release();  // terminal identity survives in a still-live peer's binding
-      s->incoming.reset();
-      s->outgoing.reset();
-      s->peer_bindings.clear();
-      g_stages.erase(g_stages.begin() + static_cast<std::ptrdiff_t>(i));
-      delete s;
-      return;
-    }
+  Stage* s = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_stages_mu);
+    for (size_t i = 0; i < g_stages.size(); ++i)
+      if (g_stages[i].first == &e) {
+        s = g_stages[i].second;
+        if (s->lifetime->identity().engine != e.engine_id) fail("s7: stale unload identity");
+        if (s->lifetime->drain() != exec::DrainState::Complete) fail("s7: unload before peer completion");
+        g_stages.erase(g_stages.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+  }
+  if (!s) return;
+  int prev_dev = -1;
+  const bool got_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!got_prev) (void)cudaGetLastError();
+  const bool switched = (!got_prev || prev_dev != e.cfg.device);
+  if (switched && cudaSetDevice(e.cfg.device) != cudaSuccess) (void)cudaGetLastError();
+  e.tp_ep_moe_fn = nullptr;
+  e.tp_ep_ctx = nullptr;
+  s->host_reducer.reset();
+  for (void*& p : s->probe_allocs) if (p) { (void)cudaFree(p); p = nullptr; }
+  if (s->stamps) { (void)cudaFreeHost(s->stamps); s->stamps = nullptr; }
+  (void)numa_pinned_free_t(s->hbox);
+  (void)numa_pinned_free_t(s->hflag);
+  (void)numa_pinned_free_t(s->out_hbox);
+  (void)numa_pinned_free_t(s->out_hflag);
+  (void)numa_pinned_free_t(s->tpep_hbox);
+  (void)numa_pinned_free_t(s->tpep_hflag);
+  (void)numa_pinned_free_t(s->tp_push_hbox);
+  (void)numa_pinned_free_t(s->tp_push_hflag);
+  (void)numa_pinned_free_t(s->tp_red_hbox);
+  (void)numa_pinned_free_t(s->tp_red_hflag);
+  (void)numa_pinned_free_t(s->tp_ll8_hbox);
+  (void)numa_pinned_free_t(s->tp_logits_hbox);
+  (void)numa_pinned_free_t(s->tp_top1_hbox);
+  (void)numa_pinned_free_t(s->tp_logits_hflag);
+  s->lifetime->release();  // terminal identity survives in a still-live peer's binding
+  s->incoming.reset();
+  s->outgoing.reset();
+  s->peer_bindings.clear();
+  delete s;
+  if (got_prev && switched) (void)cudaSetDevice(prev_dev);
 }
 
 const Track kS7Track{"s7", nullptr, nullptr, &on_load, &step, &begin_window, &end_window, nullptr, nullptr, nullptr,
@@ -4102,7 +4230,21 @@ bool stage_info(const gpu::Engine& e, int* k, int* n) {
   return true;
 }
 
+struct S7DevGuard {
+  int prev = -1;
+  S7DevGuard() {
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+      (void)cudaGetLastError();
+      prev = -1;
+    }
+  }
+  ~S7DevGuard() noexcept {
+    if (prev >= 0) (void)cudaSetDevice(prev);
+  }
+};
+
 void link_stages(gpu::Engine& from, gpu::Engine& to, bool host_mailbox) {
+  S7DevGuard dev_guard;
   using gpu::s7track::kFlagStride;
   Stage* a = stage_of(from.impl());
   Stage* b = stage_of(to.impl());
@@ -4127,6 +4269,7 @@ void link_stages(gpu::Engine& from, gpu::Engine& to, bool host_mailbox) {
   if (host_mailbox) {
     // pinned, mapped, portable: one address for the host and every card (UVA); written by the sender's GPU over its link,
     // read by the receiver's GPU over its own (~6 us per hop at T = 1)
+    VX_CK(cudaSetDevice(to.device()));
     if (!b->hbox) {
       VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&b->hbox, 2 * b->slot_floats, to.device()));
       VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&b->hflag, 2 * kFlagStride, to.device()));
@@ -4161,6 +4304,7 @@ bool host_link(const gpu::Engine& to) {
 }
 
 std::string check_link(gpu::Engine& from, gpu::Engine& to) {
+  S7DevGuard dev_guard;
   using namespace gpu::s7track;
   Stage* a = stage_of(from.impl());
   Stage* b = stage_of(to.impl());
@@ -4259,6 +4403,7 @@ StageTimes take_stage_times(gpu::Engine& e) {
 }
 
 void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbox) {
+  S7DevGuard dev_guard;
   using gpu::s7track::kFlagStride;
   using gpu::s7track::TpEpView;
   const int world = static_cast<int>(stages.size());
@@ -4303,7 +4448,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
   const size_t total_planes = 2 * static_cast<size_t>(st[0]->n_layers);
   const size_t push_data_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * st[0]->slot_floats;
   const size_t push_flag_elems = static_cast<size_t>(kTpPushSlots) * static_cast<size_t>(world) * kFlagStride64;
-  const size_t logits_flag_elems = 2 * static_cast<size_t>(world) * kFlagStride64;
+  const size_t logits_flag_elems = 6 * static_cast<size_t>(world) * kFlagStride64;
   const int numa_dev = stages.empty() ? -1 : stages[0]->device();
   for (int k = 0; k < world; ++k) {
     Stage* s = st[static_cast<size_t>(k)];
@@ -4378,8 +4523,8 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     VX_CK(cudaMemset(s->tpep_ctr, 0, total_planes * sizeof(uint32_t)));
     VX_CK(cudaMemset(s->tp_push_seen, 0, static_cast<size_t>(kTpPushSlots) * kFlagStride64 * sizeof(uint64_t)));
     VX_CK(cudaMemset(s->tp_push_ctr, 0, kTpPushSlots * sizeof(uint32_t)));
-    if (k == world - 1) VX_CK(cudaMemset(s->tp_logits_seen, 0, 2 * kFlagStride64 * sizeof(uint64_t)));
-    else VX_CK(cudaMemset(s->tp_logits_ctr, 0, 2 * sizeof(uint32_t)));
+    if (k == world - 1) VX_CK(cudaMemset(s->tp_logits_seen, 0, 6 * kFlagStride64 * sizeof(uint64_t)));
+    else VX_CK(cudaMemset(s->tp_logits_ctr, 0, 6 * sizeof(uint32_t)));
   }
 
   for (int k = 0; k < world; ++k) {
@@ -4395,6 +4540,7 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
       s->h_tpep.peer_ll8[p] = ll8_ptrs[static_cast<size_t>(p)];
     }
     uint4* term_top1_ptr = st[static_cast<size_t>(world - 1)]->tp_top1_buf;
+    VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
     if (host_mailbox) {
       Stage* ts = st[static_cast<size_t>(world - 1)];
       if (!ts->tp_top1_hbox) {
@@ -4409,7 +4555,6 @@ void link_tp_ep_stages(const std::vector<gpu::Engine*>& stages, bool host_mailbo
     s->h_tpep.terminal_logits_flag = term_logits_flag;
     s->h_tpep.terminal_top1 = term_top1_ptr;
     s->host_link = host_mailbox;
-    VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
     VX_CK(cudaMemcpy(s->tpep_view, &s->h_tpep, sizeof(TpEpView), cudaMemcpyHostToDevice));
     s->tpep_published = true;
   }
@@ -4429,6 +4574,7 @@ void link_tp_ep_stages(const std::vector<std::unique_ptr<gpu::Engine>>& stages, 
 }
 
 std::string check_tp_ep_links(const std::vector<gpu::Engine*>& stages) {
+  S7DevGuard dev_guard;
   using namespace gpu::s7track;
   const int world = static_cast<int>(stages.size());
   if (world <= 1) return {};
@@ -4451,15 +4597,23 @@ std::string check_tp_ep_links(const std::vector<gpu::Engine*>& stages) {
       VX_CK(cudaMemset(bad[static_cast<size_t>(k)], 0, sizeof(uint32_t)));
       s->stamps[5] = 0;
     }
+    // Launch all publishers + WDDM stream flushes first so same-device ranks / WDDM / CUDA_LAUNCH_BLOCKING never deadlock.
     for (int k = 0; k < world; ++k) {
       Stage* s = st[static_cast<size_t>(k)];
       gpu::Engine::Impl& ek = stages[static_cast<size_t>(k)]->impl();
       VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
       tp_ep_test_publish_kernel<<<s->grid, 256, 0, ek.st>>>(s->tpep_view, nf, ep, s->tpep_ctr);
       VX_CK(cudaGetLastError());
+      (void)cudaStreamQuery(ek.st);
+    }
+    for (int k = 0; k < world; ++k) {
+      Stage* s = st[static_cast<size_t>(k)];
+      gpu::Engine::Impl& ek = stages[static_cast<size_t>(k)]->impl();
+      VX_CK(cudaSetDevice(stages[static_cast<size_t>(k)]->device()));
       tp_ep_test_verify_kernel<<<s->grid, 256, 0, ek.st>>>(s->tpep_view, nf, ep, s->tpep_seen, s->stamps_dev,
                                                            bad[static_cast<size_t>(k)]);
       VX_CK(cudaGetLastError());
+      (void)cudaStreamQuery(ek.st);
     }
     for (int k = 0; k < world; ++k) {
       Stage* s = st[static_cast<size_t>(k)];
@@ -4497,6 +4651,7 @@ std::string check_tp_ep_links(const std::vector<std::unique_ptr<gpu::Engine>>& s
 }
 
 void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
+  S7DevGuard dev_guard;
   using gpu::s7track::kFlagStride;
   using gpu::s7track::Inbox;
   using gpu::s7track::Link;
@@ -4528,20 +4683,20 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
     edges.push_back(edge);
   }
   a->outgoing = edges.front();
-  if (!a->hbox) {
-    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hbox, 2 * a_floats, from.device()));
-    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->hflag, 2 * kFlagStride, from.device()));
+  VX_CK(cudaSetDevice(from.device()));
+  if (!a->out_hbox) {
+    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->out_hbox, 2 * a_floats, from.device()));
+    VX_CK_ALLOC(gpu::s7track::numa_pinned_alloc_t(&a->out_hflag, 2 * kFlagStride, from.device()));
   }
-  std::memset(a->hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
+  std::memset(a->out_hflag, 0, 2 * kFlagStride * sizeof(uint32_t));
   float* dd = nullptr;
   uint32_t* df = nullptr;
-  VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dd), a->hbox, 0));
-  VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&df), a->hflag, 0));
+  VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&dd), a->out_hbox, 0));
+  VX_CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&df), a->out_hflag, 0));
   for (int sl = 0; sl < 2; ++sl) {
     a->h_link.data[sl] = dd + static_cast<size_t>(sl) * a_floats;
     a->h_link.flag[sl] = df + static_cast<size_t>(sl) * kFlagStride;
   }
-  VX_CK(cudaSetDevice(from.device()));
   VX_CK(cudaMemcpy(a->link, &a->h_link, sizeof(Link), cudaMemcpyHostToDevice));
   for (size_t i = 0; i < dsts.size(); ++i) {
     Stage* b = bs[i];
@@ -4560,6 +4715,7 @@ void link_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
 }
 
 std::string check_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>& dsts) {
+  S7DevGuard dev_guard;
   using namespace gpu::s7track;
   Stage* a = stage_of(from.impl());
   if (!a || !a->link || !a->outgoing || !a->outgoing->published() || dsts.empty())
@@ -4600,15 +4756,27 @@ std::string check_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>&
       VX_CK(cudaMemset(dst_bufs[i], 0, nf * sizeof(float)));
       VX_CK(cudaMemcpy(hbs[i], &h, sizeof h, cudaMemcpyHostToDevice));
       bs[i]->stamps[5] = 0;
-      s7_recv_kernel<<<bs[i]->pp_grid, 256, 0, eb.st>>>(hbs[i], bs[i]->inview, dst_bufs[i], eb.D.HCH, bs[i]->done_ctr, bs[i]->stamps_dev);
-      VX_CK(cudaGetLastError());
-      (void)cudaStreamQuery(eb.st);
+      if (dsts[i]->device() != from.device()) {
+        s7_recv_kernel<<<bs[i]->pp_grid, 256, 0, eb.st>>>(hbs[i], bs[i]->inview, dst_bufs[i], eb.D.HCH, bs[i]->done_ctr, bs[i]->stamps_dev);
+        VX_CK(cudaGetLastError());
+        (void)cudaStreamQuery(eb.st);
+      }
     }
     VX_CK(cudaSetDevice(from.device()));
     const int a_grid = a->tp_ep ? a->pp_grid : a->grid;
     s7_send_kernel<<<a_grid, 256, 0, ea.st>>>(ha, src, ea.D.HCH, a->link, a->stamps_dev);
     VX_CK(cudaGetLastError());
     (void)cudaStreamQuery(ea.st);
+    for (size_t i = 0; i < dsts.size(); ++i) {
+      if (dsts[i]->device() == from.device()) {
+        gpu::Engine::Impl& eb = dsts[i]->impl();
+        VX_CK(cudaSetDevice(dsts[i]->device()));
+        s7_recv_kernel<<<bs[i]->pp_grid, 256, 0, eb.st>>>(hbs[i], bs[i]->inview, dst_bufs[i], eb.D.HCH, bs[i]->done_ctr, bs[i]->stamps_dev);
+        VX_CK(cudaGetLastError());
+        (void)cudaStreamQuery(eb.st);
+      }
+    }
+    VX_CK(cudaSetDevice(from.device()));
     VX_CK(cudaStreamSynchronize(ea.st));
     for (size_t i = 0; i < dsts.size(); ++i) {
       gpu::Engine::Impl& eb = dsts[i]->impl();
@@ -4638,6 +4806,7 @@ std::string check_pp_to_tpep(gpu::Engine& from, const std::vector<gpu::Engine*>&
 }
 
 void bind_tp_ep_logits(MultiEngine& me, float* s2_logits) {
+  S7DevGuard dev_guard;
   using namespace gpu::s7track;
   if (!me.has_terminal_tp_ep()) return;
   for (size_t k = me.tp_begin(); k < me.n_stages(); ++k) {
@@ -4651,6 +4820,7 @@ void bind_tp_ep_logits(MultiEngine& me, float* s2_logits) {
 }
 
 void bind_tp_ep_mtp_logits(MultiEngine& me, float* s2_mtp_logits) {
+  S7DevGuard dev_guard;
   using namespace gpu::s7track;
   if (!me.has_terminal_tp_ep()) return;
   for (size_t k = me.tp_begin(); k < me.n_stages(); ++k) {

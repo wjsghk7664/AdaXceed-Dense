@@ -28,6 +28,7 @@
 // scale fold instead of fp16 weights, hi + lo activations, resident blocks, the GemvArgs segments / epilogues of gemv2.
 #include <algorithm>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include "kern/dense_gemv.cuh"

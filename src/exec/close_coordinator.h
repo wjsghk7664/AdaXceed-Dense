@@ -2,6 +2,7 @@
 // One control owner per engine. Closing blocks new submissions but keeps the
 // participants alive until GPU quiescence AND every participant's actual drain.
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <stdexcept>

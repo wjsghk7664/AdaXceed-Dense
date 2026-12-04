@@ -1,10 +1,13 @@
 // 4b CPU expert-chunk kernels (S3), see cpu_kernels.h.
 #include "offload/cpu_kernels.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
+#include "core/error.h"
 #include "core/ggml_types.h"
 #include "kern/expert_lane_layout.h"  // lane::is_nl3
 #include "platform/platform.h"
@@ -953,8 +956,9 @@ void gu_rows_t(const GuWeights& w, int nn, int ncols, const X* x, int ldx, float
           kern::lane::canonical_row(static_cast<int>(bt), base, n, rbuf);
           row = rbuf;
         } else if (g_pf_gu > 0) {  // one stream: gate rows 0 .. nn-1, then up rows 0 .. nn-1
-          const int q = n + g_pf_gu;
-          const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb : which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr;
+          const int64_t q = static_cast<int64_t>(n) + g_pf_gu;
+          const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb
+                            : (which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr);
           if (pr) pf_bytes(pr, w.rb);
         }
         if (bt == kIQ2_XXS || bt == kIQ2_XS || bt == kIQ3_S || bt == kIQ3_XXS || bt == kIQ2_S || bt == kIQ4_XS ||
@@ -1098,7 +1102,9 @@ void down_rows_t(uint32_t type, const uint8_t* down, size_t rb, int nrows, int n
       for (int r = 0; r < 8; ++r) acc[t][r] = _mm256_setzero_ps();
     const int nr = nrows - i0 < 8 ? nrows - i0 : 8;
     if (g_pf_down > 0 && seg > 0) {  // the column slice of the rows g_pf_down ahead
-      for (int r = i0 + g_pf_down; r < i0 + g_pf_down + 8 && r < nrows; ++r) pf_bytes(down + static_cast<size_t>(r) * rb, seg);
+      const int64_t r0 = static_cast<int64_t>(i0) + g_pf_down;
+      const int64_t r1 = std::min<int64_t>(r0 + 8, nrows);
+      for (int64_t r = r0; r < r1; ++r) pf_bytes(down + static_cast<size_t>(r) * rb, seg);
     }
     for (int r = 0; r < nr; ++r) {
       const uint8_t* row = down + static_cast<size_t>(i0 + r) * rb;
@@ -1583,8 +1589,9 @@ void gu_rows512_t(const GuWeights& w, int nn, int ncols, const X* x, int ldx, fl
           kern::lane::canonical_row(static_cast<int>(bt), base, n, rbuf);
           row = rbuf;
         } else if (g_pf_gu > 0) {
-          const int q = n + g_pf_gu;
-          const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb : which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr;
+          const int64_t q = static_cast<int64_t>(n) + g_pf_gu;
+          const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb
+                            : (which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr);
           if (pr) pf_bytes(pr, w.rb);
         }
         if (bt == kIQ2_XXS || bt == kIQ2_XS || bt == kIQ3_S || bt == kIQ3_XXS || bt == kIQ2_S || bt == kIQ4_XS) {
@@ -1712,7 +1719,9 @@ void down_rows512_t(uint32_t type, const uint8_t* down, size_t rb, int nrows, in
       for (int r = 0; r < 8; ++r) acc[t][r] = _mm512_setzero_ps();
     const int nr = nrows - i0 < 8 ? nrows - i0 : 8;
     if (g_pf_down > 0 && seg > 0) {
-      for (int r = i0 + g_pf_down; r < i0 + g_pf_down + 8 && r < nrows; ++r) pf_bytes(down + static_cast<size_t>(r) * rb, seg);
+      const int64_t r0 = static_cast<int64_t>(i0) + g_pf_down;
+      const int64_t r1 = std::min<int64_t>(r0 + 8, nrows);
+      for (int64_t r = r0; r < r1; ++r) pf_bytes(down + static_cast<size_t>(r) * rb, seg);
     }
     for (int r = 0; r < nr; ++r) {
       const uint8_t* row = down + static_cast<size_t>(i0 + r) * rb;
@@ -2545,8 +2554,8 @@ void gu_rows_sdot_i8mm(const GuWeights& w, int nn, int ncols, const float* x, in
       if (arm_isa >= 2) {
         for (; n + 1 < nn; n += 2) {
           if (l4) {
-            kern::lane::canonical_row(static_cast<int>(bt), base, w.row0 + n, canonA);
-            kern::lane::canonical_row(static_cast<int>(bt), base, w.row0 + n + 1, canonB);
+            kern::lane::canonical_row(static_cast<int>(bt), base, n, canonA);
+            kern::lane::canonical_row(static_cast<int>(bt), base, n + 1, canonB);
           } else if (!w.r4 && g_pf_gu > 0 && g0 == 0 && n + g_pf_gu + 1 < nn) {
             neon_pf_bytes(base + static_cast<size_t>(n + g_pf_gu) * w.rb, 2 * w.rb);
           }
@@ -2561,7 +2570,7 @@ void gu_rows_sdot_i8mm(const GuWeights& w, int nn, int ncols, const float* x, in
       (void)canonB;
 #endif
       for (; n < nn; ++n) {
-        if (l4) kern::lane::canonical_row(static_cast<int>(bt), base, w.row0 + n, canonA);
+        if (l4) kern::lane::canonical_row(static_cast<int>(bt), base, n, canonA);
         else if (!w.r4 && g_pf_gu > 0 && g0 == 0 && n + g_pf_gu < nn) neon_pf_bytes(base + static_cast<size_t>(n + g_pf_gu) * w.rb, w.rb);
         for (int gi = 0; gi < gn; ++gi)
           accum_sdot_row1<T, NP>(dec_one(n, canonA, g0 + gi), xq_tile[gi], out_acc[n]);
@@ -2615,7 +2624,7 @@ void down_rows_sdot_i8mm(uint32_t type, const uint8_t* down, size_t rb, int nrow
     (void)arm_isa;
 #endif
     for (; i < nrows; ++i) {
-      if (g_pf_down > 0 && seg > 0 && i + g_pf_down < nrows) neon_pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, seg);
+      if (g_pf_down > 0 && seg > 0 && g_pf_down < nrows - i) neon_pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, seg);
       const uint8_t* r0 = down + static_cast<size_t>(i) * rb;
       float acc0[T] = {};
       for (int gi = 0; gi < gn; ++gi)
@@ -2724,12 +2733,12 @@ void gu_rows_neon_t(const GuWeights& w, int nn, int ncols, const float* x, int l
         else quant::nl3::row(static_cast<int>(w.type), mbase, w.row0 + n, dq_nl3);
         for (int gi = 0; gi < ng; ++gi) acc.add(load_w32_neon(dq_nl3 + 32 * gi), x, ldx, 32 * gi);
       } else if (l4) {
-        kern::lane::canonical_row(static_cast<int>(bt), base, w.row0 + n, canon_row);
+        kern::lane::canonical_row(static_cast<int>(bt), base, n, canon_row);
         for (int gi = 0; gi < ng; ++gi) acc.add(neon_dec_blk32(bt, canon_row, gi), x, ldx, 32 * gi);
       } else {
         const uint8_t* row = base + static_cast<size_t>(n) * w.rb;
         if (g_pf_gu > 0) {
-          const int q = n + g_pf_gu;
+          const int64_t q = static_cast<int64_t>(n) + g_pf_gu;
           const uint8_t* pr = q < nn ? base + static_cast<size_t>(q) * w.rb
                             : (which == 0 && q - nn < nn ? w.up + static_cast<size_t>(q - nn) * w.rb : nullptr);
           if (pr) neon_pf_bytes(pr, w.rb);
@@ -2774,10 +2783,6 @@ void gu_neon(const GuWeights& w, int nn, int ncols, const float* x, int ldx, int
       } else if (nl3) {
         ws.gate_mat = w.gate_mat ? w.gate_mat : w.gate;
         ws.up_mat = w.up_mat ? w.up_mat : w.up;
-        ws.row0 = w.row0 + n0;
-      } else if (l4) {
-        ws.gate = w.gate;
-        ws.up = w.up;
         ws.row0 = w.row0 + n0;
       } else {
         ws.gate = w.gate + static_cast<size_t>(n0) * w.rb;
@@ -2835,7 +2840,7 @@ void down_rows_neon_t(uint32_t type, const uint8_t* down, size_t rb, int nrows, 
   const int bb = info ? static_cast<int>(info->block_bytes) : 0;
   alignas(16) float dq_blk[256];
   for (int i = 0; i < nrows; ++i) {
-    if (g_pf_down > 0 && seg > 0 && i + g_pf_down < nrows) neon_pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, seg);
+    if (g_pf_down > 0 && seg > 0 && g_pf_down < nrows - i) neon_pf_bytes(down + static_cast<size_t>(i + g_pf_down) * rb, seg);
     const uint8_t* row = down + static_cast<size_t>(i) * rb;
     float32x4_t a0[T], a1[T];
     for (int t = 0; t < T; ++t) a0[t] = a1[t] = vdupq_n_f32(0.f);
@@ -3103,7 +3108,10 @@ bool r4_supported(uint32_t t) {
 }
 int r4_header_bytes(uint32_t t) { return kern::lane::base(static_cast<int>(t)) == static_cast<int>(kIQ2_S) ? 10 : 6; }
 
-void set_prefetch(int gu_rows, int down_rows) { g_pf_gu = gu_rows, g_pf_down = down_rows; }
+void set_prefetch(int gu_rows, int down_rows) {
+  g_pf_gu = std::clamp(gu_rows, 0, 4096);
+  g_pf_down = std::clamp(down_rows, 0, 4096);
+}
 void set_gu_noinline(bool on) { g_gu_ni = on; }
 void set_down_sparsity(float thr) { g_p2_thr = thr; }
 
@@ -3169,6 +3177,12 @@ void r4_decode_row(uint32_t t, const uint8_t* codes, const uint8_t* hdr, int nco
 
 void chunk_gate_up(Isa isa, const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh, Accum acc) {
   isa = clamp_isa(isa);
+  const bool is_l4_fmt = kern::lane::is_lane(static_cast<int>(w.type)) ||
+                         kern::lane::is_nl3(static_cast<int>(w.type)) ||
+                         kern::lane::is_nl4(static_cast<int>(w.type));
+  if (is_l4_fmt && (ncols != 2560 || nn <= 0 || (nn & 3) != 0))
+    fail("cpu_kernels: lane/NL3/NL4 gate_up type {} requires ncols == 2560 and nn % 4 == 0 (got ncols={}, nn={})",
+         w.type, ncols, nn);
 #if defined(VX_X86)
   const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.type)));
   const bool width_ok = (ncols % 256 == 0) ||
@@ -3220,6 +3234,12 @@ void chunk_down(Isa isa, uint32_t type, const uint8_t* down, size_t rb, int nrow
 
 void chunk_gate_up_q8(Isa isa, const GuWeights& w, int nn, int ncols, const float* x, int ldx, int T, float* h, int ldh) {
   isa = clamp_isa(isa);
+  const bool is_l4_fmt = kern::lane::is_lane(static_cast<int>(w.type)) ||
+                         kern::lane::is_nl3(static_cast<int>(w.type)) ||
+                         kern::lane::is_nl4(static_cast<int>(w.type));
+  if (is_l4_fmt && (ncols != 2560 || nn <= 0 || (nn & 3) != 0))
+    fail("cpu_kernels: lane/NL3/NL4 gate_up_q8 type {} requires ncols == 2560 and nn % 4 == 0 (got ncols={}, nn={})",
+         w.type, ncols, nn);
 #if defined(VX_ARM64)
   const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.type)));
   const bool width_ok = (ncols % 256 == 0) ||

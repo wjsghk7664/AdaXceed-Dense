@@ -1085,6 +1085,8 @@ struct DevQsaScratch {
   int32_t* blk = nullptr;
   size_t cap = 0;
   cudaStream_t owner_st = nullptr;
+  cudaEvent_t done_ev = nullptr;
+  bool ev_recorded = false;
   bool inited = false;
 };
 inline std::mutex& qsa_scratch_mutex() {
@@ -1101,7 +1103,10 @@ inline void release_qsa_select_scratch(int dev, cudaStream_t st = nullptr) noexc
   if (dev < 0 || dev >= 16) return;
   std::lock_guard<std::mutex> lk(detail_qsa_select::qsa_scratch_mutex());
   auto& s = detail_qsa_select::qsa_scratch_pool()[dev];
-  if (st == nullptr || s.owner_st == st) s.owner_st = nullptr;
+  if (st == nullptr || s.owner_st == st) {
+    s.owner_st = nullptr;
+    s.ev_recorded = false;
+  }
 }
 
 inline void launch_qsa_select(const WindowHeader* hdr, const Row* rows, int R, int max_n_blocks, const float* scores,
@@ -1115,6 +1120,8 @@ inline void launch_qsa_select(const WindowHeader* hdr, const Row* rows, int R, i
   }
   uint32_t* wk = ext_key;
   int32_t* wb = ext_blk;
+  std::unique_lock<std::mutex> lk(detail_qsa_select::qsa_scratch_mutex(), std::defer_lock);
+  detail_qsa_select::DevQsaScratch* scratch_used = nullptr;
   if (!wk || !wb) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
@@ -1129,15 +1136,24 @@ inline void launch_qsa_select(const WindowHeader* hdr, const Row* rows, int R, i
       return;
     }
     const size_t need_elems = static_cast<size_t>(R) * kQsaSelectParts * static_cast<size_t>(d.ix_top_blocks);
-    std::lock_guard<std::mutex> lk(detail_qsa_select::qsa_scratch_mutex());
+    lk.lock();
     detail_qsa_select::DevQsaScratch& s = detail_qsa_select::qsa_scratch_pool()[dev];
-    if (s.inited && s.owner_st != nullptr && s.owner_st != st) {
-      const cudaError_t qerr = cudaStreamQuery(s.owner_st);
-      if (qerr == cudaErrorInvalidResourceHandle) {
+    if (s.inited && s.owner_st != st && s.ev_recorded && s.done_ev != nullptr) {
+      const cudaError_t qerr = cudaEventQuery(s.done_ev);
+      if (qerr != cudaSuccess) {
         (void)cudaGetLastError();
-        s.owner_st = nullptr;
-      } else if (qerr != cudaSuccess) {
+        lk.unlock();
+        qsa_select_kernel<<<R, 1024, 0, st>>>(hdr, rows, scores, d, sel, n_sel, sel_stride);
+        return;
+      }
+      s.owner_st = nullptr;
+      s.ev_recorded = false;
+    }
+    if (!s.done_ev) {
+      if (cudaEventCreateWithFlags(&s.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+        s.done_ev = nullptr;
         (void)cudaGetLastError();
+        lk.unlock();
         qsa_select_kernel<<<R, 1024, 0, st>>>(hdr, rows, scores, d, sel, n_sel, sel_stride);
         return;
       }
@@ -1160,6 +1176,7 @@ inline void launch_qsa_select(const WindowHeader* hdr, const Row* rows, int R, i
         s.blk = nullptr;
         s.cap = 0;
         (void)cudaGetLastError();
+        lk.unlock();
         qsa_select_kernel<<<R, 1024, 0, st>>>(hdr, rows, scores, d, sel, n_sel, sel_stride);
         return;
       }
@@ -1169,9 +1186,17 @@ inline void launch_qsa_select(const WindowHeader* hdr, const Row* rows, int R, i
     s.inited = true;
     wk = s.key;
     wb = s.blk;
+    scratch_used = &s;
   }
   qsa_select_part_topk_kernel<<<dim3(kQsaSelectParts, static_cast<unsigned>(R)), 512, 0, st>>>(hdr, rows, scores, d, wk, wb);
   qsa_select_merge_kernel<<<static_cast<unsigned>(R), 1024, 0, st>>>(hdr, rows, wk, wb, d, sel, n_sel, sel_stride);
+  if (scratch_used && scratch_used->done_ev) {
+    scratch_used->ev_recorded = false;
+    if (cudaEventRecord(scratch_used->done_ev, st) == cudaSuccess)
+      scratch_used->ev_recorded = true;
+    else
+      (void)cudaGetLastError();
+  }
 }
 
 // Attention of one query head over the row's selected tokens (GQA), output gated by sigmoid(gate). fp16 K/V pages.
@@ -1294,7 +1319,12 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
   __shared__ int top_e[16];
   const int e = threadIdx.x, lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
   if (r >= hdr->n_rows) return;
-  const float lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  if (e < d.n_used) {
+    top_e[e] = e;
+    top_p[e] = 0.0;
+  }
+  const float raw_lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float lg = isnan(raw_lg) ? -INFINITY : raw_lg;
   // max
   float m = lg;
 #pragma unroll
@@ -1304,9 +1334,10 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
   m = lane < nw ? fsh[lane] : -INFINITY;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const bool m_fin = isfinite(m);
 #if VX_ARCH_SLOW_FP64
   if (use_fast_fp32_math(fast_fp32)) {
-    const float pef = e < d.n_expert ? expf(lg - m) : 0.f;
+    const float pef = (e < d.n_expert && m_fin) ? expf(lg - m) : 0.f;
     float sf = pef;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xffffffffu, sf, o);
@@ -1316,8 +1347,9 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
     sf = lane < nw ? fsh[lane] : 0.f;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) sf += __shfl_xor_sync(0xffffffffu, sf, o);
-    const float pf = pef / sf;
+    const float pf = (sf > 0.f) ? (pef / sf) : (1.f / static_cast<float>(d.n_used));
     float* top_pf = reinterpret_cast<float*>(top_p);
+    if (e < d.n_used) top_pf[e] = 0.f;
     bool taken = e >= d.n_expert;
     for (int k = 0; k < d.n_used; ++k) {
       float bv = taken ? -INFINITY : lg;
@@ -1351,7 +1383,7 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
       for (int k = 0; k < d.n_used; ++k) top += top_pf[k];
       for (int k = 0; k < d.n_used; ++k) {
         chosen[r * d.n_used + k] = top_e[k];
-        wts[r * d.n_used + k] = top_pf[k] / top;
+        wts[r * d.n_used + k] = (top > 0.f) ? (top_pf[k] / top) : (1.f / static_cast<float>(d.n_used));
       }
       sg[r] = sigmoid_f(sh_logit[r]);
     }
@@ -1359,7 +1391,7 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
   }
 #endif
   (void)fast_fp32;
-  const double pe = e < d.n_expert ? exp(static_cast<double>(lg - m)) : 0.0;
+  const double pe = (e < d.n_expert && m_fin) ? exp(static_cast<double>(lg - m)) : 0.0;
   double s = pe;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
@@ -1369,7 +1401,7 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
   s = lane < nw ? dsh[lane] : 0.0;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-  const double p = pe / s;
+  const double p = (s > 0.0) ? (pe / s) : (1.0 / static_cast<double>(d.n_used));
   // top-k by logit (= by p), ties: lower expert id
   bool taken = e >= d.n_expert;
   for (int k = 0; k < d.n_used; ++k) {
@@ -1404,7 +1436,7 @@ __device__ __forceinline__ void moe_route_row(const WindowHeader* hdr, const flo
     for (int k = 0; k < d.n_used; ++k) top += top_p[k];
     for (int k = 0; k < d.n_used; ++k) {
       chosen[r * d.n_used + k] = top_e[k];
-      wts[r * d.n_used + k] = static_cast<float>(top_p[k] / top);
+      wts[r * d.n_used + k] = static_cast<float>((top > 0.0) ? (top_p[k] / top) : (1.0 / static_cast<double>(d.n_used)));
     }
     sg[r] = sigmoid_f(sh_logit[r]);
   }
@@ -1432,7 +1464,8 @@ __device__ __forceinline__ void moe_route_row_v2(const WindowHeader* hdr, const 
   const int e = threadIdx.x, lane = e & 31, w = e >> 5, nw = blockDim.x >> 5;
   const int NU = d.n_used;
   if (r >= hdr->n_rows) return;
-  const float lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float raw_lg = e < d.n_expert ? logits[static_cast<int64_t>(r) * d.n_expert + e] : -INFINITY;
+  const float lg = isnan(raw_lg) ? -INFINITY : raw_lg;
   float m = lg;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -1455,9 +1488,10 @@ __device__ __forceinline__ void moe_route_row_v2(const WindowHeader* hdr, const 
   m = lane < nw ? fsh[lane] : -INFINITY;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const bool m_fin = isfinite(m);
 #if VX_ARCH_SLOW_FP64
   if (use_fast_fp32_math(fast_fp32)) {
-    const float pef = e < d.n_expert ? expf(lg - m) : 0.f;
+    const float pef = (e < d.n_expert && m_fin) ? expf(lg - m) : 0.f;
     float* spe_f = reinterpret_cast<float*>(spe);
     float* top_pf = reinterpret_cast<float*>(top_p);
     spe_f[e] = pef;
@@ -1492,22 +1526,23 @@ __device__ __forceinline__ void moe_route_row_v2(const WindowHeader* hdr, const 
       }
     }
     if (lane < NU) {
-      top_e[lane] = mine;
-      top_pf[lane] = spe_f[mine] / sf;
+      const int safe_e = (mine >= 0 && mine < d.n_expert) ? mine : lane;
+      top_e[lane] = safe_e;
+      top_pf[lane] = (sf > 0.f) ? (spe_f[safe_e] / sf) : (1.f / static_cast<float>(NU));
     }
     __syncwarp();
     float top = 0.f;
     for (int k = 0; k < NU; ++k) top += top_pf[k];
     if (lane < NU) {
       chosen[r * NU + lane] = top_e[lane];
-      wts[r * NU + lane] = top_pf[lane] / top;
+      wts[r * NU + lane] = (top > 0.f) ? (top_pf[lane] / top) : (1.f / static_cast<float>(NU));
     }
     if (lane == 0) sg[r] = sigmoid_f(sh_logit[r]);
     return;
   }
 #endif
   (void)fast_fp32;
-  const double pe = e < d.n_expert ? exp(static_cast<double>(lg - m)) : 0.0;
+  const double pe = (e < d.n_expert && m_fin) ? exp(static_cast<double>(lg - m)) : 0.0;
   spe[e] = pe;
   double s = pe;
 #pragma unroll
@@ -1540,15 +1575,16 @@ __device__ __forceinline__ void moe_route_row_v2(const WindowHeader* hdr, const 
     }
   }
   if (lane < NU) {
-    top_e[lane] = mine;
-    top_p[lane] = spe[mine] / s;
+    const int safe_e = (mine >= 0 && mine < d.n_expert) ? mine : lane;
+    top_e[lane] = safe_e;
+    top_p[lane] = (s > 0.0) ? (spe[safe_e] / s) : (1.0 / static_cast<double>(NU));
   }
   __syncwarp();
   double top = 0;
   for (int k = 0; k < NU; ++k) top += top_p[k];
   if (lane < NU) {
     chosen[r * NU + lane] = top_e[lane];
-    wts[r * NU + lane] = static_cast<float>(top_p[lane] / top);
+    wts[r * NU + lane] = static_cast<float>((top > 0.0) ? (top_p[lane] / top) : (1.0 / static_cast<double>(NU)));
   }
   if (lane == 0) sg[r] = sigmoid_f(sh_logit[r]);
 }
@@ -1990,7 +2026,7 @@ inline constexpr int kCombineU = 16;
   int bi = 0x7fffffff;
   for (int k = 0; k < nb; ++k)
     if (pv[r * nb + k] > bv || (pv[r * nb + k] == bv && pi[r * nb + k] < bi)) bv = pv[r * nb + k], bi = pi[r * nb + k];
-  out[r] = bi;
+  out[r] = (bi >= 0 && bi < 0x7fffffff) ? bi : 0;
 }
 
 // GPU timestamp (globaltimer, ns) - after Strata gpu_stamp_kernel (commit 8183c6b6, verify_kernels.cu, MIT).

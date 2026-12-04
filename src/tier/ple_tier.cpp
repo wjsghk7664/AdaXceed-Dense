@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <limits>
 
 #include "core/error.h"
 #include "platform/platform.h"
@@ -13,21 +14,38 @@ namespace vx::tier {
 PleTier::PleTier(const std::filesystem::path& file, uint64_t table_offset, uint64_t row_bytes, uint64_t n_rows, uint64_t cache_bytes, int qd)
     : off_(table_offset), row_bytes_(row_bytes), n_rows_(n_rows), cap_(row_bytes ? cache_bytes / row_bytes : 0) {
   if (!row_bytes_) fail("PLE tier: row size 0");
+  if (n_rows_ > std::numeric_limits<uint64_t>::max() / row_bytes_)
+    fail("PLE tier: table size overflow");
+  const uint64_t table_bytes = n_rows_ * row_bytes_;
+  if (off_ > std::numeric_limits<uint64_t>::max() - table_bytes)
+    fail("PLE tier: table offset overflow");
+  if (cap_ > std::numeric_limits<size_t>::max() / row_bytes_)
+    fail("PLE tier: cache size overflow");
   q_ = std::make_unique<SsdQueue>(std::max(16, qd));
   file_ = q_->open(file);
-  if (off_ + n_rows_ * row_bytes_ > q_->file_size(file_)) fail("PLE tier: table beyond the file");
+  if (off_ + table_bytes > q_->file_size(file_)) fail("PLE tier: table beyond the file");
   span_ = align_up(row_bytes_) + kAlign;  // a row starting anywhere spans at most this many bytes of pages
+  struct BounceGuard {
+    std::vector<uint8_t*>& v;
+    bool armed = true;
+    ~BounceGuard() {
+      if (!armed) return;
+      for (uint8_t* b : v) platform::free_aligned_bytes(b);
+      v.clear();
+    }
+  } bg{bounce_};
   for (int b = 0; b < q_->depth(); ++b) {
     bounce_.push_back(static_cast<uint8_t*>(platform::aligned_bytes(span_, kAlign)));
     bfree_.push_back(b);
   }
   bounce_row_.assign(bounce_.size(), -1);
-  arena_.resize(cap_ * row_bytes_);
-  slot_row_.assign(cap_, -1);
-  ref_.assign(cap_, 0);
-  pre_.assign(cap_, 0);
-  where_.reserve(cap_);
+  arena_.resize(static_cast<size_t>(cap_ * row_bytes_));
+  slot_row_.assign(static_cast<size_t>(cap_), -1);
+  ref_.assign(static_cast<size_t>(cap_), 0);
+  pre_.assign(static_cast<size_t>(cap_), 0);
+  where_.reserve(static_cast<size_t>(cap_));
   th_ = std::thread([this] { loop(); });
+  bg.armed = false;
 }
 
 PleTier::~PleTier() {
@@ -39,18 +57,30 @@ PleTier::~PleTier() {
   th_.join();
   std::lock_guard<std::mutex> g(mu_);
   wanted_.clear();
+  bool drained_ok = true;
   while (!inflight_.empty() && q_->in_flight() > 0) {
+    const int before = q_->in_flight();
     try {
       collect(true);  // drain in-flight reads before freeing bounce buffers
     } catch (...) {
-      // collect() already erased the failed inflight_ entry before throwing
+      // collect() already erased a failed entry when a completion was drained; if the
+      // queue made no progress, stop spinning and avoid freeing bounce buffers under DMA.
+      if (q_->in_flight() >= before) {
+        drained_ok = false;
+        break;
+      }
     }
   }
   inflight_.clear();
-  for (uint8_t* b : bounce_) platform::free_aligned_bytes(b);
+  if (drained_ok) {
+    for (uint8_t* b : bounce_) platform::free_aligned_bytes(b);
+  }
 }
 
-double PleTier::ssd_gbs() const { return q_->meter().service_gbs(); }
+double PleTier::ssd_gbs() const {
+  std::lock_guard<std::mutex> g(mu_);
+  return q_->meter().service_gbs();
+}
 
 void PleTier::issue(int64_t row, bool demand) {
   if (row < 0 || static_cast<uint64_t>(row) >= n_rows_) fail("PLE tier: row {} outside the table ({} rows)", row, n_rows_);
@@ -103,6 +133,9 @@ void PleTier::insert(int64_t row, const uint8_t* src) {
 void PleTier::collect(bool wait) {
   std::vector<SsdDone> done;
   q_->poll(done, wait && !inflight_.empty());
+  bool saw_err = false;
+  int64_t err_row = -1;
+  int64_t err_res = 0;
   for (const SsdDone& d : done) {
     const int b = static_cast<int>(d.tag);
     const int64_t row = bounce_row_[static_cast<size_t>(b)];
@@ -113,7 +146,12 @@ void PleTier::collect(bool wait) {
       bounce_row_[static_cast<size_t>(b)] = -1;
       bfree_.push_back(b);
       fault_ = true;
-      fail("PLE tier: short read of row {} ({} bytes)", row, d.res);
+      if (!saw_err) {
+        saw_err = true;
+        err_row = row;
+        err_res = d.res;
+      }
+      continue;
     }
     const uint8_t* row_ptr = bounce_[static_cast<size_t>(b)] + (at - page);
     insert(row, row_ptr);
@@ -129,6 +167,7 @@ void PleTier::collect(bool wait) {
     bounce_row_[static_cast<size_t>(b)] = -1;
     bfree_.push_back(b);
   }
+  if (saw_err) fail("PLE tier: short read of row {} ({} bytes)", err_row, err_res);
   // prefetch rows waiting for a bounce
   while (!wanted_.empty() && !bfree_.empty()) {
     const int64_t r = wanted_.back();
@@ -150,6 +189,7 @@ void PleTier::prefetch(const int64_t* ids, int n) {
 void PleTier::gather(const int64_t* ids, uint8_t* const* dst, int n) {
   std::unique_lock<std::mutex> lk(mu_);
   if (fault_) fail("PLE tier: background IO fault");
+  if (n <= 0) return;
   ++st_.calls;
   st_.rows += static_cast<uint64_t>(n);
   try {
@@ -213,7 +253,7 @@ double PleTier::value_per_byte(double windows_per_s) const {
   if (!reuse_rows_ || windows_per_s <= 0) return 0.0;
   const double reuse = static_cast<double>(reuse_hits_) / static_cast<double>(reuse_rows_);  // rows served from earlier windows
   const double exposure = st_.rows ? static_cast<double>(st_.waited + st_.cold) / static_cast<double>(st_.rows) : 1.0;
-  const double t_us = static_cast<double>(kAlign) / (std::max(0.01, ssd_gbs()) * 1e3) + 100.0;
+  const double t_us = static_cast<double>(kAlign) / (std::max(0.01, q_->meter().service_gbs()) * 1e3) + 100.0;
   // per window: rows of the window x reuse share x saved read time x exposure, spread over the cache's bytes
   const double rows_per_window = st_.calls ? static_cast<double>(st_.rows) / static_cast<double>(st_.calls) : 0.0;
   return cap_ ? rows_per_window * reuse * t_us * exposure / static_cast<double>(cap_ * row_bytes_) : 0.0;

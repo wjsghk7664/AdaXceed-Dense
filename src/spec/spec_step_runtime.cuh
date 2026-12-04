@@ -76,10 +76,10 @@
     }
     if (std::find(covered.begin(), covered.end(), false) != covered.end()) fail("spec: uncovered Tree rows");
     // fill uses E.epoch without increment. E.fill_inputs was the sole main-epoch owner.
-    const bool need_ple = !vx_s7_opt_on() || E->ple_layer >= 0;
+    // Pass main=true so E->d_hdr is always updated (fill() guards PLE reads with E->ple_layer >= 0).
     const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
     const bool defer_ple = late_ple;
-    fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), need_ple, {}, {}, {}, 0.f, defer_ple);
+    fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
     E->graph_key_offset = vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0;
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
@@ -179,8 +179,9 @@
         if (l2_dev) l2_layer = c.layer;
         main_moe(c.layer, E->L.at(c.layer), R);
         if (dflash2_tap_buf && E->last_stage) {
-          dflash2::enqueue_tap_hc4_mean(c.layer, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-          if (c.layer == 45 && dflash2_sess)
+          const int gl = E->lb + c.layer;
+          dflash2::enqueue_tap_hc4_mean(gl, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (gl == 45 && dflash2_sess)
             dflash2::enqueue_l45_signal(dflash2_sess, st);
         }
         return true;
@@ -228,9 +229,10 @@
         parent = ri;
       }
       h_creq[i] = {p.base_req, static_cast<int>(p.rows.size()) - tr.certain, offset, 0};
-      for (size_t j = static_cast<size_t>(tr.certain); j < p.rows.size(); ++j)
-        h_cent[offset++] = {pw_overlap() ? attached_tree.rows[static_cast<size_t>(p.rows[j])].slot : p.rows[j],  // L1: slot (half)
-                            base.pos + static_cast<int>(j)};
+      for (size_t j = static_cast<size_t>(tr.certain); j < p.rows.size(); ++j) {
+        const int slot = attached_tree.rows[static_cast<size_t>(p.rows[j])].slot;
+        h_cent[offset++] = {slot >= 0 ? slot : p.rows[j], base.pos + static_cast<int>(j)};
+      }
     }
     // Resolve a previous prefill's unknown tail before replacing its pending HCH.
     if (mtp && !m_tp_active) for (const auto& p : paths) {
@@ -326,6 +328,13 @@
   }
 
   void abort_uncommitted_verify() noexcept {
+    // Settle/abort any live L1 pw_pend/pw_q BEFORE clearing attached_window_live/done, since non-restore
+    // pw_pend stages require attached_window_live to commit acc consistently with terminal stage N-1.
+    if (pipeline && pw_has_inflight()) {
+      try {
+        pw_abort_inflight();
+      } catch (...) {}
+    }
     attached_window_live = false;
     attached_window_done = false;
     for (auto* stage : controller_stages) {
@@ -352,15 +361,50 @@
   // ---- requests --------------------------------------------------------------------------------------------------------
   int open_request() {
     drop_pass0();
+    struct OpenDevGuard {
+      int dev = -1;
+      OpenDevGuard() {
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+          (void)cudaGetLastError();
+          dev = -1;
+        }
+      }
+      ~OpenDevGuard() noexcept {
+        if (dev >= 0) (void)cudaSetDevice(dev);
+      }
+    } dev_guard;
     const int s = pipeline ? pipeline->open_request() : E->open_request();
     if (s < 0) return -1;
+    struct OpenRollback {
+      Impl* self;
+      int slot;
+      bool committed = false;
+      ~OpenRollback() noexcept {
+        if (committed) return;
+        try {
+          if (self->pipeline) {
+            for (auto* stage : self->controller_stages) {
+              if (stage && static_cast<size_t>(slot) < stage->reqs.size()) stage->reqs[static_cast<size_t>(slot)] = {};
+            }
+          }
+          if (static_cast<size_t>(slot) < self->reqs.size()) self->reqs[static_cast<size_t>(slot)] = {};
+          if (self->pipeline) self->pipeline->close_request(slot);
+          else if (self->eng) self->eng->close_request(slot);
+        } catch (...) {
+        }
+      }
+    } rollback{this, s, false};
     if (pipeline) for (auto* stage : controller_stages) {
       stage->reqs.at(static_cast<size_t>(s)) = {};
       auto& q = stage->reqs.at(static_cast<size_t>(s));
       q.used = true; q.base_req = s; q.generation = ++stage->request_serial;
-      if (stage->mtp && stage != this) {
+      if (stage != this) {
         VX_CK(cudaSetDevice(stage->prepared_device));
-        VX_CK(cudaMemset(stage->mp.raw_keys + static_cast<size_t>(s) * 4 * stage->D.ix_dim, 0, sizeof(float) * 4 * stage->D.ix_dim));
+        if (stage->mtp) {
+          VX_CK(cudaMemsetAsync(stage->mp.raw_keys + static_cast<size_t>(s) * 4 * stage->D.ix_dim, 0,
+                                sizeof(float) * 4 * stage->D.ix_dim, stage->st));
+        }
+        stage->lsa_state.invalidate(stage->st);
       }
     }
     VX_CK(cudaSetDevice(E->cfg.device));
@@ -368,9 +412,14 @@
     reqs[static_cast<size_t>(s)].used = true;
     reqs[static_cast<size_t>(s)].generation = ++request_serial;
     reqs[static_cast<size_t>(s)].base_req = s;
-    if (mtp) VX_CK(cudaMemset(mp.raw_keys + static_cast<size_t>(s) * 4 * D.ix_dim, 0, sizeof(float) * 4 * D.ix_dim));
+    if (mtp) {
+      VX_CK(cudaMemsetAsync(mp.raw_keys + static_cast<size_t>(s) * 4 * D.ix_dim, 0,
+                            sizeof(float) * 4 * D.ix_dim, st));
+    }
+    lsa_state.invalidate(st);
     side_reset_req(s);
     if (dflash2_sess) dflash2::reset_req(dflash2_sess, s);
+    rollback.committed = true;
     return s;
   }
   SReq& rq(int req) {
@@ -483,7 +532,11 @@
     for (size_t i = 0; i < q.hist.size(); ++i) if (q.hist[i] == E->eos) base.last_eos = static_cast<int>(i);
     const int end_pos = start + static_cast<int>(tokens.size());
     if (E->kv_pool.enabled) E->ensure_kv_pages(base_req, end_pos, start);
-    if (pp)  // every stage keeps the request's history and position alike (each executor advances its own copy)
+    if (pp) {  // every stage keeps the request's history and position alike (each executor advances its own copy)
+      struct PrefillDevGuard {
+        int dev;
+        ~PrefillDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+      } pf_dev_guard{prepared_device};
       for (size_t k = 0; k + 1 < pipeline->n_stages(); ++k) {
         auto& se = pipeline->stage(k).impl();
         auto& sb = se.reqs.at(static_cast<size_t>(base_req));
@@ -494,7 +547,8 @@
           se.ensure_kv_pages(base_req, end_pos, start);
         }
       }
-    if (pp) VX_CK(cudaSetDevice(prepared_device));
+      VX_CK(cudaSetDevice(prepared_device));
+    }
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
     input.req = base_req; input.tokens = tokens; input.all_logits = all != nullptr;
@@ -610,6 +664,10 @@
                 if (use_p2p) {
                   VX_CK(cudaMemcpyPeerAsync(dst_p, stg->prepared_device, src_hch, prepared_device, sizeof(float) * D.HCH, st));
                 } else {
+                  struct DevRestore {
+                    int dev;
+                    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+                  } dev_restore{prepared_device};
                   if (h_pend_tmp.empty()) {
                     h_pend_tmp.resize(static_cast<size_t>(D.HCH));
                     VX_CK(cudaSetDevice(prepared_device));
@@ -618,7 +676,6 @@
                   }
                   VX_CK(cudaSetDevice(stg->prepared_device));
                   VX_CK(cudaMemcpy(dst_p, h_pend_tmp.data(), sizeof(float) * D.HCH, cudaMemcpyHostToDevice));
-                  VX_CK(cudaSetDevice(prepared_device));
                 }
               }
             }
@@ -632,6 +689,7 @@
         consumed += static_cast<size_t>(take);
         q.pos = start + static_cast<int>(consumed);  // staged only; public methods remain sealed
         if (mtp) {
+          if (term_tpep && m_tp_active && controller_stages.size() > 1) VX_CK(cudaStreamSynchronize(st));
           run_true_steps({req}, true, {}, {}, MtpStepKind::PrefixCacheOnly);
           dbg("true steps");
           if (q.n_mtp + static_cast<int>(q.pend.size()) != q.pos) fail("spec: incomplete MTP HCH consumption");
@@ -683,6 +741,7 @@
           r.req = base_req, r.tokens = tokens;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
+          r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
           if (term_tpep && in_term_grp && mb && m_tp_active &&
               k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
@@ -733,6 +792,7 @@
       if (dflash2_sess && (!input.hch.d2_taps_needed || d2_tapped_rows != tokens.size())) {
         dflash2::invalidate_req(dflash2_sess, req);
       }
+      if (side_pool) side_reset_req(req);
       if (!s4_drained || consumed != tokens.size() || base.pos != q.pos || base.hist != q.hist ||
           (mtp && q.n_mtp + static_cast<int>(q.pend.size()) != q.pos))
         fail("spec: prefill ended before target/MTP state converged");
@@ -798,6 +858,23 @@
           close_failed = true; closing = true;
           throw;
         }
+      }
+      lsa_state.invalidate(st);
+      if (pipeline) {
+        for (auto* stage : controller_stages) {
+          if (stage && stage != this) {
+            if (stage->prepared_device >= 0 && cudaSetDevice(stage->prepared_device) == cudaSuccess) {
+              stage->lsa_state.invalidate(stage->st);
+            } else {
+              (void)cudaGetLastError();
+            }
+            if (req >= 0 && static_cast<size_t>(req) < stage->reqs.size()) {
+              stage->reqs[static_cast<size_t>(req)].used = false;
+              stage->reqs[static_cast<size_t>(req)].pend.clear();
+            }
+          }
+        }
+        (void)cudaSetDevice(prepared_device);
       }
       base.used = false; q.used = false; q.pend.clear(); p0.live = false;
       if (pp)
@@ -957,6 +1034,7 @@
       }
       const int R = bucket_for(buckets, k);
       fill_main(rows, {{0, k, k, req}}, R, 4 * k);
+      if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
       double ms = 0;
       launch_main(R, k, &ms);
       wstats.windows++, wstats.rows += k, wstats.ms += ms;
@@ -979,6 +1057,14 @@
         // This is a certain prefill, so no draft pass 0 is launched here. The
         // final pending HCH remains unknown; a following chunk resolves it.
         accepted.next_token = 0;
+        struct SideD2hGuard {
+          Impl* self;
+          bool active = false;
+          ~SideD2hGuard() {
+            if (!active) return;
+            try { self->side_wait_d2h(); } catch (...) {}
+          }
+        } side_d2h_guard{this, false};
         if (side_pool) {
           std::vector<int> srows(static_cast<size_t>(k)), spos(static_cast<size_t>(k));
           std::vector<int32_t> stoks(static_cast<size_t>(k));
@@ -988,15 +1074,21 @@
             stoks[static_cast<size_t>(j)] = tokens[i + static_cast<size_t>(j)];
           }
           side_record_commit(req, E->hyper, srows, spos, stoks, /*is_prefill_chunk=*/true);
+          side_d2h_guard.active = true;
         }
         if (dflash2_sess && dflash2_tap_buf) {
           std::vector<int> dpos(static_cast<size_t>(k));
           for (int j = 0; j < k; ++j) dpos[static_cast<size_t>(j)] = C + j;
           dflash2::on_commit(dflash2_sess, req, dflash2_tap_buf, nullptr, dpos.data(),
                              tokens.data() + i, k, /*is_prefill=*/true, st);
+        } else if (dflash2_sess) {
+          dflash2::invalidate_req(dflash2_sess, req);
         }
         commit_pipeline({accepted}, false);
-        if (side_pool) side_wait_d2h();
+        if (side_d2h_guard.active) {
+          side_d2h_guard.active = false;
+          side_wait_d2h();
+        }
         if (mtp) {
           if (!final_chunk) continue_slot(req, tokens[i + static_cast<size_t>(k)]);
           if (route == PrefillRoute::Existing && mtp_prefix_supported()) {
@@ -1021,8 +1113,8 @@
           const int pos = C + j;
           const bool next_known = !(final_chunk && j == k - 1);
           const int prow = static_cast<int>(q.pend.size());
-          if (prow > Rm) fail("spec: too many pending MTP steps");
-          VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * (Rm + 1) + prow) * D.HCH, hyper + static_cast<size_t>(j) * D.HCH,
+          if (prow >= pend_stride()) fail("spec: too many pending MTP steps");
+          VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH, hyper + static_cast<size_t>(j) * D.HCH,
                                 sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
           q.pend.push_back({pos, next_known ? tok(pos + 1) : -1, prow});
         }
@@ -1032,6 +1124,8 @@
         for (int j = 0; j < k; ++j) dpos[static_cast<size_t>(j)] = C + j;
         dflash2::on_commit(dflash2_sess, req, dflash2_tap_buf, nullptr, dpos.data(),
                            tokens.data() + i, k, /*is_prefill=*/true, st);
+      } else if (dflash2_sess) {
+        dflash2::invalidate_req(dflash2_sess, req);
       }
       for (int j = 0; j < k; ++j) q.hist.push_back(tokens[i + static_cast<size_t>(j)]);
       q.pos += k;
@@ -1179,6 +1273,10 @@
         const auto& old = q.pend.back();
         if (old.row != 0) {
           if (m_tp_active && pipeline && controller_stages.size() > 1) {
+            struct DevRestore {
+              int dev;
+              ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+            } dev_restore{prepared_device};
             for (size_t k = pipeline->tp_begin(); k < controller_stages.size(); ++k) {
               auto* stg = controller_stages[k];
               if (!stg || !stg->m_tp_active) continue;
@@ -1188,7 +1286,6 @@
                                     sizeof(float) * stg->D.HCH, cudaMemcpyDeviceToDevice, stg->st));
               if (!vx_commit_fuse_on()) VX_CK(cudaStreamSynchronize(stg->st));
             }
-            VX_CK(cudaSetDevice(prepared_device));
           } else {
             VX_CK(cudaMemcpyAsync(d_pend + static_cast<size_t>(rs[i]) * static_cast<size_t>(pend_stride()) * D.HCH,
                                   d_pend + (static_cast<size_t>(rs[i]) * static_cast<size_t>(pend_stride()) + old.row) * D.HCH, sizeof(float) * D.HCH,
@@ -1349,6 +1446,14 @@
                                const std::vector<const SamplerConfig*>& cfgs, const std::vector<const SamplerState*>& sts,
                                std::vector<Decider*>& decs) {
     const size_t N = rs.size();
+    if (roots.size() != N || pols.size() != N || cfgs.size() != N || sts.size() != N || decs.size() != N)
+      fail("spec: draft() input vector size mismatch (reqs={})", N);
+    for (size_t i = 0; i < N; ++i) {
+      if (roots[i] < 0 || roots[i] >= D.vocab)
+        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], D.vocab);
+      for (size_t j = i + 1; j < N; ++j)
+        if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
+    }
     std::vector<DraftTree> out(N);
     if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
       const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
@@ -1669,7 +1774,27 @@
     std::vector<int32_t> root_dev(N, -1);
     const int ds_cap = std::max(sc.max_req, 1);
     int ds_used = 0;
-    int qnext = 0;
+    int qbase = 0;
+    int qend = ds_qcap;
+    if (ds_on && ds_qcap >= 2 * Rm) {
+      bool half0_used = false, half1_used = false;
+      for (int l = 0; l < 2; ++l) {
+        if (!pp_lane[l].active) continue;
+        for (int r_id : pp_lane[l].reqs) {
+          if (r_id < 0 || static_cast<size_t>(r_id) >= reqs.size()) continue;
+          for (int sl : reqs[static_cast<size_t>(r_id)].qslot) {
+            if (sl >= 0 && sl < Rm) half0_used = true;
+            else if (sl >= Rm && sl < 2 * Rm) half1_used = true;
+          }
+        }
+      }
+      if (half0_used && half1_used) {
+        fail_resource(N > 0 ? rs[0] : -1, "spec: both device-sampler q' halves are occupied by in-flight PP lanes");
+      }
+      qbase = half0_used ? Rm : 0;
+      qend = qbase + Rm;
+    }
+    int qnext = qbase;
     for (size_t i = 0; i < N; ++i) {
       const SamplerConfig& c = *cfgs[i];
       const bool shaped = c.grammar || c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f ||
@@ -1689,7 +1814,7 @@
       rq(rs[i]).mslot.clear();
       rq(rs[i]).mnext = 1;
       if (dev_q[i]) {
-        if (qnext >= ds_qcap) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", ds_qcap);
+        if (qnext >= qend) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", qend - qbase);
         root_dev[i] = qnext++;
       }
       if (dev_det[i]) root_dev[i] = ds_qcap + static_cast<int>(i);  // a temporary slot within ds_qall
@@ -2203,7 +2328,7 @@
           const DraftTree& t = bs[i].tree();
           for (size_t j = 0; j < nodes.size(); ++j, ++row) {
             const int32_t v = nodes[j];
-            if (qnext >= ds_qcap) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", ds_qcap);
+            if (qnext >= qend) fail_resource(rs[i], "spec: more sampled drafter rows than the device sampler holds ({})", qend - qbase);
             const int slot = qnext++;
             VX_CK(cudaMemcpyAsync(ds_qrows + static_cast<size_t>(slot) * D.vocab, logits + static_cast<size_t>(row) * D.vocab, sizeof(float) * D.vocab,
                                   cudaMemcpyDeviceToDevice, st));
@@ -2376,6 +2501,12 @@
   std::vector<std::vector<float>> drafter_logits(int req, const DraftTree& t, const std::vector<int32_t>& nodes) {
     if (m_pph) fail("spec: drafter_logits needs the full-vocabulary draft head (not --draft-pph)");
     if (!mtp) fail("spec: no drafter");
+    if (t.nodes.empty()) fail("spec: drafter_logits called with empty tree");
+    for (int32_t v : nodes) {
+      if (v < 0 || static_cast<size_t>(v) >= t.nodes.size())
+        fail("spec: drafter_logits node index {} out of range (size {})", v, t.nodes.size());
+    }
+    drop_pass0();
     SReq& q = rq(req);
     if (!q.pend.empty()) {  // first call: true steps up to the root
       if (q.pend.back().token >= 0) fail("spec: request {} is not waiting for a root", req);
@@ -2460,8 +2591,12 @@
     PpLaneRec& O = pp_lane[1 - lane];
     if (L.active) fail("pp-lane: lane {} already active", lane);
     if (pw_overlap()) pw_require_idle();
+    if (items.empty()) fail("spec: verify() called with empty items");
     if (static_cast<int>(items.size()) > nreq_grid())
       fail_resource(items.back().req, "spec: {} requests in a window, the limit is {}", items.size(), nreq_grid());
+    for (const auto& item : items) {
+      if (!item.tree || item.tree->nodes.empty()) fail("spec: verify item for request {} has null/empty tree", item.req);
+    }
     for (size_t a = 0; a < items.size(); ++a)
       for (size_t b = a + 1; b < items.size(); ++b)
         if (items[a].req == items[b].req) fail("spec: request {} twice in one window", items[a].req);
@@ -2570,9 +2705,9 @@
         last_row_of = O.row_of;
         last_reqs = O.reqs;
         l3_prebuild_tests(O.items_copy, O.R);
-        pp_begin_last(O);
+        pp_begin_last(1 - lane, O);
       }
-      pp_begin_prefix(L);
+      pp_begin_prefix(lane, L);
     } catch (...) {
       pp_abort_lanes();
       throw;
@@ -2591,67 +2726,68 @@
         last_row_of = L.row_of;
         last_reqs = L.reqs;
         l3_prebuild_tests(items, L.R);
-        pp_begin_last(L);
+        pp_begin_last(lane, L);
       }
       gpu::Engine& el = pipeline->stage(N - 1);
       VX_CK(cudaSetDevice(el.device()));
       L.out_last = {};
+      L.ended_last = true;
       el.end_run(L.w, L.out_last, false);
+      VX_CK(cudaSetDevice(prepared_device));
+      last_rows = L.rows;
+      last_row_of = L.row_of;
+      last_reqs = L.reqs;
+      main_last_R = L.R;
+      main_logits_deferred = false;
+      if (L.out_last.next.size() != static_cast<size_t>(L.n_rows)) fail("spec: incomplete pipeline output (pp-lane)");
+      std::copy(L.out_last.next.begin(), L.out_last.next.end(), h_out);
+      std::fill(h_pruned, h_pruned + L.R, 0);
+      VerifyOut vo;
+      vo.rows = L.n_rows;
+      vo.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - L.t_start).count();
+      const auto t_post = std::chrono::steady_clock::now();
+      size_t sb = 0;
+      const auto before = stats_valid ? stats_after : read_stats(&sb);
+      const auto after = read_stats(&sb);
+      stats_after = after;
+      stats_valid = true;
+      vo.d2h_bytes = 2 * sizeof(int32_t) * static_cast<size_t>(L.R) + sb;
+      vo.misses = after.misses >= before.misses ? (after.misses - before.misses) : 0;
+      vo.miss_bytes = after.miss_bytes >= before.miss_bytes ? (after.miss_bytes - before.miss_bytes) : 0;
+      vo.overflow = after.overflow >= before.overflow ? (after.overflow - before.overflow) : 0;
+      vo.pruned_rows = 0;
+      vo.cells = after.cells >= before.cells ? (after.cells - before.cells) : 0;
+      wstats.windows++;
+      wstats.rows += L.n_rows;
+      wstats.ms += vo.ms;
+      wstats.misses += vo.misses;
+      wstats.miss_bytes += vo.miss_bytes;
+      wstats.overflow += vo.overflow;
+      wstats.cells += vo.cells;
+      vo.nodes.assign(items.size(), {});
+      for (size_t it = 0; it < items.size(); ++it) vo.nodes[it].assign(items[it].tree->nodes.size(), {});
+      for (int r = 0; r < L.n_rows; ++r) {
+        const VRow& vr = L.rows[static_cast<size_t>(r)];
+        RowOut& o = vo.nodes[static_cast<size_t>(vr.item)][static_cast<size_t>(vr.node)];
+        o.argmax = h_out[r];
+        o.pruned = false;
+        if (items[static_cast<size_t>(vr.item)].want_logits) {
+          ensure_main_logits();
+          o.logits.resize(static_cast<size_t>(D.vocab));
+          VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab,
+                           cudaMemcpyDeviceToHost));
+          vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
+        }
+      }
+      if (dsamp) device_walk(items, vo);
+      if (l3_htests) l3_htests->n = 0;
+      l3_graph_ready = false;
+      vo.post_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post).count();
+      return vo;
     } catch (...) {
       pp_abort_lanes();
       throw;
     }
-    VX_CK(cudaSetDevice(prepared_device));
-    last_rows = L.rows;
-    last_row_of = L.row_of;
-    last_reqs = L.reqs;
-    main_last_R = L.R;
-    main_logits_deferred = false;
-    if (L.out_last.next.size() != static_cast<size_t>(L.n_rows)) fail("spec: incomplete pipeline output (pp-lane)");
-    std::copy(L.out_last.next.begin(), L.out_last.next.end(), h_out);
-    std::fill(h_pruned, h_pruned + L.R, 0);
-    VerifyOut vo;
-    vo.rows = L.n_rows;
-    vo.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - L.t_start).count();
-    const auto t_post = std::chrono::steady_clock::now();
-    size_t sb = 0;
-    const auto before = stats_valid ? stats_after : read_stats(&sb);
-    const auto after = read_stats(&sb);
-    stats_after = after;
-    stats_valid = true;
-    vo.d2h_bytes = 2 * sizeof(int32_t) * static_cast<size_t>(L.R) + sb;
-    vo.misses = after.misses >= before.misses ? (after.misses - before.misses) : 0;
-    vo.miss_bytes = after.miss_bytes >= before.miss_bytes ? (after.miss_bytes - before.miss_bytes) : 0;
-    vo.overflow = after.overflow >= before.overflow ? (after.overflow - before.overflow) : 0;
-    vo.pruned_rows = 0;
-    vo.cells = after.cells >= before.cells ? (after.cells - before.cells) : 0;
-    wstats.windows++;
-    wstats.rows += L.n_rows;
-    wstats.ms += vo.ms;
-    wstats.misses += vo.misses;
-    wstats.miss_bytes += vo.miss_bytes;
-    wstats.overflow += vo.overflow;
-    wstats.cells += vo.cells;
-    vo.nodes.assign(items.size(), {});
-    for (size_t it = 0; it < items.size(); ++it) vo.nodes[it].assign(items[it].tree->nodes.size(), {});
-    for (int r = 0; r < L.n_rows; ++r) {
-      const VRow& vr = L.rows[static_cast<size_t>(r)];
-      RowOut& o = vo.nodes[static_cast<size_t>(vr.item)][static_cast<size_t>(vr.node)];
-      o.argmax = h_out[r];
-      o.pruned = false;
-      if (items[static_cast<size_t>(vr.item)].want_logits) {
-        ensure_main_logits();
-        o.logits.resize(static_cast<size_t>(D.vocab));
-        VX_CK(cudaMemcpy(o.logits.data(), logits + static_cast<size_t>(r) * D.vocab, sizeof(float) * D.vocab,
-                         cudaMemcpyDeviceToHost));
-        vo.d2h_bytes += sizeof(float) * static_cast<size_t>(D.vocab);
-      }
-    }
-    if (dsamp) device_walk(items, vo);
-    if (l3_htests) l3_htests->n = 0;
-    l3_graph_ready = false;
-    vo.post_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_post).count();
-    return vo;
   }
 
   void pp_commit_lane(int lane, const std::vector<VerifyItem>& items, const std::vector<std::vector<int32_t>>& paths,
@@ -2714,6 +2850,14 @@
         }
       }
       commit_pipeline(accepted, /*pass0=*/false);
+      for (size_t k = 0; k < N; ++k) {
+        if (k < controller_stages.size() && controller_stages[k]) {
+          controller_stages[k]->pp_pre_snap_clear(lane);
+        }
+      }
+      if (dflash2_sess) {
+        for (const auto& item : items) dflash2::invalidate_req(dflash2_sess, item.req);
+      }
       L = {};
       if (!O.active) {
         for (size_t k = 0; k < N; ++k) multi::set_stage_wavefront(pipeline->stage(k), false);
@@ -2728,8 +2872,12 @@
   VerifyOut verify(const std::vector<VerifyItem>& items) {
     // Check request count and duplicates at the entry, rows against the window limit below, both before any host
     // table (gain / subtree / last_row_of) is written
+    if (items.empty()) fail("spec: verify() called with empty items");
     if (static_cast<int>(items.size()) > nreq_grid())
       fail_resource(items.back().req, "spec: {} requests in a window, the limit is {}", items.size(), nreq_grid());
+    for (const auto& item : items) {
+      if (!item.tree || item.tree->nodes.empty()) fail("spec: verify item for request {} has null/empty tree", item.req);
+    }
     for (size_t a = 0; a < items.size(); ++a)
       for (size_t b = a + 1; b < items.size(); ++b)
         if (items[a].req == items[b].req) fail("spec: request {} twice in one window", items[a].req);
@@ -2959,6 +3107,7 @@
       with_req_slot(vi.req, [&] {
         const DraftTree& t = *vi.tree;
         const SamplerConfig& c = *vi.cfg;
+        if (!vi.st) fail("spec: device walk item for request {} has null sampler state", vi.req);
         if (static_cast<int>(t.nodes.size()) > ds_ncap)
           fail_resource(vi.req, "spec: tree of {} nodes (device sampler table holds {})", t.nodes.size(), ds_ncap);
         params.push_back(ds_params_of(c, 0.f, vi.seed));
@@ -2990,7 +3139,7 @@
             if (v >= qslot.size() || qslot[v] < 0) fail("spec: sampled node {} of request {} has no device q' (draft with the device sampler)", v, vi.req);
             w.qrow = qslot[v];
           }
-          if (nv.order.size() > static_cast<size_t>(ds::kMaxCand) && !w.sampled)
+          if (nv.order.size() > static_cast<size_t>(ds::kMaxCand))
             fail_resource(vi.req, "spec: {} candidates at a node (device walk holds {})", nv.order.size(), ds::kMaxCand);
           w.first_ch = static_cast<int32_t>(cand.size()) - cand0;
           w.n_ch = static_cast<int32_t>(nv.order.size());
@@ -3010,7 +3159,9 @@
       });
     }
     VX_CK(cudaMemcpyAsync(ds_params, params.data(), sizeof(ds::Params) * params.size(), cudaMemcpyHostToDevice, st));
-    VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
+    if (!jobs.empty()) {
+      VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
+    }
     VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
     if (!hm.empty()) VX_CK(cudaMemcpyAsync(ds_masks, hm.data(), sizeof(uint32_t) * hm.size(), cudaMemcpyHostToDevice, st));
@@ -3019,9 +3170,11 @@
     VX_CK(cudaMemcpyAsync(ds_wjobs, wj.data(), sizeof(ds::WalkJob) * wj.size(), cudaMemcpyHostToDevice, st));
     ensure_main_logits();
     VX_CK(cudaEventRecord(ev2, st));
-    ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
-                                                                            ds_te, ds::kMaxList);
-    VX_CK(cudaGetLastError());
+    if (!jobs.empty()) {
+      ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
+                                                                              ds_te, ds::kMaxList);
+      VX_CK(cudaGetLastError());
+    }
     ds::ds_walk<<<static_cast<int>(wj.size()), ds::kBlock, 0, st>>>(
         ds_wjobs, ds_nodes, ds_cand, ds_params, ds::RowSet{ds_tdist, logits, ds_tids, ds_te, nullptr, ds::kMaxList, D.vocab},
         ds::RowSet{ds_qdist, ds_qrows, ds_qids, ds_qe, nullptr, ds::kMaxList, D.vocab}, ds_vout);
@@ -3056,12 +3209,16 @@
   // counters of the process, printed at exit: walks, pairs sent, pairs ranked (a full-row pass); with
   // VX_L3_GPU_RELAX=3 the windows checked against verify_relaxed and the mismatches
   struct L3Stats {
-    unsigned long long walks = 0, pairs = 0, ranked = 0, relaxed = 0, checked = 0, mismatches = 0;
+    std::atomic<unsigned long long> walks{0}, pairs{0}, ranked{0}, relaxed{0}, checked{0}, mismatches{0};
     ~L3Stats() {
-      if (walks)
+      const char* env_p = std::getenv("VX_L3_STATS_PRINT");
+      const unsigned long long w = walks.load(std::memory_order_relaxed);
+      if (w && env_p && *env_p && std::atoi(env_p) != 0)
         std::fprintf(stderr, "L3 relax walk: %llu walks, %llu pairs (%.3f per walk), %llu ranked, %llu relaxed; check vs verify_relaxed: "
-                     "%llu walks, %llu mismatches\n", walks, pairs, static_cast<double>(pairs) / static_cast<double>(walks), ranked, relaxed,
-                     checked, mismatches);
+                     "%llu walks, %llu mismatches\n", w, pairs.load(std::memory_order_relaxed),
+                     static_cast<double>(pairs.load(std::memory_order_relaxed)) / static_cast<double>(w),
+                     ranked.load(std::memory_order_relaxed), relaxed.load(std::memory_order_relaxed),
+                     checked.load(std::memory_order_relaxed), mismatches.load(std::memory_order_relaxed));
     }
   };
   static L3Stats& l3_stats() { static L3Stats s; return s; }
@@ -3209,8 +3366,9 @@
       const bool active_wave = relax_g && l3_mode() != 3 && dev.size() == 1 && pw_x >= 0 && pw_y >= 0 && vi.req == pw_win[pw_x].req;
       const bool relax_wave = resolve_l1_relax_wave(active_wave);
       const char* s_rgs = std::getenv("VX_L1_RELAX_G_SCALE");
-      const double rg_scale = (pw_pol.l1_relax_g_scale >= 0.0) ? pw_pol.l1_relax_g_scale
-                                                               : ((s_rgs && *s_rgs) ? std::atof(s_rgs) : 0.65);
+      double rg_scale = (pw_pol.l1_relax_g_scale >= 0.0) ? pw_pol.l1_relax_g_scale
+                                                         : ((s_rgs && *s_rgs) ? std::atof(s_rgs) : 0.65);
+      if (!(rg_scale > 0.0 && std::isfinite(rg_scale))) rg_scale = 0.65;
       const double node_scale = relax_wave ? std::min(rg_scale, mtp3_ru_walk ? 0.65 : 1.0) : (mtp3_ru_walk ? 0.65 : 1.0);
       const double lnr_lo = std::log(node_scale * R[di]) - 1e-9;
       for (size_t v = 0; v < t.nodes.size(); ++v) {
@@ -3253,8 +3411,9 @@
     const bool active_wave2 = relax_g && l3_mode() != 3 && dev.size() == 1 && pw_x >= 0 && pw_y >= 0 && items[dev[0]].req == pw_win[pw_x].req;
     const bool relax_wave2 = resolve_l1_relax_wave(active_wave2);
     const char* s_rgs2 = std::getenv("VX_L1_RELAX_G_SCALE");
-    const double rg_scale2 = (pw_pol.l1_relax_g_scale >= 0.0) ? pw_pol.l1_relax_g_scale
-                                                              : ((s_rgs2 && *s_rgs2) ? std::atof(s_rgs2) : 0.65);
+    double rg_scale2 = (pw_pol.l1_relax_g_scale >= 0.0) ? pw_pol.l1_relax_g_scale
+                                                        : ((s_rgs2 && *s_rgs2) ? std::atof(s_rgs2) : 0.65);
+    if (!(rg_scale2 > 0.0 && std::isfinite(rg_scale2))) rg_scale2 = 0.65;
     const char* s_rgr2 = std::getenv("VX_L1_RELAX_G_RANK");
     const int rg_rank2 = (pw_pol.l1_relax_g_rank >= 0) ? pw_pol.l1_relax_g_rank
                                                        : ((s_rgr2 && *s_rgr2) ? std::atoi(s_rgr2) : 8);
@@ -3353,6 +3512,10 @@
     if (tp_fast_stats_on() && E && E->tp_dense_active && E->n_ram == 0 && !s3) {
       return sd::PlanStats{};  // 100%-VRAM TP+EP: 0 host misses/overflow/pruned; avoid 4x sync PCIe D2H of zero pstats
     }
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_restore{prepared_device};
     sd::PlanStats total{};
     for (auto* stage : controller_stages) {
       VX_CK(cudaSetDevice(stage->prepared_device));
@@ -3360,7 +3523,6 @@
       total.cells += v.cells; total.misses += v.misses; total.miss_bytes += v.miss_bytes;
       total.overflow += v.overflow; total.pruned_rows += v.pruned_rows;
     }
-    VX_CK(cudaSetDevice(prepared_device));
     return total;
   }
   sd::PlanStats read_stats_local(size_t* bytes = nullptr) const {
@@ -3373,7 +3535,7 @@
       const size_t n = 4 * E->L.size();
       std::vector<unsigned long long> q;
       const unsigned long long* src = nullptr;
-      if (stats_in_host && h_s3_stats && E->L.size() <= 64) {
+      if (stats_in_host && h_s3_stats && E->L.size() <= stats_layer_cap) {
         src = h_s3_stats;
       } else {
         q.resize(n);
@@ -3388,7 +3550,7 @@
     const size_t n = E->L.size();
     std::vector<sd::PlanStats> s;
     const sd::PlanStats* src = nullptr;
-    if (stats_in_host && h_pstats && E->L.size() <= 64) {
+    if (stats_in_host && h_pstats && E->L.size() <= stats_layer_cap) {
       src = h_pstats;
     } else {
       s.resize(n);
@@ -3499,6 +3661,14 @@
       if (side_pool && items.size() == 1 && more && side_last_pol_valid) {
         side_hit = side_try_take(items[0].req, paths[0], finals[0], side_matched, side_streak);
       }
+      struct SideD2hGuard {
+        Impl* self;
+        bool active = false;
+        ~SideD2hGuard() {
+          if (!active) return;
+          try { self->side_wait_d2h(); } catch (...) {}
+        }
+      } side_d2h_guard{this, false};
       if (side_pool && items.size() == 1 && !accepted.empty()) {
         const auto& a0 = accepted[0];
         const int n_win_rows = attached_tree.requests.empty() ? static_cast<int>(a0.rows.size())
@@ -3513,6 +3683,7 @@
           stoks[j] = attached_rows[static_cast<size_t>(a0.rows[j])].token;
         }
         side_record_commit(items[0].req, E->hyper, a0.rows, spos, stoks, /*is_prefill_chunk=*/false);
+        side_d2h_guard.active = true;
       }
       if (dflash2_sess && dflash2_tap_buf) {
         for (size_t it = 0; it < accepted.size(); ++it) {
@@ -3539,7 +3710,10 @@
         sq.side_ready_tree = std::move(side_matched);
       }
       commit_pipeline(accepted, true, side_hit);
-      if (side_pool && items.size() == 1 && !accepted.empty()) side_wait_d2h();
+      if (side_d2h_guard.active) {
+        side_d2h_guard.active = false;
+        side_wait_d2h();
+      }
       commit_guard.active = false;
       if (!more && !items.empty()) pw_state_hash(items[0].req);
       return;
@@ -3585,7 +3759,7 @@
       const unsigned gx = static_cast<unsigned>(( std::max(D.conv_dim, D.HCH) + 255 ) / 256);
       const unsigned gy = static_cast<unsigned>(n_gdn + 1 + (mtp ? (Rm + 1) : 0));
       sd::commit_conv_ple_pend_kernel<<<dim3(gx, gy, nq), 256, 0, st>>>(
-          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, Rm);
+          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride());
       ck();
     } else {
       if (gdn_state_fp16) {
@@ -3611,7 +3785,7 @@
           if (!fuse_commit) {
             const int node = k == 0 ? 0 : path[k - 1];
             const int row = last_row_of[it][static_cast<size_t>(node)];
-            VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(items[it].req) * (Rm + 1) + k) * D.HCH, hyper + static_cast<size_t>(row) * D.HCH,
+            VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(items[it].req) * static_cast<size_t>(pend_stride()) + k) * D.HCH, hyper + static_cast<size_t>(row) * D.HCH,
                                   sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
           }
           const int32_t next = k + 1 < toks.size() ? toks[k + 1] : -1;  // the last waits for the next root (= final token)
@@ -3686,6 +3860,10 @@
   std::vector<float> step_certain(int req, int32_t token) {
     if (pipeline && pw_overlap()) pw_require_idle();
     SReq& q = rq(req);
+    if (token < 0 || token >= D.vocab) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, D.vocab);
+    if (q.pos < 0 || q.pos >= E->cfg.max_context) fail_request(req, "spec: step_certain position {} outside context ({})", q.pos, E->cfg.max_context);
+    drop_pass0();
+    if (side_pool) side_reset_req(req);
     WRow w;
     w.req = req;
     w.pos = q.pos;
@@ -3697,7 +3875,9 @@
     const auto tok = [&](int p) { return p < q.pos ? tok_at(q, p) : token; };
     w.ngram = ngram_of(w.pos, tok);
     fill_main({w}, {{0, 1, 1, req}}, 1, 4);
+    if (dflash2_sess) dflash2::on_window_disarm(dflash2_sess, false, false);
     launch_main(1, 1, nullptr);
+    ensure_main_logits();
     std::vector<float> z(static_cast<size_t>(D.vocab));
     VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost, st));
     VX_CK(cudaStreamSynchronize(st));
@@ -3723,7 +3903,8 @@
       for (auto& p : q.pend)
         if (p.token < 0) p.token = token;
       const int prow = static_cast<int>(q.pend.size());
-      VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * (Rm + 1) + prow) * D.HCH, hyper, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
+      if (prow >= pend_stride()) fail("spec: too many pending MTP steps in step_certain");
+      VX_CK(cudaMemcpyAsync(d_pend + (static_cast<size_t>(req) * static_cast<size_t>(pend_stride()) + prow) * D.HCH, hyper, sizeof(float) * D.HCH, cudaMemcpyDeviceToDevice, st));
       q.pend.push_back({q.pos, -1, prow});
       run_true_steps({req}, true, {});
     }
@@ -3747,11 +3928,11 @@
     VX_CK(cudaStreamSynchronize(st));
     std::vector<detail::SlotRegion> regions;
     const auto io = [&](void* dev, size_t bytes) { regions.push_back({dev, bytes}); };
-    auto pages = [&](const Pools& p, int nq, int n) {
+    auto pages = [&](const Pools& p, const Dims& pd, int nq, int n) {
       if (!nq) return;
       std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
       VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
-      const size_t pe = static_cast<size_t>(D.page) * D.kv_heads * D.hd;      // K or V elements per page
+      const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
       const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
       const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
@@ -3775,15 +3956,42 @@
     if (nc) io(P.gdn_conv + slot * nc, nc * sizeof(float));
     if (E->ple_layer >= 0) io(P.ple_hist + static_cast<size_t>(slot) * 9 * D.HCH, static_cast<size_t>(9) * D.HCH * sizeof(float));
     if (nr) io(P.raw_keys + slot * nr, nr * sizeof(float));
-    pages(P, n_qsa, pos);
+    pages(P, D, n_qsa, pos);
     if (!mtp) return regions;
+    const Dims& md = m_tp_active ? D : D_full;
     io(mp.raw_keys + static_cast<size_t>(slot) * 4 * D.ix_dim, static_cast<size_t>(4) * D.ix_dim * sizeof(float));
-    pages(mp, 1, n_mtp);
+    pages(mp, md, 1, n_mtp);
     for (const auto& e : pend) {
-      if (e[2] < 0 || e[2] > Rm) fail("spec: slot snapshot pending row {} outside this engine's {} rows", e[2], Rm + 1);
+      if (e[2] < 0 || e[2] >= pend_stride()) fail("spec: slot snapshot pending row {} outside this engine's {} rows", e[2], pend_stride());
       io(d_pend + (static_cast<size_t>(slot) * static_cast<size_t>(pend_stride()) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
     }
     return regions;
+  }
+  size_t slot_expected_bytes(int pos, int n_mtp, size_t n_pend) const {
+    const Pools& P = E->P;
+    const size_t ns = static_cast<size_t>(n_gdn) * D.v_heads * D.kd * D.vd;
+    const size_t nc = static_cast<size_t>(n_gdn) * 3 * D.conv_dim;
+    const size_t nr = static_cast<size_t>(n_qsa) * 4 * D.ix_dim;
+    const auto pages_bytes = [&](const Pools& p, const Dims& pd, int nq, int n) -> size_t {
+      if (!nq || n <= 0) return 0;
+      const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;
+      const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
+      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
+      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
+      size_t per_pg = pe * kb + pe * vb + pp * sizeof(float);
+      if (p.kv_mode == KvMode::Int8) per_pg += 2 * (pe / kern::kKvQ8Group) * sizeof(__half);
+      const size_t npg = static_cast<size_t>((n + D.page - 1) / D.page);
+      return static_cast<size_t>(nq) * npg * per_pg;
+    };
+    size_t total = ns * sizeof(float) + nc * sizeof(float) + nr * sizeof(float);
+    if (E->ple_layer >= 0) total += static_cast<size_t>(9) * D.HCH * sizeof(float);
+    total += pages_bytes(P, D, n_qsa, pos);
+    if (!mtp) return total;
+    const Dims& md = m_tp_active ? D : D_full;
+    total += static_cast<size_t>(4) * D.ix_dim * sizeof(float);
+    total += pages_bytes(mp, md, 1, n_mtp);
+    total += n_pend * static_cast<size_t>(D.HCH) * sizeof(float);
+    return total;
   }
   std::vector<detail::SlotRegion> mtp_regions(int slot, int n_mtp, const std::vector<std::array<int32_t, 3>>& pend) {
     VX_CK(cudaStreamSynchronize(st));
@@ -3794,7 +4002,8 @@
     if (n_mtp > 0) {
       std::vector<int32_t> bt(static_cast<size_t>(D.max_pages));
       VX_CK(cudaMemcpy(bt.data(), mp.block_table + static_cast<size_t>(slot) * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
-      const size_t pe = static_cast<size_t>(D.page) * D.kv_heads * D.hd;
+      const Dims& md = m_tp_active ? D : D_full;
+      const size_t pe = static_cast<size_t>(D.page) * md.kv_heads * md.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
       const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode));
       const size_t vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
@@ -3810,7 +4019,7 @@
       }
     }
     for (const auto& e : pend) {
-      if (e[2] < 0 || e[2] > Rm) fail("spec: prefix checkpoint pending row {} outside this engine's {} rows", e[2], Rm + 1);
+      if (e[2] < 0 || e[2] >= pend_stride()) fail("spec: prefix checkpoint pending row {} outside this engine's {} rows", e[2], pend_stride());
       io(d_pend + (static_cast<size_t>(slot) * static_cast<size_t>(pend_stride()) + static_cast<size_t>(e[2])) * D.HCH, D.HCH * sizeof(float));
     }
     return regions;
@@ -3836,11 +4045,13 @@
     SReq& q = reqs.at(static_cast<size_t>(slot));
     if (!q.used) fail("spec: load_slot into request {} that is not open", slot);
     auto& r = E->reqs.at(static_cast<size_t>(q.base_req));
-    detail::validate_slot_snapshot(s, E->cfg.max_context, D.vocab, mtp, Rm);
+    detail::validate_slot_snapshot(s, E->cfg.max_context, D.vocab, mtp, pend_stride() - 1);
+    const size_t expected = slot_expected_bytes(s.position, s.n_mtp, s.pend.size());
+    if (expected != s.bytes.size()) fail("spec: slot snapshot holds {} B, this engine's slot state is {} B", s.bytes.size(), expected);
     if (E->kv_pool.enabled) E->ensure_kv_pages(q.base_req, std::max(1, s.position), 0);
     const auto regions = slot_regions(slot, s.position, s.n_mtp, s.pend);
-    const size_t expected = detail::slot_region_bytes(regions);
-    if (expected != s.bytes.size()) fail("spec: slot snapshot holds {} B, this engine's slot state is {} B", s.bytes.size(), expected);
+    if (detail::slot_region_bytes(regions) != s.bytes.size())
+      fail("spec: slot snapshot holds {} B, this engine's slot state is {} B", s.bytes.size(), detail::slot_region_bytes(regions));
     // Allocate both host ledgers before mutation as well. Shape/length failures must not drop an issued pass 0 or
     // partially overwrite a request. CUDA/device failures during the actual copies are not transactional rollback.
     SReq restored;
@@ -3869,10 +4080,16 @@
       if (s.position == 0) dflash2::reset_req(dflash2_sess, slot);
       else dflash2::invalidate_req(dflash2_sess, slot);
     }
+    side_reset_req(slot);
+    lsa_state.invalidate(st);
   }
   SpecEngine::SlotSnapshot save_slot(int slot) {
     if (pipeline && pw_overlap()) pw_require_idle();
     if (!pipeline) return save_slot_local(slot);
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_restore{prepared_device};
     SpecEngine::SlotSnapshot result;
     std::vector<uint8_t> bytes_all;
     for (auto* stage : controller_stages) {
@@ -3889,23 +4106,25 @@
       if (stage == this) result = std::move(part);
     }
     result.bytes = std::move(bytes_all);
-    VX_CK(cudaSetDevice(prepared_device));
     return result;
   }
   void load_slot(int slot, const SpecEngine::SlotSnapshot& snapshot) {
     if (pipeline && pw_overlap()) pw_require_idle();
     if (!pipeline) { load_slot_local(slot, snapshot); return; }
-    // Validate every stage and the entire payload before invalidating pass 0 or writing state.
+    struct DevRestore {
+      int dev;
+      ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dev_restore{prepared_device};
+    // Validate every stage and the entire payload before mutating KV pools, invalidating pass 0, or writing state.
     std::vector<SpecEngine::SlotSnapshot> pieces;
     size_t offset = 0;
     for (auto* stage : controller_stages) {
-      VX_CK(cudaSetDevice(stage->prepared_device));
       stage->rq(slot);
       SpecEngine::SlotSnapshot local;
       local.position = snapshot.position; local.history = snapshot.history;
       if (stage == this || stage->m_tp_active) { local.n_mtp = snapshot.n_mtp; local.pend = snapshot.pend; }
-      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->Rm);
-      const size_t bytes = detail::slot_region_bytes(stage->slot_regions(slot, local.position, local.n_mtp, local.pend));
+      detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->pend_stride() - 1);
+      const size_t bytes = stage->slot_expected_bytes(local.position, local.n_mtp, local.pend.size());
       if (offset > snapshot.bytes.size() || bytes > snapshot.bytes.size() - offset)
         fail("spec: truncated pipeline snapshot");
       local.bytes.assign(snapshot.bytes.begin() + offset, snapshot.bytes.begin() + offset + bytes);
@@ -3923,6 +4142,7 @@
       std::rethrow_exception(error);
     }
     VX_CK(cudaSetDevice(prepared_device));
+    dev_restore.dev = -1;
   }
   void continue_slot(int slot, int32_t first_token) {
     if (first_token < 0 || first_token >= D.vocab) fail("spec: continuation token {} outside the vocabulary", first_token);
@@ -3930,7 +4150,9 @@
     if (!q.pend.empty() && q.pend.back().token < 0 && q.pend.back().pos == q.pos - 1) q.pend.back().token = first_token;
   }
 
-  std::vector<uint8_t> dump_slot(const Pools& p, int slot, int n_ctx, int nq, int ng, bool ple) const {
+  std::vector<uint8_t> dump_slot(const Pools& p, int slot, int n_ctx, int nq, int ng, bool ple, int kv_heads_override = -1) const {
+    if (slot < 0 || slot >= max_req_slots) fail("spec: dump_slot slot {} out of range (cap {})", slot, max_req_slots);
+    if (n_ctx < 0 || (E && n_ctx > E->cfg.max_context)) fail("spec: dump_slot n_ctx {} out of range", n_ctx);
     if (attached_steps) VX_CK(cudaSetDevice(prepared_device));
     VX_CK(cudaStreamSynchronize(st));  // an issued pass 0 may still be writing (the copies below are on the legacy stream)
     std::vector<uint8_t> out;
@@ -3943,7 +4165,7 @@
     append(out, p.raw_keys + static_cast<size_t>(slot) * nq * 4 * D.ix_dim, static_cast<size_t>(nq) * 4 * D.ix_dim);
     std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
     VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
-    const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
+    const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
     const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
     const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
     const int per_page = D.page / D.ix_ratio;
@@ -3987,39 +4209,67 @@ inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, i
 }
 
 inline void SpecEngine::Impl::dflash2_release() {
+  bool tap_safe = true;
   if (dflash2_sess) {
-    dflash2::destroy_session(dflash2_sess);
+    tap_safe = dflash2::destroy_session(dflash2_sess);
     dflash2_sess = nullptr;
   }
   if (dflash2_tap_buf) {
-    dflash2::free_tap_buffer(dflash2_tap_dev >= 0 ? dflash2_tap_dev : 0, dflash2_tap_buf);
+    if (tap_safe) {
+      dflash2::free_tap_buffer(dflash2_tap_dev >= 0 ? dflash2_tap_dev : 0, dflash2_tap_buf);
+    } else {
+      std::fprintf(stderr, "spec: dflash2 target copy streams did not drain; retaining tap buffer\n");
+    }
     dflash2_tap_buf = nullptr;
     dflash2_tap_max_rows = 0;
   }
 }
 
 inline SpecEngine::Impl::~Impl() {
-  dflash2_release();
-  if (side_pool) side_pool.reset();
   if (sizing_only) return;
   if (side_mtp_worker) {
+    bool drained = false;
     try {
       if (cudaSetDevice(prepared_device) == cudaSuccess) {
+        if (eng) eng->close();
+        else if (st) VX_CK(cudaStreamSynchronize(st));
+        if (sh_st) VX_CK(cudaStreamSynchronize(sh_st));
+        drained = true;
+      }
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "spec: side_mtp_worker drain failed (%s); retaining allocations\n", e.what());
+    } catch (...) {
+      std::fprintf(stderr, "spec: side_mtp_worker drain failed; retaining allocations\n");
+    }
+    if (drained) {
+      try {
         release_buffers();
         close_released = true;
-      }
-    } catch (...) {}
-    eng.reset();
+      } catch (...) {}
+      eng.reset();
+      dflash2_release();
+      if (side_pool) side_pool.reset();
+    } else {
+      lsa_state.abandon();
+      (void)side_pool.release();
+      (void)eng.release();
+    }
     return;
   }
   if (attached_steps) {
     if (E && !close_released) {
       std::fprintf(stderr, "spec: attached buffers destroyed before Engine close; retaining allocations\n");
+      lsa_state.abandon();
+      (void)side_pool.release();
       return;
     }
     if (!close_released) {
+      bool buf_released = false;
       if (cudaSetDevice(prepared_device) == cudaSuccess) {
-        try { release_buffers(); } catch (const std::exception& e) {
+        try {
+          release_buffers();
+          buf_released = true;
+        } catch (const std::exception& e) {
           std::fprintf(stderr, "spec: attached buffer release failed (%s); retaining allocations\n", e.what());
         } catch (...) {
           std::fprintf(stderr, "spec: attached buffer release failed; retaining allocations\n");
@@ -4027,20 +4277,33 @@ inline SpecEngine::Impl::~Impl() {
       } else {
         (void)cudaGetLastError();
       }
+      if (!buf_released) {
+        lsa_state.abandon();
+        (void)side_pool.release();
+        return;
+      }
     }
+    dflash2_release();
+    if (side_pool) side_pool.reset();
     return;
   }
   try { close_engine(); }
   catch (const std::exception& e) {
     std::fprintf(stderr, "spec: close completion not proven during destruction (%s); retaining engine\n", e.what());
+    lsa_state.abandon();
+    (void)side_pool.release();
     (void)eng.release();
     return;
   } catch (...) {
     std::fprintf(stderr, "spec: close completion not proven during destruction; retaining engine\n");
+    lsa_state.abandon();
+    (void)side_pool.release();
     (void)eng.release();
     return;
   }
   eng.reset();
+  dflash2_release();
+  if (side_pool) side_pool.reset();
 }
 
 inline void SpecEngine::Impl::side_init_pool(const gguf::ModelFiles& mf, const model::ModelBinding& mb,
@@ -4076,6 +4339,10 @@ inline void SpecEngine::Impl::side_record_commit(int req, const float* d_hyper_c
 
 inline void SpecEngine::Impl::side_wait_d2h() {
   if (side_pool) side_pool->wait_d2h();
+}
+
+inline exec::DrainState SpecEngine::Impl::side_query_d2h_drain() noexcept {
+  return side_pool ? side_pool->query_d2h_drain() : exec::DrainState::Complete;
 }
 
 inline void SpecEngine::Impl::side_note_window_result(bool from_side, int acc_toks, int n_rows, int streak,
@@ -4204,8 +4471,10 @@ struct PipelineCaller {
     }
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
-    result->impl_->dflash2_alloc_tap();
-    result->impl_->dflash2_init_session(mf, cfg.max_context);
+    if (result->impl_->local_begin == 0) {
+      result->impl_->dflash2_alloc_tap();
+      result->impl_->dflash2_init_session(mf, cfg.max_context);
+    }
     result->pipeline_ = std::make_unique<multi::MultiEngine>(mf, mb, pc);
     auto& state = *result->impl_;
     state.pipeline = result->pipeline_.get();
@@ -4279,7 +4548,7 @@ HchCheckResult check_hch_consumer(SpecEngine& engine, const std::vector<int32_t>
   if (!drained || received != result.tokens) fail("spec: recorded HCH reference did not finish");
   q.hist = tokens; q.pos = result.tokens;
   for (int pos = 0; pos < result.tokens; ++pos) {
-    VX_CK(cudaMemcpyAsync(I.d_pend + static_cast<size_t>(replay) * (I.Rm + 1) * I.D.HCH,
+    VX_CK(cudaMemcpyAsync(I.d_pend + static_cast<size_t>(replay) * static_cast<size_t>(I.pend_stride()) * I.D.HCH,
       hidden.data() + static_cast<size_t>(pos) * I.D.HCH, sizeof(float) * I.D.HCH, cudaMemcpyHostToDevice, I.st));
     q.pend.push_back({pos, pos + 1 < result.tokens ? tokens[static_cast<size_t>(pos + 1)] : -1, 0});
     if (pos + 1 < result.tokens) I.run_true_steps({replay}, false, {});
@@ -4293,9 +4562,9 @@ HchCheckResult check_hch_consumer(SpecEngine& engine, const std::vector<int32_t>
     const auto& a = actual.pend[i]; const auto& b = q.pend[i];
     result.pending = a.pos == b.pos && a.token == b.token;
     std::vector<float> ah(static_cast<size_t>(I.D.HCH)), bh(ah.size());
-    VX_CK(cudaMemcpy(ah.data(), I.d_pend + (static_cast<size_t>(live) * (I.Rm + 1) + a.row) * I.D.HCH,
+    VX_CK(cudaMemcpy(ah.data(), I.d_pend + (static_cast<size_t>(live) * static_cast<size_t>(I.pend_stride()) + a.row) * I.D.HCH,
                     ah.size() * sizeof(float), cudaMemcpyDeviceToHost));
-    VX_CK(cudaMemcpy(bh.data(), I.d_pend + (static_cast<size_t>(replay) * (I.Rm + 1) + b.row) * I.D.HCH,
+    VX_CK(cudaMemcpy(bh.data(), I.d_pend + (static_cast<size_t>(replay) * static_cast<size_t>(I.pend_stride()) + b.row) * I.D.HCH,
                     bh.size() * sizeof(float), cudaMemcpyDeviceToHost));
     result.pending = result.pending && ah == bh;
   }
@@ -4339,6 +4608,14 @@ void abort_window(gpu::Engine::Impl& e, bool /*victims_untouched*/) {
   if (auto* p = state(e)) {
     p->attached_window_live = false;
     p->attached_window_done = false;
+    p->ple_pend_ids.clear();
+    p->ple_pend_dst.clear();
+    if (p->ple_ready_host && p->ple_pend_epoch != 0) {
+      std::atomic_ref<uint32_t>(*p->ple_ready_host).store(p->ple_pend_epoch, std::memory_order_release);
+    }
+    if (p->ple_timeout_host) {
+      std::atomic_ref<uint32_t>(*p->ple_timeout_host).store(0u, std::memory_order_release);
+    }
   }
 }
 const gpu::Track kS2Track{"s2", nullptr, nullptr, &on_load, &step, &begin_window, &end_window, &buckets,
@@ -4349,12 +4626,39 @@ VX_TRACK(kS2Track);
 
 SpecEngine::SpecEngine(const gguf::ModelFiles& mf, const model::ModelBinding& mb, gpu::Config cfg, SpecConfig sc)
     : impl_(std::make_unique<Impl>(mf, mb, std::move(cfg), std::move(sc))) {}
-SpecEngine::~SpecEngine() = default;
+SpecEngine::~SpecEngine() {
+  if (impl_) {
+    if (pipeline_) {
+      try {
+        if (impl_->pp_has_inflight()) impl_->pp_abort_lanes();
+      } catch (...) {}
+      try {
+        if (impl_->pw_has_inflight()) impl_->pw_abort_inflight();
+      } catch (...) {}
+    }
+    try { impl_->side_stop_pool(); } catch (...) {}
+  }
+  pipeline_.reset();
+  if (impl_) impl_->pipeline = nullptr;
+  impl_.reset();
+}
 void SpecEngine::close() {
   if (impl_->prefill_active) fail("spec: synchronous prefill must finish or drain before close");
-  impl_->dflash2_release();
+  std::exception_ptr abort_err;
+  if (pipeline_) {
+    if (impl_->pp_has_inflight()) impl_->pp_abort_lanes();
+    if (impl_->pw_has_inflight()) {
+      try {
+        impl_->pw_abort_inflight();
+      } catch (...) {
+        abort_err = std::current_exception();
+      }
+    }
+  }
   impl_->side_stop_pool();
   if (pipeline_) pipeline_->close(); else impl_->close_engine();
+  impl_->dflash2_release();
+  if (abort_err) std::rethrow_exception(abort_err);
 }
 gpu::Engine& SpecEngine::base() { impl_->require_open();
   if (pipeline_) {
@@ -4413,10 +4717,24 @@ void SpecEngine::abort_inflight_overlap() {
   }
 }
 void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
+                           ? impl_->reqs[static_cast<size_t>(req)].base_req
+                           : -1;
+  if (pipeline_ && impl_->pp_has_inflight()) {
+    bool owns_pp = false;
+    for (int l = 0; l < 2 && !owns_pp; ++l) {
+      const auto& L = impl_->pp_lane[l];
+      if (!L.active) continue;
+      for (int r : L.reqs) {
+        if (r == req) {
+          owns_pp = true;
+          break;
+        }
+      }
+    }
+    if (owns_pp) impl_->pp_abort_lanes();
+  }
   if (pipeline_ && impl_->pw_has_inflight()) {
-    const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
-                             ? impl_->reqs[static_cast<size_t>(req)].base_req
-                             : -1;
     bool owns_pw = (impl_->pw_x >= 0 && impl_->pw_win[impl_->pw_x].req == req) ||
                    (impl_->pw_y >= 0 && impl_->pw_win[impl_->pw_y].req == req);
     for (int wi : impl_->pw_q)
@@ -4437,24 +4755,41 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
     impl_->p0.live = false;
     std::fprintf(stderr, "spec: close_request(%d) suppressed drop_pass0 error: %s\n", req, e.what());
   }
-  impl_->attached_window_live = false;
-  impl_->attached_window_done = false;
-  for (auto* stage : impl_->controller_stages) {
-    if (stage) {
-      stage->attached_window_live = false;
-      stage->attached_window_done = false;
+  bool owns_attached = false;
+  for (int r : impl_->last_reqs) {
+    if (r == req) {
+      owns_attached = true;
+      break;
     }
   }
-  if (impl_->s3) {
-    try {
-      impl_->finish_after();  // a verify without its commit still ends its stage window
-    } catch (const std::exception& e) {
-      impl_->pend_after.live = false;
-      impl_->s3_async_after_live = false;
-      std::fprintf(stderr, "spec: close_request(%d) suppressed finish_after error: %s\n", req, e.what());
+  if (!owns_attached && base_req >= 0) {
+    for (const auto& tr : impl_->attached_tree.requests) {
+      if (tr.base_req == base_req) {
+        owns_attached = true;
+        break;
+      }
     }
-  } else {
-    impl_->pend_after.live = false;
+  }
+  if (owns_attached && !impl_->pp_has_inflight() && !impl_->pw_has_inflight()) {
+    impl_->attached_window_live = false;
+    impl_->attached_window_done = false;
+    for (auto* stage : impl_->controller_stages) {
+      if (stage) {
+        stage->attached_window_live = false;
+        stage->attached_window_done = false;
+      }
+    }
+    if (impl_->s3) {
+      try {
+        impl_->finish_after();  // a verify without its commit still ends its stage window
+      } catch (const std::exception& e) {
+        impl_->pend_after.live = false;
+        impl_->s3_async_after_live = false;
+        std::fprintf(stderr, "spec: close_request(%d) suppressed finish_after error: %s\n", req, e.what());
+      }
+    } else {
+      impl_->pend_after.live = false;
+    }
   }
   std::exception_ptr tier_err;
   if (!pipeline_ && impl_->s3_tier && req >= 0 && req < static_cast<int>(impl_->reqs.size()) &&
@@ -4467,13 +4802,28 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
     }
   }
   if (impl_->dflash2_sess) dflash2::reset_req(impl_->dflash2_sess, req);
-  impl_->side_reset_req(req);
+  std::exception_ptr side_err;
+  try {
+    impl_->side_reset_req(req);
+  } catch (...) {
+    side_err = std::current_exception();
+  }
   if (req >= 0 && req < static_cast<int>(impl_->reqs.size())) impl_->reqs[static_cast<size_t>(req)] = {};
   if (pipeline_) {
     pipeline_->close_request(req);
-    for (auto* stage : impl_->controller_stages) stage->reqs.at(static_cast<size_t>(req)) = {};
-  } else impl_->eng->close_request(req);
+    for (auto* stage : impl_->controller_stages) {
+      if (!stage) continue;
+      if (req >= 0 && req < static_cast<int>(stage->reqs.size())) stage->reqs[static_cast<size_t>(req)] = {};
+      if (stage->prepared_device >= 0) (void)cudaSetDevice(stage->prepared_device);
+      stage->lsa_state.invalidate(stage->st);
+    }
+    (void)cudaSetDevice(impl_->prepared_device);
+  } else {
+    impl_->eng->close_request(req);
+    impl_->lsa_state.invalidate(impl_->st);
+  }
   if (tier_err) std::rethrow_exception(tier_err);
+  if (side_err) std::rethrow_exception(side_err);
 }
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
@@ -4532,6 +4882,10 @@ void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open
 void SpecEngine::continue_slot(int req, int32_t first_token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->continue_slot(req, first_token); }
 std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open();
   const auto& I = *impl_;
+  struct DumpDevGuard {
+    int dev;
+    ~DumpDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{I.prepared_device};
   if (!pipeline_) return I.dump_slot(I.E->P, req, I.reqs.at(static_cast<size_t>(req)).pos, I.n_qsa, I.n_gdn, true);
   std::vector<uint8_t> result;
   for (auto* stage : I.controller_stages) {
@@ -4544,10 +4898,15 @@ std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open
 std::vector<uint8_t> SpecEngine::dump_mtp_state(int req) const { impl_->require_open();
   const auto& I = *impl_;
   if (!I.mtp) return {};
-  return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false);
+  return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
+                     (I.m_tp_active ? I.D : I.D_full).kv_heads);
 }
 std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const { impl_->require_open();
   const auto& I = *impl_;
+  struct DumpDevGuard {
+    int dev;
+    ~DumpDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{I.prepared_device};
   if (!pipeline_) return I.dump_slot(I.E->P, base_req, n_ctx, I.n_qsa, I.n_gdn, true);
   std::vector<uint8_t> result;
   for (auto* stage : I.controller_stages) {
@@ -4558,6 +4917,12 @@ std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const 
   return result;
 }
 std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) const { impl_->require_open();
+  struct PartsDevGuard {
+    int dev;
+    ~PartsDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{impl_->prepared_device};
+  if (slot < 0 || slot >= impl_->max_req_slots) fail("spec: state_parts slot {} out of range (cap {})", slot, impl_->max_req_slots);
+  if (n_ctx < 0 || n_ctx > impl_->E->cfg.max_context) fail("spec: state_parts n_ctx {} out of range (max {})", n_ctx, impl_->E->cfg.max_context);
   const auto collect = [&](const Impl& I) {
   VX_CK(cudaSetDevice(I.E->cfg.device));
   VX_CK(cudaStreamSynchronize(I.st));
@@ -4668,7 +5033,12 @@ void SpecEngine::reset_stats() { impl_->require_open();
 double SpecEngine::draft_ms() const { impl_->require_open(); return impl_->draft_ms_sum; }
 std::string SpecEngine::gap_report() const {
   impl_->require_open();
-  sd::qsa_lsa_report_all();
+  if (impl_->pipeline && !impl_->controller_stages.empty()) {
+    for (auto* stg : impl_->controller_stages)
+      if (stg) stg->lsa_state.report();
+  } else {
+    impl_->lsa_state.report();
+  }
   std::string g = impl_->gap_report();
   if (const std::string sr = impl_->side_stats_report(); !sr.empty()) {
     if (!g.empty()) g += " | ";
@@ -4760,6 +5130,10 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
   impl_->require_open();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
   VX_CK(cudaSetDevice(orig_dev));
   if (pipeline_ && I.pw_overlap()) I.pw_require_idle();
   const auto& q = I.rq(req);
@@ -4773,6 +5147,18 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     for (const auto& e : q.pend) cp.pend.push_back({e.pos, e.token, e.row});
   }
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  struct RetainedGuard {
+    std::vector<std::pair<Impl*, std::vector<int32_t>>> retained;
+    bool commit = false;
+    ~RetainedGuard() {
+      if (commit) return;
+      for (const auto& [stg, pages] : retained) {
+        if (stg && stg->E && stg->E->kv_pool.enabled && !pages.empty()) {
+          try { stg->E->release_kv_pages(pages); } catch (...) {}
+        }
+      }
+    }
+  } retained_guard;
   const char* s_rad = std::getenv("VX_RADIX_GDN_FP16");
   const bool rad_explicit_on = s_rad && *s_rad && std::atoi(s_rad) != 0;
   const bool rad_explicit_off = s_rad && *s_rad && std::atoi(s_rad) == 0;
@@ -4788,6 +5174,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     if (stg->n_qsa > 0 && n_pages > 0 && stg->E->kv_pool.enabled) {
       sp.kv_pages = stg->E->get_request_kv_pages(base_req, n_pages);
       stg->E->retain_kv_pages(sp.kv_pages);
+      retained_guard.retained.push_back({stg, sp.kv_pages});
     }
     const Pools& P = stg->E->P;
     const size_t ns = static_cast<size_t>(stg->n_gdn) * stg->D.v_heads * stg->D.kd * stg->D.vd;
@@ -4853,7 +5240,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
       }
     }
   }
-  VX_CK(cudaSetDevice(orig_dev));
+  retained_guard.commit = true;
   return cp;
 }
 
@@ -4861,14 +5248,66 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
   impl_->require_open();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
   VX_CK(cudaSetDevice(orig_dev));
   if (pipeline_ && I.pw_overlap()) I.pw_require_idle();
   if (cp.position < 0 || cp.position > I.E->cfg.max_context ||
       static_cast<int>(cp.history.size()) != cp.position)
     fail("spec: invalid prefix checkpoint position {}", cp.position);
+  for (int32_t tok : cp.history) {
+    if (tok < 0 || tok >= I.D.vocab) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, I.D.vocab);
+  }
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   if (cp.stages.size() != stgs.size())
     fail("spec: prefix checkpoint stage count {} != engine stages {}", cp.stages.size(), stgs.size());
+  // Pre-validate every stage and MTP payload before mutating any device or host state.
+  for (size_t si = 0; si < stgs.size(); ++si) {
+    Impl* stg = stgs[si];
+    const StagePrefixState& sp = cp.stages[si];
+    (void)stg->rq(req);
+    const size_t ns = static_cast<size_t>(stg->n_gdn) * stg->D.v_heads * stg->D.kd * stg->D.vd;
+    const size_t nc = static_cast<size_t>(stg->n_gdn) * 3 * stg->D.conv_dim;
+    const size_t nr = static_cast<size_t>(stg->n_qsa) * 4 * stg->D.ix_dim;
+    if (ns > 0) {
+      const size_t want_gdn = sp.gdn_fp16 ? (ns * sizeof(__half)) : (ns * sizeof(float));
+      if (sp.gdn_state.size() != want_gdn)
+        fail("spec: prefix checkpoint stage {} GDN size {} != expected {}", si, sp.gdn_state.size(), want_gdn);
+    }
+    if (nc > 0 && sp.gdn_conv.size() != nc)
+      fail("spec: prefix checkpoint stage {} GDN conv size {} != expected {}", si, sp.gdn_conv.size(), nc);
+    if (stg->E->ple_layer >= 0 && sp.ple_hist.size() != static_cast<size_t>(9) * stg->D.HCH)
+      fail("spec: prefix checkpoint stage {} PLE hist size {} != expected {}", si, sp.ple_hist.size(), static_cast<size_t>(9) * stg->D.HCH);
+    if (nr > 0 && sp.raw_keys.size() != nr)
+      fail("spec: prefix checkpoint stage {} raw_keys size {} != expected {}", si, sp.raw_keys.size(), nr);
+    if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
+      const int need_pages = (cp.position + stg->D.page - 1) / stg->D.page;
+      if (static_cast<int>(sp.kv_pages.size()) != need_pages)
+        fail("spec: prefix checkpoint stage {} KV page count {} != expected {}", si, sp.kv_pages.size(), need_pages);
+    }
+  }
+  std::vector<Impl*> mstgs;
+  std::vector<std::vector<detail::SlotRegion>> all_mreg;
+  if (I.mtp) {
+    if (cp.n_mtp < 0 || cp.n_mtp > cp.position)
+      fail("spec: prefix checkpoint invalid n_mtp {} for position {}", cp.n_mtp, cp.position);
+    if (I.m_tp_active && pipeline_) {
+      for (size_t k = pipeline_->tp_begin(); k < I.controller_stages.size(); ++k) mstgs.push_back(I.controller_stages[k]);
+    } else {
+      mstgs.push_back(&I);
+    }
+    size_t total = 0;
+    all_mreg.reserve(mstgs.size());
+    for (Impl* stg : mstgs) {
+      VX_CK(cudaSetDevice(stg->E->cfg.device));
+      all_mreg.push_back(stg->mtp_regions(req, cp.n_mtp, cp.pend));
+      total += detail::slot_region_bytes(all_mreg.back());
+    }
+    if (total != cp.mtp_bytes.size())
+      fail("spec: prefix checkpoint MTP byte size {} != expected {}", cp.mtp_bytes.size(), total);
+  }
   int last_eos = -1;
   for (size_t i = 0; i < cp.history.size(); ++i)
     if (cp.history[i] == I.E->eos) last_eos = static_cast<int>(i);
@@ -4894,7 +5333,6 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     if (ns > 0) {
       float* live_gdn = P.gdn_state + static_cast<size_t>(base_req) * ns;
       if (sp.gdn_fp16) {
-        if (sp.gdn_state.size() != ns * sizeof(__half)) fail("spec: prefix checkpoint GDN fp16 size mismatch");
         if (stg->gdn_ckpt_tmp_elems < ns) {
           stg->gdn_ckpt_tmp = stg->dalloc<__half>(ns);
           stg->gdn_ckpt_tmp_elems = ns;
@@ -4905,16 +5343,15 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
         stg->ck();
         VX_CK(cudaStreamSynchronize(stg->st));
       } else {
-        if (sp.gdn_state.size() != ns * sizeof(float)) fail("spec: prefix checkpoint GDN fp32 size mismatch");
         VX_CK(cudaMemcpy(live_gdn, sp.gdn_state.data(), sp.gdn_state.size(), cudaMemcpyHostToDevice));
       }
     }
-    if (nc > 0 && sp.gdn_conv.size() == nc)
+    if (nc > 0)
       VX_CK(cudaMemcpy(P.gdn_conv + static_cast<size_t>(base_req) * nc, sp.gdn_conv.data(), nc * sizeof(float), cudaMemcpyHostToDevice));
-    if (stg->E->ple_layer >= 0 && sp.ple_hist.size() == static_cast<size_t>(9) * stg->D.HCH)
+    if (stg->E->ple_layer >= 0)
       VX_CK(cudaMemcpy(P.ple_hist + static_cast<size_t>(base_req) * 9 * stg->D.HCH, sp.ple_hist.data(),
                        sp.ple_hist.size() * sizeof(float), cudaMemcpyHostToDevice));
-    if (nr > 0 && sp.raw_keys.size() == nr)
+    if (nr > 0)
       VX_CK(cudaMemcpy(P.raw_keys + static_cast<size_t>(base_req) * nr, sp.raw_keys.data(), nr * sizeof(float), cudaMemcpyHostToDevice));
     Impl::SReq restored;
     restored.used = true;
@@ -4930,24 +5367,9 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     br.hist = cp.history;
     br.last_eos = last_eos;
     br.pos = cp.position;
+    stg->lsa_state.invalidate(stg->st);
   }
   if (I.mtp) {
-    std::vector<Impl*> mstgs;
-    if (I.m_tp_active && pipeline_) {
-      for (size_t k = pipeline_->tp_begin(); k < I.controller_stages.size(); ++k) mstgs.push_back(I.controller_stages[k]);
-    } else {
-      mstgs.push_back(&I);
-    }
-    size_t total = 0;
-    std::vector<std::vector<detail::SlotRegion>> all_mreg;
-    all_mreg.reserve(mstgs.size());
-    for (Impl* stg : mstgs) {
-      VX_CK(cudaSetDevice(stg->E->cfg.device));
-      all_mreg.push_back(stg->mtp_regions(req, cp.n_mtp, cp.pend));
-      total += detail::slot_region_bytes(all_mreg.back());
-    }
-    if (total != cp.mtp_bytes.size())
-      fail("spec: prefix checkpoint MTP byte size mismatch");
     size_t at = 0;
     for (size_t si = 0; si < mstgs.size(); ++si) {
       VX_CK(cudaSetDevice(mstgs[si]->E->cfg.device));
@@ -4961,7 +5383,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     if (cp.position == 0) dflash2::reset_req(I.dflash2_sess, req);
     else dflash2::invalidate_req(I.dflash2_sess, req);
   }
-  VX_CK(cudaSetDevice(orig_dev));
+  I.side_reset_req(req);
 }
 
 void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {

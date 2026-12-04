@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <cmath>
 #include <limits>
@@ -62,37 +63,46 @@ struct MultiEngine::TpLaunchPool {
   explicit TpLaunchPool(const std::vector<int>& devs, size_t base = 0) : base_k(base), errs(devs.size()) {
     const size_t n = devs.size();
     workers.reserve(n > 1 ? n - 1 : 0);
-    for (size_t k = 1; k < n; ++k) {
-      const int dev = devs[k];
-      workers.emplace_back([this, k, dev]() {
-        (void)cudaSetDevice(dev);
-        uint64_t seen = 0;
-        for (;;) {
-          uint64_t g = gen.load(std::memory_order_acquire);
-          int spins = 0;
-          while (g == seen) {
-            if (++spins < 2000) {
+    try {
+      for (size_t k = 1; k < n; ++k) {
+        const int dev = devs[k];
+        workers.emplace_back([this, k, dev]() {
+          (void)cudaSetDevice(dev);
+          uint64_t seen = 0;
+          for (;;) {
+            uint64_t g = gen.load(std::memory_order_acquire);
+            int spins = 0;
+            while (g == seen) {
+              if (++spins < 2000) {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
-              _mm_pause();
+                _mm_pause();
 #else
-              std::this_thread::yield();
+                std::this_thread::yield();
 #endif
-            } else {
-              gen.wait(seen, std::memory_order_acquire);
+              } else {
+                gen.wait(seen, std::memory_order_acquire);
+              }
+              g = gen.load(std::memory_order_acquire);
             }
-            g = gen.load(std::memory_order_acquire);
+            seen = g;
+            if (stop.load(std::memory_order_acquire)) break;
+            errs[k] = nullptr;
+            try {
+              (*cur_fn)(base_k + k);
+            } catch (...) {
+              errs[k] = std::current_exception();
+            }
+            remaining.fetch_sub(1, std::memory_order_release);
           }
-          seen = g;
-          if (stop.load(std::memory_order_acquire)) break;
-          errs[k] = nullptr;
-          try {
-            (*cur_fn)(base_k + k);
-          } catch (...) {
-            errs[k] = std::current_exception();
-          }
-          remaining.fetch_sub(1, std::memory_order_release);
-        }
-      });
+        });
+      }
+    } catch (...) {
+      stop.store(true, std::memory_order_release);
+      gen.fetch_add(1, std::memory_order_release);
+      gen.notify_all();
+      for (auto& t : workers)
+        if (t.joinable()) t.join();
+      throw;
     }
   }
   ~TpLaunchPool() {
@@ -102,17 +112,24 @@ struct MultiEngine::TpLaunchPool {
     for (auto& t : workers)
       if (t.joinable()) t.join();
   }
-  void run(const std::function<void(size_t)>& fn) {
+  void run_collect(const std::function<void(size_t)>& fn) {
     const size_t nw = workers.size();
     cur_fn = &fn;
-    errs[0] = nullptr;
+    for (auto& e : errs) e = nullptr;
     remaining.store(nw, std::memory_order_release);
     gen.fetch_add(1, std::memory_order_release);
     gen.notify_all();
-    try {
-      fn(base_k);
-    } catch (...) {
-      errs[0] = std::current_exception();
+    {
+      struct ScopedDevRestore {
+        int prev = -1;
+        ScopedDevRestore() noexcept { (void)cudaGetDevice(&prev); }
+        ~ScopedDevRestore() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+      } dev_guard;
+      try {
+        fn(base_k);
+      } catch (...) {
+        errs[0] = std::current_exception();
+      }
     }
     while (remaining.load(std::memory_order_acquire) != 0) {
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)
@@ -123,9 +140,24 @@ struct MultiEngine::TpLaunchPool {
     }
     cur_fn = nullptr;
   }
+  void run(const std::function<void(size_t)>& fn) {
+    run_collect(fn);
+    std::exception_ptr first_err;
+    for (auto& e : errs) {
+      if (e && !first_err) first_err = e;
+      e = nullptr;
+    }
+    if (first_err) std::rethrow_exception(first_err);
+  }
 };
 
 namespace {
+
+struct DevRestoreGuard {
+  int prev = -1;
+  DevRestoreGuard() noexcept { (void)cudaGetDevice(&prev); }
+  ~DevRestoreGuard() noexcept { if (prev >= 0) (void)cudaSetDevice(prev); }
+};
 
 double now_s() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 
@@ -173,7 +205,9 @@ std::string join_opts(const std::map<std::string, std::string>& m) {
 }
 
 void sleep_s(double s) {
-  if (s > 0) std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(s * 1000)));
+  if (!std::isfinite(s) || s <= 0.0) return;
+  const double clamped = std::min(s, 86400.0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(static_cast<int64_t>(clamped * 1000.0)));
 }
 
 bool is_recoverable_request_error(const std::exception_ptr& ep) noexcept {
@@ -201,6 +235,7 @@ bool is_device_fault_error(const std::exception_ptr& ep) noexcept {
 }  // namespace
 
 MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& mb, const PipelineConfig& c) : cfg_(c) {
+  DevRestoreGuard dev_guard;
   try {
   const double t0 = now_s();
   const int n = static_cast<int>(cfg_.stages.size());
@@ -224,11 +259,17 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   std::vector<LayerRange> layer_ranges;
   layer_ranges.reserve(groups_.size());
+  if (!std::isfinite(cfg_.base.expert_vram_gb) ||
+      (cfg_.base.expert_vram_gb >= 0.0 && cfg_.base.expert_vram_gb >= static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9))
+    fail("s7: invalid base expert VRAM cap");
   for (int k = 0; k < n; ++k) {
     const auto& stage = cfg_.stages[static_cast<size_t>(k)];
     if (!std::isfinite(stage.expert_ram_gb) ||
         (stage.expert_ram_gb >= 0 && stage.expert_ram_gb >= static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9))
       fail("s7: invalid explicit stage expert RAM cap");
+    if (!std::isfinite(stage.expert_vram_gb) ||
+        (stage.expert_vram_gb >= 0.0 && stage.expert_vram_gb >= static_cast<double>(std::numeric_limits<uint64_t>::max()) / 1e9))
+      fail("s7: invalid explicit stage expert VRAM cap");
     if (tp_ep_mode && (stage.layer_begin != 0 || stage.layer_end != mb.hp.n_layer))
       fail("s7: tp_ep rank {} must span full model layers [0, {}), got [{}, {})",
            k, mb.hp.n_layer, stage.layer_begin, stage.layer_end);
@@ -263,6 +304,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   }
   const auto tmp = std::filesystem::temp_directory_path() / std::format("vx-s7-{}", platform::now_ns());
   std::filesystem::create_directories(tmp);
+  tmp_dir_ = tmp.string();
   const std::string pop_text = cfg_.base.popularity.empty() ? std::string() : read_file(cfg_.base.popularity);
   // Preserve the pre-load error for an unreadable q2_mask input, but keep its full-model contents and path.
   if (s3o.count("q2_mask")) (void)read_file(s3o.at("q2_mask"));
@@ -356,10 +398,19 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   const auto rp_s7 = platform::ram_probe();
   const double raw_avail_s7_gb = static_cast<double>(rp_s7.avail) / 1e9;
   const double avail_s7_gb = std::max(0.0, raw_avail_s7_gb - static_cast<double>(integrated_vram_b) / 1e9);
-  const double raw_margin_s7_gb =
-      s3o.count("ram_margin_gb") ? std::stod(s3o.at("ram_margin_gb")) : platform::ram_margin_gb(avail_s7_gb);
-  const double margin_s7_gb =
-      std::isfinite(raw_margin_s7_gb) ? std::max(0.0, raw_margin_s7_gb) : platform::ram_margin_gb(avail_s7_gb);
+  double raw_margin_s7_gb = platform::ram_margin_gb(avail_s7_gb);
+  if (s3o.count("ram_margin_gb")) {
+    const std::string& sv = s3o.at("ram_margin_gb");
+    size_t pos = 0;
+    try {
+      raw_margin_s7_gb = std::stod(sv, &pos);
+    } catch (const std::exception&) {
+      fail("s7: invalid s3:ram_margin_gb={}", sv);
+    }
+    if (pos != sv.size() || !std::isfinite(raw_margin_s7_gb) || raw_margin_s7_gb < 0.0 || raw_margin_s7_gb > 1e6)
+      fail("s7: invalid s3:ram_margin_gb={} (finite value in [0, 1e6] GB required)", sv);
+  }
+  const double margin_s7_gb = raw_margin_s7_gb;
   const uint64_t fixed_host_b = mb.bytes.token_embd + 1500000000ULL;
   const uint64_t usable_host_b =
       avail_s7_gb > margin_s7_gb ? static_cast<uint64_t>((avail_s7_gb - margin_s7_gb) * 1e9) : 0;
@@ -448,7 +499,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       sc.popularity.clear();
     } else if (!pop_text.empty()) {
       const auto p = (tmp / std::format("popularity_stage{}.txt", k)).string();
-      std::ofstream(p) << slice_layers(pop_text, s.layer_begin, s.layer_end);
+      std::ofstream pf(p, std::ios::trunc);
+      pf << slice_layers(pop_text, s.layer_begin, s.layer_end);
+      pf.flush();
+      if (!pf.good()) fail("s7: failed to write {}", p);
       sc.popularity = p;
       tmp_files_.push_back(p);
     }
@@ -794,6 +848,11 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       std::error_code ec;
       std::filesystem::remove(f, ec);
     }
+    if (!tmp_dir_.empty()) {
+      std::error_code ec;
+      std::filesystem::remove_all(tmp_dir_, ec);
+      tmp_dir_.clear();
+    }
     std::rethrow_exception(original);
   }
 }
@@ -819,8 +878,14 @@ MultiEngine::~MultiEngine() {
     for (auto& stg : st_) (void)stg.release();
     st_.clear();
     return;
+  } catch (...) {
+    std::fprintf(stderr, "s7: pipeline close completion not proven during destruction (unknown error); retaining stages\n");
+    for (auto& stg : st_) (void)stg.release();
+    st_.clear();
+    return;
   }
   for (int k = static_cast<int>(st_.size()) - 1; k >= 0; --k) {
+    DevRestoreGuard dev_guard;
     if (k + 1 < static_cast<int>(st_.size()) && cfg_.stop_gap_s > 0) sleep_s(cfg_.stop_gap_s);
     cudaSetDevice(st_[k]->device());
     st_[k].reset();
@@ -859,9 +924,15 @@ MultiEngine::~MultiEngine() {
     std::error_code ec;
     std::filesystem::remove(f, ec);
   }
+  if (!tmp_dir_.empty()) {
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir_, ec);
+    tmp_dir_.clear();
+  }
 }
 
 int MultiEngine::open_request() {
+  DevRestoreGuard dev_guard;
   if (closing_) fail("s7: pipeline is closing");
   for (auto& e : st_) validate_stage_submission(*e);
   int r = -1;
@@ -908,6 +979,7 @@ void MultiEngine::group_run(size_t g, const std::function<void(size_t)>& fn) con
     group_pools_[g]->run(fn);
     return;
   }
+  DevRestoreGuard dev_guard;
   for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) fn(k);
 }
 void MultiEngine::tp_run(const std::function<void(size_t)>& fn) const {
@@ -915,6 +987,7 @@ void MultiEngine::tp_run(const std::function<void(size_t)>& fn) const {
     group_run(groups_.size() - 1, fn);
     return;
   }
+  DevRestoreGuard dev_guard;
   for (size_t k = 0; k < st_.size(); ++k) fn(k);
 }
 
@@ -1085,6 +1158,7 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
   };
 
   // Phase 1: prepare_window and KV reservation across all stages before any stage staging or graph launch.
+  DevRestoreGuard dev_guard;
   try {
     for (size_t k = 0; k < n; ++k) {
       VX_S7CK(cudaSetDevice(st_[k]->device()));
@@ -1137,13 +1211,15 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
     for (size_t gi = 0; gi < groups_.size() && !stage_err; ++gi) {
       const auto& grp = groups_[gi];
       if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
-        group_pools_[gi]->run([&](size_t k) {
+        group_pools_[gi]->run_collect([&](size_t k) {
           VX_S7CK(cudaSetDevice(st_[k]->device()));
           st_[k]->stage_run(w_for(m, k), timed);
           staged_flags[k] = 1;
         });
-        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
           if (group_pools_[gi]->errs[r] && !stage_err) stage_err = group_pools_[gi]->errs[r];
+          group_pools_[gi]->errs[r] = nullptr;
+        }
       } else {
         for (size_t k = grp.stage_begin; k < grp.stage_end && !stage_err; ++k) {
           try {
@@ -1171,18 +1247,30 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
     for (size_t k = 0; k < n; ++k) req_snaps[k] = st_[k]->snapshot_window_requests(w_for(m, k));
 
     // Phase 3: launch_staged_run across macro-stage groups in order (simultaneous launch inside each TP+EP group).
+    bool need_s1_logits = false;
+    if (has_terminal_tp_ep() && ws[m].kind != gpu::WindowKind::Tree) {
+      for (const auto& r : ws[m].rows)
+        if (r.flags & exec::kRowLogits) { need_s1_logits = true; break; }
+    }
+    const int s1_R = static_cast<int>(ws[m].rows.size());
+    const bool mat_s1_logits = need_s1_logits && has_terminal_tp_ep() && st_[tp_begin()]->s1_logits_deferred(s1_R);
+
     std::vector<uint8_t> launched_flags(n, 0);
     std::exception_ptr launch_err;
     for (size_t gi = 0; gi < groups_.size() && !launch_err; ++gi) {
       const auto& grp = groups_[gi];
+      const bool do_mat = mat_s1_logits && (gi + 1 == groups_.size());
       if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
-        group_pools_[gi]->run([&](size_t k) {
+        group_pools_[gi]->run_collect([&](size_t k) {
           VX_S7CK(cudaSetDevice(st_[k]->device()));
           st_[k]->launch_staged_run();
           launched_flags[k] = 1;
+          if (do_mat) st_[k]->materialize_s1_logits(s1_R);
         });
-        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
           if (group_pools_[gi]->errs[r] && !launch_err) launch_err = group_pools_[gi]->errs[r];
+          group_pools_[gi]->errs[r] = nullptr;
+        }
       } else {
         for (size_t k = grp.stage_begin; k < grp.stage_end && !launch_err; ++k) {
           try {
@@ -1215,7 +1303,7 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
       const auto& grp = groups_[gi];
       if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
         std::vector<gpu::StepOut> tmps(grp.world());
-        group_pools_[gi]->run([&](size_t k) {
+        group_pools_[gi]->run_collect([&](size_t k) {
           VX_S7CK(cudaSetDevice(st_[k]->device()));
           st_[k]->end_run(w_for(m, k), k + 1 < n ? tmps[k - grp.stage_begin] : outs[m], timed);
         });
@@ -1224,6 +1312,7 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
             if (!first_err) first_err = cur;
             if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
           }
+          group_pools_[gi]->errs[r] = nullptr;
         }
       } else {
         for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
@@ -1259,6 +1348,7 @@ void MultiEngine::run_windows(const std::vector<gpu::WindowIn>& ws, std::vector<
 }
 
 void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool timed) {
+  DevRestoreGuard dev_guard;
   if (closing_) fail("s7: pipeline is closing");
   if (w.kind == gpu::WindowKind::Tree) {
     const auto* tree = static_cast<const spec::internal::TreeWindow*>(w.track_data);
@@ -1341,13 +1431,15 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
   for (size_t gi = 0; gi < groups_.size() && !stage_err; ++gi) {
     const auto& grp = groups_[gi];
     if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
-      group_pools_[gi]->run([&](size_t k) {
+      group_pools_[gi]->run_collect([&](size_t k) {
         VX_S7CK(cudaSetDevice(st_[k]->device()));
         st_[k]->stage_run(w_stage(k), timed);
         staged_flags[k] = 1;
       });
-      for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+      for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
         if (group_pools_[gi]->errs[r] && !stage_err) stage_err = group_pools_[gi]->errs[r];
+        group_pools_[gi]->errs[r] = nullptr;
+      }
     } else {
       for (size_t k = grp.stage_begin; k < grp.stage_end && !stage_err; ++k) {
         try {
@@ -1391,7 +1483,7 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
   std::exception_ptr fatal_err;
   if (groups_.size() == 1 && !group_pools_.empty() && group_pools_[0] && !mat_s1_logits) {
     std::vector<gpu::StepOut> tmps(n > 0 ? n - 1 : 0);
-    group_pools_[0]->run([&](size_t k) {
+    group_pools_[0]->run_collect([&](size_t k) {
       VX_S7CK(cudaSetDevice(st_[k]->device()));
       st_[k]->launch_staged_run();
       launched_flags[k] = 1;
@@ -1399,10 +1491,11 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
     });
     for (size_t r = 0; r < group_pools_[0]->errs.size(); ++r) {
       if (const auto& cur = group_pools_[0]->errs[r]) {
-        if (!launched_flags[r] && !launch_err) launch_err = cur;
+        if (!launched_flags[group_pools_[0]->base_k + r] && !launch_err) launch_err = cur;
         if (!first_err) first_err = cur;
         if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
       }
+      group_pools_[0]->errs[r] = nullptr;
     }
     if (launch_err) {
       for (size_t j = 0; j < n; ++j) {
@@ -1421,14 +1514,16 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
       const auto& grp = groups_[gi];
       const bool do_mat = mat_s1_logits && (gi + 1 == groups_.size());
       if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
-        group_pools_[gi]->run([&](size_t k) {
+        group_pools_[gi]->run_collect([&](size_t k) {
           VX_S7CK(cudaSetDevice(st_[k]->device()));
           st_[k]->launch_staged_run();
           launched_flags[k] = 1;
           if (do_mat) st_[k]->materialize_s1_logits(s1_R);
         });
-        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r)
+        for (size_t r = 0; r < group_pools_[gi]->errs.size(); ++r) {
           if (group_pools_[gi]->errs[r] && !launch_err) launch_err = group_pools_[gi]->errs[r];
+          group_pools_[gi]->errs[r] = nullptr;
+        }
       } else {
         for (size_t k = grp.stage_begin; k < grp.stage_end && !launch_err; ++k) {
           try {
@@ -1457,7 +1552,7 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
       const auto& grp = groups_[gi];
       if (gi < group_pools_.size() && group_pools_[gi] && grp.world() > 1) {
         std::vector<gpu::StepOut> tmps(grp.world());
-        group_pools_[gi]->run([&](size_t k) {
+        group_pools_[gi]->run_collect([&](size_t k) {
           VX_S7CK(cudaSetDevice(st_[k]->device()));
           st_[k]->end_run(w_stage(k), k + 1 < n ? tmps[k - grp.stage_begin] : complete, timed);
         });
@@ -1466,6 +1561,7 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
             if (!first_err) first_err = cur;
             if (!is_recoverable_request_error(cur) && !fatal_err) fatal_err = cur;
           }
+          group_pools_[gi]->errs[r] = nullptr;
         }
       } else {
         for (size_t k = grp.stage_begin; k < grp.stage_end; ++k) {
@@ -1505,6 +1601,7 @@ void MultiEngine::run_window(const gpu::WindowIn& w, gpu::StepOut& out, bool tim
 }
 
 std::string MultiEngine::load_report() const {
+  DevRestoreGuard dev_guard;
   std::string s;
   for (size_t gi = 0; gi < groups_.size(); ++gi) {
     const auto& grp = groups_[gi];
@@ -1567,6 +1664,7 @@ std::vector<gpu::LayerTime> MultiEngine::layer_times() const {
   return v;
 }
 std::vector<gpu::Counters> MultiEngine::counters() const {
+  DevRestoreGuard dev_guard;
   std::vector<gpu::Counters> v;
   for (const auto& grp : groups_) {
     if (!grp.is_tp_ep()) {
@@ -1596,6 +1694,7 @@ std::vector<gpu::Counters> MultiEngine::counters() const {
   return v;
 }
 void MultiEngine::reset_counters() {
+  DevRestoreGuard dev_guard;
   for (auto& e : st_) {
     VX_S7CK(cudaSetDevice(e->device()));
     e->reset_counters();
@@ -1623,6 +1722,7 @@ uint64_t MultiEngine::ram_expert_bytes() const {
 }
 
 uint64_t MultiEngine::release_prefill_workspace() {
+  DevRestoreGuard dev_guard;
   uint64_t freed = 0;
   for (auto& e : st_) {
     VX_S7CK(cudaSetDevice(e->device()));
@@ -1632,6 +1732,7 @@ uint64_t MultiEngine::release_prefill_workspace() {
 }
 
 void MultiEngine::acquire_prefill_workspace() {
+  DevRestoreGuard dev_guard;
   for (auto& e : st_) {
     VX_S7CK(cudaSetDevice(e->device()));
     e->acquire_prefill_workspace();
@@ -1639,6 +1740,7 @@ void MultiEngine::acquire_prefill_workspace() {
 }
 
 std::string MultiEngine::stage_report(bool reset) {
+  DevRestoreGuard dev_guard;
   std::string s = std::format("pipeline per window (host: stage 0 launch -> last stage done): {:.1f} us over {} windows\n",
                               host_windows_ ? host_window_us_ / static_cast<double>(host_windows_) : 0.0, host_windows_);
   s += "stage device layers      wait_us  recv_us  busy_us  send_us  miss/win  miss_MB/win  miss_GB/s  (device clocks of each card; wait = idle "

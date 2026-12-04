@@ -4,6 +4,7 @@
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sched.h>
 #include <unistd.h>
 #endif
 
@@ -97,6 +99,23 @@ std::vector<platform::LogicalCpu> one_per_core(const platform::CpuInfo& ci, cons
   return out;
 }
 
+struct AffinityGuard {
+#if defined(_WIN32)
+  GROUP_AFFINITY saved{};
+  bool have = false;
+  AffinityGuard() { have = GetThreadGroupAffinity(GetCurrentThread(), &saved) != 0; }
+  ~AffinityGuard() { if (have) SetThreadGroupAffinity(GetCurrentThread(), &saved, nullptr); }
+#elif defined(__linux__)
+  cpu_set_t saved{};
+  bool have = false;
+  AffinityGuard() { CPU_ZERO(&saved); have = sched_getaffinity(0, sizeof(saved), &saved) == 0; }
+  ~AffinityGuard() { if (have) (void)sched_setaffinity(0, sizeof(saved), &saved); }
+#else
+  AffinityGuard() = default;
+  ~AffinityGuard() = default;
+#endif
+};
+
 // Streaming read bandwidth of `cpus` together: each thread first-touches its own buffer (so the pages
 // land on its node), then all read their buffers `passes` times between two barriers.
 double read_bandwidth(const std::vector<platform::LogicalCpu>& cpus, uint64_t bytes_per_thread, int passes) {
@@ -105,33 +124,65 @@ double read_bandwidth(const std::vector<platform::LogicalCpu>& cpus, uint64_t by
   const uint64_t words = bytes_per_thread / sizeof(uint64_t);
   std::barrier sync(static_cast<std::ptrdiff_t>(n + 1));
   std::atomic<uint64_t> sink{0};
+  std::atomic<bool> failed{false};
   std::vector<std::thread> th;
+  th.reserve(n);
+  struct Guard {
+    std::vector<std::thread>& threads;
+    std::barrier<>& bar;
+    size_t expected;
+    std::atomic<bool>& fail_flag;
+    bool joined = false;
+    ~Guard() {
+      if (joined) return;
+      fail_flag.store(true, std::memory_order_release);
+      const size_t drops = (expected - threads.size()) + 1;
+      for (size_t d = 0; d < drops; ++d) bar.arrive_and_drop();
+      for (auto& t : threads)
+        if (t.joinable()) t.join();
+    }
+  } guard{th, sync, n, failed};
   for (size_t k = 0; k < n; ++k) {
     th.emplace_back([&, k] {
-      platform::pin_current_thread(cpus[k]);
-      std::unique_ptr<uint64_t[]> buf(new uint64_t[words]);
-      for (uint64_t w = 0; w < words; ++w) buf[w] = w ^ k;
-      sync.arrive_and_wait();  // all buffers touched
-      uint64_t acc = 0;
-      for (int p = 0; p < passes; ++p) {
-        uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-        for (uint64_t w = 0; w + 4 <= words; w += 4) {
-          a0 += buf[w];
-          a1 += buf[w + 1];
-          a2 += buf[w + 2];
-          a3 += buf[w + 3];
+      try {
+        platform::pin_current_thread(cpus[k]);
+        std::unique_ptr<uint64_t[]> buf(new uint64_t[words]);
+        for (uint64_t w = 0; w < words; ++w) buf[w] = w ^ k;
+        sync.arrive_and_wait();  // all buffers touched
+        if (failed.load(std::memory_order_acquire)) return;
+        uint64_t acc = 0;
+        for (int p = 0; p < passes; ++p) {
+          uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+          for (uint64_t w = 0; w + 4 <= words; w += 4) {
+            a0 += buf[w];
+            a1 += buf[w + 1];
+            a2 += buf[w + 2];
+            a3 += buf[w + 3];
+          }
+          acc += a0 ^ a1 ^ a2 ^ a3;
         }
-        acc += a0 ^ a1 ^ a2 ^ a3;
+        sink += acc;
+        sync.arrive_and_wait();  // all done
+      } catch (...) {
+        failed.store(true, std::memory_order_release);
+        sync.arrive_and_drop();
       }
-      sink += acc;
-      sync.arrive_and_wait();  // all done
     });
   }
   sync.arrive_and_wait();
+  if (failed.load(std::memory_order_acquire)) {
+    for (auto& t : th)
+      if (t.joinable()) t.join();
+    guard.joined = true;
+    return 0;
+  }
   const uint64_t t0 = platform::now_ns();
   sync.arrive_and_wait();
   const uint64_t t1 = platform::now_ns();
-  for (auto& t : th) t.join();
+  for (auto& t : th)
+    if (t.joinable()) t.join();
+  guard.joined = true;
+  if (failed.load(std::memory_order_acquire)) return 0;
   const double secs = static_cast<double>(t1 - t0) * 1e-9;
   return secs > 0 ? static_cast<double>(n) * static_cast<double>(words * sizeof(uint64_t)) * passes / secs / 1e9 : 0;
 }
@@ -211,48 +262,77 @@ std::vector<MemBwMeasure> sweep_worker_bandwidth(const platform::CpuInfo& ci, co
   const bool double_buf = (eff_avail == 0 || eff_avail >= (2ull << 30));
   std::barrier sync(static_cast<std::ptrdiff_t>(max_w + 1));
   std::atomic<uint64_t> sink{0};
+  std::atomic<bool> failed{false};
   std::vector<std::thread> th;
   th.reserve(max_w);
+  struct Guard {
+    std::vector<std::thread>& threads;
+    std::barrier<>& bar;
+    size_t expected;
+    std::atomic<bool>& fail_flag;
+    bool joined = false;
+    ~Guard() {
+      if (joined) return;
+      fail_flag.store(true, std::memory_order_release);
+      const size_t drops = (expected - threads.size()) + 1;
+      for (size_t d = 0; d < drops; ++d) bar.arrive_and_drop();
+      for (auto& t : threads)
+        if (t.joinable()) t.join();
+    }
+  } guard{th, sync, max_w, failed};
   for (size_t k = 0; k < max_w; ++k) {
     th.emplace_back([&, k] {
-      platform::pin_current_thread(p_cores[k]);
-      uint64_t max_words = 0;
-      for (int w : w_list) {
-        if (static_cast<int>(k) < w) max_words = std::max(max_words, pass_words_for_w(w));
-      }
-      const uint64_t alloc_words = double_buf ? max_words * 2 : max_words;
-      std::unique_ptr<uint64_t[]> buf(alloc_words > 0 ? new uint64_t[alloc_words] : nullptr);
-      for (uint64_t idx = 0; idx < alloc_words; ++idx) buf[idx] = idx ^ k;
-      sync.arrive_and_wait();
-
-      constexpr int kSweepReps = 5;
-      uint64_t local_acc = 0;
-      for (size_t s = 0; s < w_list.size(); ++s) {
-        const int w_s = w_list[s];
-        const uint64_t words_s = pass_words_for_w(w_s);
-        for (int rep = 0; rep < kSweepReps; ++rep) {
-          const uint64_t base =
-              (double_buf && ((s + static_cast<size_t>(rep)) & 1u) != 0 && alloc_words >= words_s) ? (alloc_words - words_s) : 0;
-          sync.arrive_and_wait();
-          if (static_cast<int>(k) < w_s && buf) {
-            uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
-            const uint64_t* ptr = buf.get() + base;
-            for (uint64_t idx = 0; idx + 4 <= words_s; idx += 4) {
-              a0 += ptr[idx];
-              a1 += ptr[idx + 1];
-              a2 += ptr[idx + 2];
-              a3 += ptr[idx + 3];
-            }
-            local_acc += a0 ^ a1 ^ a2 ^ a3;
-          }
-          sync.arrive_and_wait();
+      try {
+        platform::pin_current_thread(p_cores[k]);
+        uint64_t max_words = 0;
+        for (int w : w_list) {
+          if (static_cast<int>(k) < w) max_words = std::max(max_words, pass_words_for_w(w));
         }
+        const uint64_t alloc_words = double_buf ? max_words * 2 : max_words;
+        std::unique_ptr<uint64_t[]> buf(alloc_words > 0 ? new uint64_t[alloc_words] : nullptr);
+        for (uint64_t idx = 0; idx < alloc_words; ++idx) buf[idx] = idx ^ k;
+        sync.arrive_and_wait();
+        if (failed.load(std::memory_order_acquire)) return;
+
+        constexpr int kSweepReps = 5;
+        uint64_t local_acc = 0;
+        for (size_t s = 0; s < w_list.size(); ++s) {
+          const int w_s = w_list[s];
+          const uint64_t words_s = pass_words_for_w(w_s);
+          for (int rep = 0; rep < kSweepReps; ++rep) {
+            const uint64_t base =
+                (double_buf && ((s + static_cast<size_t>(rep)) & 1u) != 0 && alloc_words >= words_s) ? (alloc_words - words_s) : 0;
+            sync.arrive_and_wait();
+            if (failed.load(std::memory_order_acquire)) return;
+            if (static_cast<int>(k) < w_s && buf) {
+              uint64_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+              const uint64_t* ptr = buf.get() + base;
+              for (uint64_t idx = 0; idx + 4 <= words_s; idx += 4) {
+                a0 += ptr[idx];
+                a1 += ptr[idx + 1];
+                a2 += ptr[idx + 2];
+                a3 += ptr[idx + 3];
+              }
+              local_acc += a0 ^ a1 ^ a2 ^ a3;
+            }
+            sync.arrive_and_wait();
+          }
+        }
+        sink.fetch_add(local_acc, std::memory_order_relaxed);
+      } catch (...) {
+        failed.store(true, std::memory_order_release);
+        sync.arrive_and_drop();
       }
-      sink.fetch_add(local_acc, std::memory_order_relaxed);
     });
   }
 
   sync.arrive_and_wait();
+  if (failed.load(std::memory_order_acquire)) {
+    for (auto& t : th)
+      if (t.joinable()) t.join();
+    guard.joined = true;
+    return {};
+  }
   constexpr int kSweepReps = 5;
   std::vector<MemBwMeasure> out;
   out.reserve(w_list.size());
@@ -284,7 +364,9 @@ std::vector<MemBwMeasure> sweep_worker_bandwidth(const platform::CpuInfo& ci, co
     }
     out.push_back({nd, w_s, gbs});
   }
-  for (auto& t : th) t.join();
+  for (auto& t : th)
+    if (t.joinable()) t.join();
+  guard.joined = true;
   return out;
 }
 
@@ -306,7 +388,11 @@ double gb(uint64_t b) { return static_cast<double>(b) / 1e9; }
 Result probe_host(const Options& o) {
   const uint64_t t0 = platform::now_ns();
   Result r;
-  r.engine_version = "0.0.2";
+#ifdef VX_VERSION_STR
+  r.engine_version = VX_VERSION_STR;
+#else
+  r.engine_version = "0.1.6";
+#endif
   r.os = platform::os_name();
   r.host = platform::hostname();
   r.cpu = platform::cpu_info();
@@ -345,12 +431,22 @@ Result probe_host(const Options& o) {
 
 void probe_gpus_driver_fallback(Result& r, const Options& o) {
 #if defined(_WIN32)
-  HMODULE cu = LoadLibraryA("nvcuda.dll");
+  struct LibGuard {
+    HMODULE h = nullptr;
+    ~LibGuard() { if (h) FreeLibrary(h); }
+  };
+  LibGuard cu_guard{LoadLibraryA("nvcuda.dll")};
+  HMODULE cu = cu_guard.h;
   auto sym = [](HMODULE m, const char* n) -> void* {
     return m ? reinterpret_cast<void*>(GetProcAddress(m, n)) : nullptr;
   };
 #else
-  void* cu = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  struct LibGuard {
+    void* h = nullptr;
+    ~LibGuard() { if (h) dlclose(h); }
+  };
+  LibGuard cu_guard{dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL)};
+  void* cu = cu_guard.h;
   auto sym = [](void* m, const char* n) -> void* { return m ? dlsym(m, n) : nullptr; };
 #endif
   if (!cu) {
@@ -385,6 +481,7 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
   using CuModuleUnloadFn = int (*)(void*);
   using CuModuleGetFuncFn = int (*)(void**, void*, const char*);
   using CuLaunchKernelFn = int (*)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);
+  using CuStreamQueryFn = int (*)(void*);
   using CuCtxSyncFn = int (*)();
 
   auto cuInit_p = reinterpret_cast<CuInitFn>(sym(cu, "cuInit"));
@@ -415,6 +512,7 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
   auto cuModuleUnload_p = reinterpret_cast<CuModuleUnloadFn>(sym(cu, "cuModuleUnload"));
   auto cuModuleGetFunc_p = reinterpret_cast<CuModuleGetFuncFn>(sym(cu, "cuModuleGetFunction"));
   auto cuLaunchKernel_p = reinterpret_cast<CuLaunchKernelFn>(sym(cu, "cuLaunchKernel"));
+  auto cuStreamQuery_p = reinterpret_cast<CuStreamQueryFn>(sym(cu, "cuStreamQuery"));
   auto cuCtxSync_p = reinterpret_cast<CuCtxSyncFn>(sym(cu, "cuCtxSynchronize"));
 
   if (!cuInit_p || !cuDeviceGetCount_p || !cuDeviceGet_p || !cuDeviceGetName_p || !cuDeviceGetAttribute_p ||
@@ -431,9 +529,11 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
 
   // Optional NVML for PCIe gen/width, power limit, driver model
 #if defined(_WIN32)
-  HMODULE nvml = LoadLibraryA("nvml.dll");
+  LibGuard nvml_guard{LoadLibraryA("nvml.dll")};
+  HMODULE nvml = nvml_guard.h;
 #else
-  void* nvml = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+  LibGuard nvml_guard{dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)};
+  void* nvml = nvml_guard.h;
 #endif
   using NvmlDevice = struct nvmlDevice_st*;
   struct NvmlMem { unsigned long long total, free, used; };
@@ -467,6 +567,11 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
                            : reinterpret_cast<int (*)(NvmlDevice, unsigned int*, NvmlProcV1*)>(
                                  sym(nvml, "nvmlDeviceGetComputeRunningProcesses"));
   const bool nvml_ok = nvmlInit_p && nvmlByPci_p && nvmlInit_p() == 0;
+  struct NvmlShutdownGuard {
+    bool active;
+    int (*fn)();
+    ~NvmlShutdownGuard() { if (active && fn) fn(); }
+  } nvml_sd{nvml_ok, nvmlShutdown_p};
 #if defined(_WIN32)
   const unsigned int self_pid = static_cast<unsigned int>(::GetCurrentProcessId());
 #else
@@ -608,6 +713,7 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
           if (!chosen) chosen = &c;
           if (g.numa_node < 0 || c.numa_node == g.numa_node) { chosen = &c; break; }
         }
+        AffinityGuard aff_guard;
         if (chosen && platform::pin_current_thread(*chosen)) lm.handshake_cpu = chosen->id;
 
         constexpr size_t kAlign1M = (1ull << 20) - 1;
@@ -686,8 +792,8 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
           // Mapped word RTT via PTX JIT if available
           if (cuModuleLoadData_p && cuModuleUnload_p && cuModuleGetFunc_p && cuLaunchKernel_p && cuMemHostGetDevPtr_p) {
             static const char* kHandshakePtx =
-                ".version 7.0\n"
-                ".target sm_70\n"
+                ".version 6.4\n"
+                ".target sm_60\n"
                 ".address_size 64\n"
                 ".visible .entry handshake_echo(.param .u64 p_words, .param .u32 p_n) {\n"
                 "  .reg .pred %p<3>;\n"
@@ -733,6 +839,7 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
               int total_n = warm + samples;
               void* args[2] = {&hs_dev, &total_n};
               if (cuLaunchKernel_p(fn, 1, 1, 1, 1, 1, 1, 0, nullptr, args, nullptr) == 0) {
+                if (cuStreamQuery_p) (void)cuStreamQuery_p(nullptr);  // flush Windows WDDM command buffer before spinning
                 std::vector<double> times;
                 times.reserve(samples);
                 for (int s_i = 1; s_i <= total_n; ++s_i) {
@@ -749,7 +856,7 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
                   if (timeout) { lm.handshake_error = "mapped word RTT timeout"; break; }
                   if (s_i > warm) times.push_back(static_cast<double>(t1 - t0) * 1e-3);
                 }
-                cuCtxSync_p();
+                if (cuCtxSync_p) cuCtxSync_p();
                 if (lm.handshake_error.empty() && static_cast<int>(times.size()) == samples) {
                   std::sort(times.begin(), times.end());
                   lm.handshake_samples = samples;
@@ -774,7 +881,6 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
     }
     r.gpus.push_back(std::move(g));
   }
-  if (nvml_ok && nvmlShutdown_p) nvmlShutdown_p();
 }
 
 std::string fingerprint(const Result& r) {
@@ -925,7 +1031,9 @@ struct JVal {
     if (!v || v->kind != Num) return def;
     if (v->has_u64) return v->u64;
     if (v->has_i64 && v->i64 >= 0) return static_cast<uint64_t>(v->i64);
-    return v->num >= 0.0 ? static_cast<uint64_t>(v->num) : def;
+    if (std::isfinite(v->num) && v->num >= 0.0 && v->num < 18446744073709551616.0)
+      return static_cast<uint64_t>(v->num);
+    return def;
   }
   bool get_bool(const char* k, bool def = false) const {
     const JVal* v = get(k);

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <format>
 #include <functional>
 #include <limits>
@@ -122,6 +123,7 @@ size_t held_prefix(const std::string& s, const std::string& marker) {
 std::string gbnf_literal(const std::string& s) {
   std::string o = "\"";
   for (char c : s) {
+    if (c == '\0') throw ApiError(400, "grammar literal must not contain NUL bytes");
     switch (c) {
       case '"': o += "\\\""; break;
       case '\\': o += "\\\\"; break;
@@ -153,6 +155,7 @@ class Router {
 
   // false = a stop string was reached (the text before it has been routed)
   bool feed(const std::string& s) {
+    if (stopped_) return false;
     pend_ += s;
     size_t cut = std::string::npos;
     for (const auto& st : stops_)
@@ -160,6 +163,7 @@ class Router {
     if (cut != std::string::npos) {
       route(pend_.substr(0, cut));
       pend_.clear();
+      stopped_ = true;
       return false;
     }
     size_t hold = 0;
@@ -169,6 +173,8 @@ class Router {
     pend_.erase(0, pend_.size() - hold);
     return true;
   }
+
+  bool stopped() const { return stopped_; }
 
   void flush() {
     route(pend_);
@@ -323,6 +329,7 @@ class Router {
   json defs_;
   std::string pend_, rb_;
   int n_tools_ = 0;
+  bool stopped_ = false;
 };
 
 // ---- one request's sink ---------------------------------------------------------------------------------------------
@@ -384,9 +391,11 @@ struct ApiSink final : Sink {
   }
 
   bool on_tokens(const int32_t* t, size_t n) override {
-    std::string text;
-    for (size_t i = 0; i < n; ++i) text += dec.push(t[i]);
-    return router.feed(text);
+    for (size_t i = 0; i < n; ++i) {
+      const std::string chunk = dec.push(t[i]);
+      if (!chunk.empty() && !router.feed(chunk)) return false;
+    }
+    return !router.stopped();
   }
   bool cancelled() const override { return cancel_flag || (q && q->gone()); }
 
@@ -396,7 +405,8 @@ struct ApiSink final : Sink {
               {"total_tokens", usage.prompt + usage.completion},
               {"prompt_tokens_details", {{"cached_tokens", usage.reused}}}};
     const double gen_s = (usage.total_ms - usage.ttft_ms) / 1000.0;
-    u["vx"] = {{"request", req_id.load()}, {"queue_ms", usage.queue_ms}, {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
+    const uint64_t rid = usage.request_id ? usage.request_id : req_id.load(std::memory_order_relaxed);
+    u["vx"] = {{"request", rid}, {"queue_ms", usage.queue_ms}, {"ttft_ms", usage.ttft_ms}, {"total_ms", usage.total_ms}, {"windows", usage.windows},
                {"reuse", usage.reuse_kind}, {"slot", usage.slot},
                {"decode_tok_s", usage.completion > 1 && gen_s > 0 ? (usage.completion - 1) / gen_s : 0.0}};
     return u;
@@ -407,10 +417,12 @@ struct ApiSink final : Sink {
   }
 
   void on_done(Finish f, const Usage& u, const std::string& err) override {
-    try {
-      router.feed(dec.flush());
-      router.flush();
-    } catch (...) {
+    if (f != Finish::Cancel && f != Finish::Error) {
+      try {
+        if (!router.stopped()) router.feed(dec.flush());
+        router.flush();
+      } catch (...) {
+      }
     }
     std::lock_guard lk(mu);
     fin = f;
@@ -418,8 +430,14 @@ struct ApiSink final : Sink {
     error = err;
     if (stream) {
       if (f == Finish::Error) {
-        const char* etype = (u.error_status >= 400 && u.error_status < 500) ? "invalid_request_error" : "server_error";
-        q->push(json{{"error", {{"message", err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
+        const int st_code = (u.error_status > 0) ? u.error_status : 500;
+        const char* etype = (st_code >= 400 && st_code < 500) ? "invalid_request_error" : "server_error";
+        std::string pub_err = err;
+        if (st_code == 500) {
+          std::fprintf(stderr, "api: stream internal error: %s\n", err.c_str());
+          pub_err = "internal server error";
+        }
+        q->push(json{{"error", {{"message", pub_err}, {"type", etype}, {"param", nullptr}, {"code", nullptr}}}}.dump(-1, ' ', false, json::error_handler_t::replace));
       } else if (f != Finish::Cancel) {
         push_delta(chat ? json::object() : json(""), finish_reason());
         if (include_usage) {
@@ -451,6 +469,10 @@ struct ApiSink final : Sink {
       }
     }
     if (fin == Finish::Cancel) {
+      if (usage.error_status >= 400) {
+        const char* etype = (usage.error_status >= 500) ? "server_error" : "invalid_request_error";
+        return error_reply(usage.error_status, error.empty() ? "request cancelled" : error, etype);
+      }
       return error_reply(499, "client closed request", "invalid_request_error");
     }
     if (fin == Finish::Error) {
@@ -465,6 +487,10 @@ struct ApiSink final : Sink {
           status = 500;
       }
       const char* etype = (status >= 400 && status < 500) ? "invalid_request_error" : "server_error";
+      if (status == 500) {
+        std::fprintf(stderr, "api: request internal error: %s\n", error.c_str());
+        return error_reply(500, "internal server error", etype);
+      }
       return error_reply(status, error, etype);
     }
     json r = {{"id", id}, {"object", chat ? "chat.completion" : "text_completion"}, {"created", created}, {"model", model}};
@@ -486,15 +512,25 @@ struct ApiSink final : Sink {
 };
 
 std::vector<std::string> parse_stops(const json& j) {
+  constexpr size_t kMaxStops = 16;
+  constexpr size_t kMaxStopLen = 256;
   std::vector<std::string> out;
   if (!j.contains("stop") || j["stop"].is_null()) return out;
   const json& s = j["stop"];
   if (s.is_string()) out.push_back(s.get<std::string>());
-  else if (s.is_array())
+  else if (s.is_array()) {
+    if (s.size() > kMaxStops)
+      throw ApiError(400, "stop array must contain at most 16 sequences", "invalid_request_error", "stop");
     for (const auto& x : s)
       if (x.is_string()) out.push_back(x.get<std::string>());
       else throw ApiError(400, "stop must be a string or an array of strings", "invalid_request_error", "stop");
-  else throw ApiError(400, "stop must be a string or an array of strings", "invalid_request_error", "stop");
+  } else {
+    throw ApiError(400, "stop must be a string or an array of strings", "invalid_request_error", "stop");
+  }
+  for (const auto& st : out) {
+    if (st.size() > kMaxStopLen)
+      throw ApiError(400, "each stop sequence must be at most 256 bytes", "invalid_request_error", "stop");
+  }
   return out;
 }
 
@@ -801,7 +837,9 @@ struct Api::Impl {
     const bool has_req_relax_prose = has_vx_relax_prose || has_relax_prose_alias;
     const char* relax_prose_key = has_vx_relax_prose ? "vx_relax_prose" : (has_relax_prose_alias ? "relax_r_prose" : "vx_relax_prose");
     const float req_relax = has_req_relax ? num_float(j, relax_key, c.relax_r) : c.relax_r;
-    const float req_relax_prose = has_req_relax_prose ? num_float(j, relax_prose_key, c.relax_r_prose) : c.relax_r_prose;
+    const float req_relax_prose = has_req_relax_prose
+                                      ? num_float(j, relax_prose_key, c.relax_r_prose)
+                                      : ((has_req_relax && req_relax == 0.f) ? 0.f : c.relax_r_prose);
     if (req_relax < 0.f || req_relax > 1.f)
       throw ApiError(400, "vx_relax must be in [0, 1]", "invalid_request_error", "vx_relax");
     if (has_req_relax_prose && (req_relax_prose < -1.f || req_relax_prose > 1.f))
@@ -828,9 +866,9 @@ struct Api::Impl {
     }
     if (!c.relax_disabled && !exact_or_repro && sc.greedy() && !sc.grammar && sc.repeat_penalty == 1.f &&
         sc.presence_penalty == 0.f && sc.frequency_penalty == 0.f && sc.dry_multiplier <= 0.f && sc.logit_bias.empty() &&
-        req_relax > 0.f) {
+        (req_relax > 0.f || req_relax_prose > 0.f)) {
       sc.relax_r = req_relax;
-      if (req_relax_prose >= 0.f) sc.relax_r_prose = req_relax_prose;
+      sc.relax_r_prose = (req_relax_prose >= 0.f) ? req_relax_prose : req_relax;
     }
     g.reuse = bool_field(j, "vx_reuse", c.reuse);
     g.repeat_stop = num_int(j, "repeat_stop", -1);
@@ -862,6 +900,8 @@ struct Api::Impl {
     gs.end_tokens = s.backend().info().eos;
     try {
       return make_grammar(gs, trie);
+    } catch (const RequestError&) {
+      throw;
     } catch (const std::exception& e) {
       throw ApiError(400, std::string("grammar: ") + e.what(), "invalid_request_error", param);
     }
@@ -916,6 +956,12 @@ struct Api::Impl {
     if (j.contains("chat_template_kwargs") && !j["chat_template_kwargs"].is_null() && !j["chat_template_kwargs"].is_object())
       throw ApiError(400, "chat_template_kwargs must be an object", "invalid_request_error", "chat_template_kwargs");
     json kw = j.contains("chat_template_kwargs") && j["chat_template_kwargs"].is_object() ? j["chat_template_kwargs"] : json::object();
+    for (const char* reserved : {"messages", "tools", "add_generation_prompt", "bos_token", "eos_token", "strftime_now"}) {
+      if (kw.contains(reserved)) {
+        throw ApiError(400, std::format("chat_template_kwargs cannot override reserved variable '{}'", reserved),
+                       "invalid_request_error", "chat_template_kwargs");
+      }
+    }
     if (j.contains("enable_thinking") && !j["enable_thinking"].is_null()) {
       const bool et = bool_field(j, "enable_thinking", true);
       if (!kw.contains("enable_thinking")) kw["enable_thinking"] = et;
@@ -1014,20 +1060,9 @@ struct Api::Impl {
 
     EscapeState esc{tok, pfx, {}};
     for (auto& m : msgs) {
-      if (m.contains("content") && m["content"].is_string())
-        m["content"] = esc.escape_str(m["content"].get_ref<const std::string&>());
-      if (m.contains("reasoning_content") && m["reasoning_content"].is_string())
-        m["reasoning_content"] = esc.escape_str(m["reasoning_content"].get_ref<const std::string&>());
-      if (m.contains("name") && m["name"].is_string())
-        m["name"] = esc.escape_str(m["name"].get_ref<const std::string&>());
-      if (m.contains("tool_call_id") && m["tool_call_id"].is_string())
-        m["tool_call_id"] = esc.escape_str(m["tool_call_id"].get_ref<const std::string&>());
-      if (m.contains("tool_calls") && m["tool_calls"].is_array()) {
-        for (auto& tc : m["tool_calls"]) {
-          auto& fn = tc["function"];
-          fn["name"] = esc.escape_str(fn["name"].get_ref<const std::string&>());
-          if (fn.contains("arguments")) esc.escape_json(fn["arguments"]);
-        }
+      for (auto it = m.begin(); it != m.end(); ++it) {
+        if (it.key() == "role") continue;
+        esc.escape_json(it.value());
       }
     }
 
@@ -1077,7 +1112,7 @@ struct Api::Impl {
     Result r;
     r.request = s.submit(std::move(g));
     sink->req_id.store(r.request, std::memory_order_relaxed);
-    if (stream && r.request == 0 && sink->done && sink->fin == Finish::Error) {
+    if (stream && r.request == 0 && sink->done && (sink->fin == Finish::Error || sink->fin == Finish::Cancel)) {
       r.reply = sink->wait_reply(s, {});
       return r;
     }
@@ -1227,18 +1262,23 @@ struct Api::Impl {
       } else if (type == "json_schema") {
         if (!rf.contains("json_schema") || !rf["json_schema"].is_object() || !rf["json_schema"].contains("schema"))
           throw ApiError(400, "response_format json_schema needs json_schema.schema", "invalid_request_error", "response_format");
+        std::string g2;
         try {
-          g.sampler.grammar = grammar(json_schema_to_gbnf(rf["json_schema"]["schema"].dump()), "root", false);
+          g2 = json_schema_to_gbnf(rf["json_schema"]["schema"].dump());
         } catch (const std::exception& e) {
           throw ApiError(400, std::string("json_schema: ") + e.what(), "invalid_request_error", "response_format");
         }
+        g.sampler.grammar = grammar(g2, "root", false);
       } else if (type != "text") {
         throw ApiError(400, "response_format.type must be text, json_object or json_schema", "invalid_request_error", "response_format");
       }
     }
     if (j.contains("grammar") && !j["grammar"].is_null()) {
       if (!j["grammar"].is_string()) throw ApiError(400, "grammar must be a string", "invalid_request_error", "grammar");
-      g.sampler.grammar = grammar(j["grammar"].get<std::string>(), "root", false, false, "grammar");
+      const std::string g_src = j["grammar"].get<std::string>();
+      if (g_src.size() > 1024u * 1024u)
+        throw ApiError(400, "grammar exceeds maximum size (1 MiB)", "invalid_request_error", "grammar");
+      g.sampler.grammar = grammar(g_src, "root", false, false, "grammar");
     }
     if (g.sampler.grammar != nullptr) {
       if (explicit_pos_relax) {
@@ -1269,7 +1309,8 @@ Api::Result Api::chat(const std::string& body, std::function<bool()> is_closed) 
     const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
     return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0};
   } catch (const std::exception& e) {
-    return Result{error_reply(500, e.what(), "server_error"), nullptr, 0};
+    std::fprintf(stderr, "api: chat internal error: %s\n", e.what());
+    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0};
   }
 }
 
@@ -1284,15 +1325,14 @@ Api::Result Api::completions(const std::string& body, std::function<bool()> is_c
     const char* etype = (e.http_status >= 400 && e.http_status < 500) ? "invalid_request_error" : "server_error";
     return Result{error_reply(e.http_status, e.what(), etype), nullptr, 0};
   } catch (const std::exception& e) {
-    return Result{error_reply(500, e.what(), "server_error"), nullptr, 0};
+    std::fprintf(stderr, "api: completions internal error: %s\n", e.what());
+    return Result{error_reply(500, "internal server error", "server_error"), nullptr, 0};
   }
 }
 
 HttpReply Api::health() const {
   if (impl_->s.backend_faulted()) {
-    const std::string msg = impl_->s.backend_fault_message();
-    json j = {{"status", "faulted"}, {"error", msg.empty() ? "backend faulted" : msg}};
-    return HttpReply{503, "application/json", j.dump(-1, ' ', false, json::error_handler_t::replace)};
+    return HttpReply{503, "application/json", R"({"status":"faulted"})"};
   }
   return HttpReply{200, "application/json", R"({"status":"ok"})"};
 }
@@ -1303,6 +1343,7 @@ std::string Api::render_chat(const std::string& body) const {
 }
 
 const std::string& Api::model_id() const { return impl_->c.model_id; }
+bool Api::sleeping() const { return impl_->s.all_sleeping(); }
 
 #ifndef CX_BRAND_SLUG
 #define CX_BRAND_SLUG "cudaxceed"
@@ -1310,12 +1351,12 @@ const std::string& Api::model_id() const { return impl_->c.model_id; }
 HttpReply Api::models() const {
   json m = {{"object", "list"},
             {"data", json::array({json{{"id", impl_->c.model_id}, {"object", "model"}, {"created", unix_now()}, {"owned_by", CX_BRAND_SLUG}}})}};
-  return HttpReply{200, "application/json", m.dump()};
+  return HttpReply{200, "application/json", m.dump(-1, ' ', false, json::error_handler_t::replace)};
 }
 
 HttpReply Api::status() const {
   const SchedStats st = impl_->s.stats();
-  const BackendStats bs = impl_->s.backend().stats();
+  const BackendStats bs = impl_->s.aggregate_backend_stats();
   const BackendInfo& bi = impl_->s.backend().info();
   const bool faulted = impl_->s.backend_faulted();
   json j;
@@ -1371,9 +1412,23 @@ HttpReply Api::detokenize(const std::string& body) const {
     const json j = parse_json_bounded(body);
     if (!j.is_object() || !j.contains("tokens") || !j["tokens"].is_array())
       return error_reply(400, "tokens must be an array of integers");
-    const auto ids = j.at("tokens").get<std::vector<int32_t>>();
-    for (int32_t t : ids)
-      if (t < 0 || t >= impl_->tok.n_vocab()) return error_reply(400, std::format("token id {} is outside the vocabulary", t));
+    std::vector<int32_t> ids;
+    ids.reserve(j["tokens"].size());
+    for (const auto& elem : j["tokens"]) {
+      if (!elem.is_number_integer()) return error_reply(400, "tokens must be an array of integers");
+      int64_t tid = -1;
+      if (elem.is_number_unsigned()) {
+        const uint64_t u = elem.get<uint64_t>();
+        if (u >= static_cast<uint64_t>(impl_->tok.n_vocab()))
+          return error_reply(400, std::format("token id {} is outside the vocabulary", u));
+        tid = static_cast<int64_t>(u);
+      } else {
+        tid = elem.get<int64_t>();
+        if (tid < 0 || tid >= static_cast<int64_t>(impl_->tok.n_vocab()))
+          return error_reply(400, std::format("token id {} is outside the vocabulary", tid));
+      }
+      ids.push_back(static_cast<int32_t>(tid));
+    }
     return HttpReply{200, "application/json", json{{"content", impl_->tok.decode(ids)}}.dump(-1, ' ', false, json::error_handler_t::replace)};
   } catch (const std::exception& e) {
     return error_reply(400, e.what());

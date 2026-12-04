@@ -2,6 +2,8 @@
 #include "tier/page_cache.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <limits>
 
 #include "core/error.h"
 
@@ -27,13 +29,23 @@ namespace vx::tier {
 Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, uint64_t grain) {
   Residency r;
   r.off = off, r.len = len, r.grain = std::max<uint64_t>(grain, 4096);
+  if (len == 0 || off > std::numeric_limits<uint64_t>::max() - len ||
+      len > std::numeric_limits<uint64_t>::max() - (r.grain - 1))
+    return r;
   const uint64_t n = (len + r.grain - 1) / r.grain;
   r.cached.assign(static_cast<size_t>(n), 0);
 #if defined(__linux__)
   const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
   if (fd < 0) return r;
-  const uint64_t pg = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  struct FdGuard {
+    int fd;
+    ~FdGuard() { if (fd >= 0) ::close(fd); }
+  } fd_guard{fd};
+  const long pg_s = sysconf(_SC_PAGESIZE);
+  if (pg_s <= 0) return r;
+  const uint64_t pg = static_cast<uint64_t>(pg_s);
   const uint64_t a = off / pg * pg, b = off + len;
+  if (b - a > std::numeric_limits<uint64_t>::max() - (pg - 1)) return r;
   // one bit per page of [a, b), filled in pieces of 1 GiB (the mapping only names the pages; mincore faults none in)
   std::vector<uint8_t> page((b - a + pg - 1) / pg, 0);
   constexpr uint64_t kPiece = 1ull << 30;
@@ -46,14 +58,19 @@ Residency residency(const std::filesystem::path& p, uint64_t off, uint64_t len, 
       ok = false;
       break;
     }
+    struct MapGuard {
+      void* p;
+      size_t n;
+      ~MapGuard() { if (p && p != MAP_FAILED) munmap(p, n); }
+    } map_guard{m, static_cast<size_t>(mlen)};
     vec.assign(mlen / pg, 0);
-    if (mincore(m, mlen, vec.data()) == 0)
+    if (mincore(m, mlen, vec.data()) == 0) {
       for (uint64_t k = 0; k < mlen / pg && (s - a) / pg + k < page.size(); ++k) page[(s - a) / pg + k] = vec[k] & 1;
-    else
+    } else {
       ok = false;
-    munmap(m, mlen);
+      break;
+    }
   }
-  ::close(fd);
   if (!ok) return r;
   for (uint64_t k = 0; k < page.size(); ++k)
     if (page[k]) {
@@ -85,7 +102,7 @@ BufferedFile::BufferedFile(const std::filesystem::path& p) {
   if (h == INVALID_HANDLE_VALUE) fail("tier: cannot open {}", p.string());
   fd_ = reinterpret_cast<intptr_t>(h);
 #else
-  FILE* f = std::fopen(p.string().c_str(), "rb");
+  std::FILE* f = std::fopen(p.string().c_str(), "rb");
   if (!f) fail("tier: cannot open {}", p.string());
   fd_ = reinterpret_cast<intptr_t>(f);
 #endif
@@ -99,7 +116,7 @@ BufferedFile::~BufferedFile() {
     CloseHandle(reinterpret_cast<HANDLE>(fd_));
   }
 #else
-  if (fd_ != -1) std::fclose(reinterpret_cast<FILE*>(fd_));
+  if (fd_ != -1) std::fclose(reinterpret_cast<std::FILE*>(fd_));
 #endif
 }
 
@@ -137,8 +154,8 @@ uint64_t BufferedFile::read(uint64_t off, uint64_t len, void* dst) const {
   }
   return got;
 #else
-  FILE* f = reinterpret_cast<FILE*>(fd_);
-  if (_fseeki64(f, static_cast<long long>(off), SEEK_SET) != 0) fail("tier: seek error at {}", off);
+  std::FILE* f = reinterpret_cast<std::FILE*>(fd_);
+  if (fseeko(f, static_cast<off_t>(off), SEEK_SET) != 0) fail("tier: seek error at {}", off);
   return std::fread(dst, 1, len, f);
 #endif
 }

@@ -5,10 +5,21 @@
 // assumed about the box it was developed on.
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace vx::platform {
+
+inline std::filesystem::path utf8_path(std::string_view s) {
+  return std::filesystem::path(std::u8string(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+inline std::string path_to_utf8(const std::filesystem::path& p) {
+  const auto u8 = p.u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
 
 // ---- file mapping ------------------------------------------------------------------------------
 class MappedFile {
@@ -35,6 +46,8 @@ class MappedFile {
   std::filesystem::path path_;
   const uint8_t* data_ = nullptr;
   uint64_t size_ = 0;
+  uint64_t prefetch_claimed_ = 0;
+  mutable std::mutex keep_mu_;
   mutable std::vector<std::pair<uint64_t, uint64_t>> keep_ranges_;
   void* handle_ = nullptr;      // Windows: file mapping handle
   void* file_handle_ = nullptr; // Windows: file handle
@@ -143,8 +156,9 @@ uint64_t now_ns();
 std::string os_name();      // "Linux 6.8.0-147-generic", "Windows 10.0.19045"
 std::string hostname();
 std::filesystem::path cache_dir();  // per-user cache folder for probe results
-// Sets CUDA_MODULE_LOADING=EAGER before any CUDA context is created (so lazy module loading cannot fail with OOM after
-// the expert cache fills VRAM; adapted from Strata generate.cpp, MIT) and warns if CUDA_LAUNCH_BLOCKING=1 is set.
+// When VX_CUDA_EAGER_LOAD=1 is set (and CUDA_MODULE_LOADING is unset), sets CUDA_MODULE_LOADING=EAGER before any CUDA
+// context is created (so lazy module loading cannot fail with OOM after the expert cache fills VRAM; adapted from Strata
+// generate.cpp, MIT); always warns if CUDA_LAUNCH_BLOCKING=1 is set.
 void ensure_cuda_runtime_env();
 const char* build_id() noexcept;
 

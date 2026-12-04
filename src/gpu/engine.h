@@ -11,6 +11,7 @@
 // Track (src/gpu/track.h, compiled into the engine through src/gpu/tracks.cuh); run_window() runs any window kind a
 // graph exists for.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -158,8 +159,9 @@ inline uint64_t sim_vram_bytes_for_device(int stage_or_dev_idx, uint64_t phys_vr
   const size_t idx = stage_or_dev_idx >= 0 && static_cast<size_t>(stage_or_dev_idx) < vals.size()
                          ? static_cast<size_t>(stage_or_dev_idx)
                          : vals.size() - 1;
-  if (vals[idx] <= 0.0) return phys_vram_b;
-  const uint64_t sim_b = static_cast<uint64_t>(vals[idx] * 1073741824.0);
+  if (!std::isfinite(vals[idx]) || vals[idx] <= 0.0) return phys_vram_b;
+  const double scaled = std::min(vals[idx] * 1073741824.0, static_cast<double>(1ULL << 52));
+  const uint64_t sim_b = static_cast<uint64_t>(scaled);
   return phys_vram_b > 0 ? std::min(phys_vram_b, sim_b) : sim_b;
 }
 
@@ -254,8 +256,8 @@ inline void resolve_max_context(const model::ModelBinding& mb, Config& cfg, uint
        static_cast<double>(hp.indexer_key_length / std::max(1, ix_ratio)) * 4.0 +
        (cfg.prefill_allowed ? 65.0 : 0.0));
   const double avail_kv_b = std::max(0.0, static_cast<double>(vram_b) - dense_b - gdn_slot_b - buf_margin_b - s3_reserve_b);
-  int cap = static_cast<int>(avail_kv_b / (static_cast<double>(slots) * std::max(1.0, per_tok_b))) / 64 * 64;
-  cap = std::clamp(cap, 1024, 262144);
+  const double raw_cap = std::clamp(avail_kv_b / (static_cast<double>(slots) * std::max(1.0, per_tok_b)), 1024.0, 262144.0);
+  const int cap = std::clamp(static_cast<int>(raw_cap) / 64 * 64, 1024, 262144);
   if (cfg.max_context > cap) {
     const int old_ctx = cfg.max_context;
     cfg.max_context = cap;

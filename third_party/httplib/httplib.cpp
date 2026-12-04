@@ -815,6 +815,9 @@ std::string websocket_accept_key(const std::string &client_key) {
   return base64_encode(sha1(client_key + magic));
 }
 
+bool has_connection_token(const Headers &headers, const char *token);
+bool write_data(Stream &strm, const char *d, size_t l);
+
 bool is_websocket_upgrade(const Request &req) {
   if (req.method != "GET") { return false; }
 
@@ -824,11 +827,8 @@ bool is_websocket_upgrade(const Request &req) {
   auto upgrade_val = case_ignore::to_lower(upgrade_it->second);
   if (upgrade_val != "websocket") { return false; }
 
-  // Check Connection header contains "Upgrade"
-  auto connection_it = req.headers.find("Connection");
-  if (connection_it == req.headers.end()) { return false; }
-  auto connection_val = case_ignore::to_lower(connection_it->second);
-  if (connection_val.find("upgrade") == std::string::npos) { return false; }
+  // Check Connection header contains token "Upgrade" (RFC 9110 §7.6.1)
+  if (!has_connection_token(req.headers, "upgrade")) { return false; }
 
   // Check Sec-WebSocket-Key is a valid base64-encoded 16-byte value (24 chars)
   // RFC 6455 Section 4.2.1
@@ -861,25 +861,31 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
   if (len < 126) {
     header[1] = static_cast<uint8_t>(len);
     if (mask) { header[1] |= 0x80; }
-    if (strm.write(reinterpret_cast<char *>(header), 2) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
+      return false;
+    }
   } else if (len <= 0xFFFF) {
     header[1] = 126;
     if (mask) { header[1] |= 0x80; }
-    if (strm.write(reinterpret_cast<char *>(header), 2) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
+      return false;
+    }
     uint8_t ext[2];
     ext[0] = static_cast<uint8_t>((len >> 8) & 0xFF);
     ext[1] = static_cast<uint8_t>(len & 0xFF);
-    if (strm.write(reinterpret_cast<char *>(ext), 2) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(ext), 2)) { return false; }
   } else {
     header[1] = 127;
     if (mask) { header[1] |= 0x80; }
-    if (strm.write(reinterpret_cast<char *>(header), 2) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(header), 2)) {
+      return false;
+    }
     uint8_t ext[8];
     for (int i = 7; i >= 0; i--) {
       ext[7 - i] =
           static_cast<uint8_t>((static_cast<uint64_t>(len) >> (i * 8)) & 0xFF);
     }
-    if (strm.write(reinterpret_cast<char *>(ext), 8) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(ext), 8)) { return false; }
   }
 
   if (mask) {
@@ -888,7 +894,9 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
     uint8_t mask_key[4];
     auto r = rng();
     std::memcpy(mask_key, &r, 4);
-    if (strm.write(reinterpret_cast<char *>(mask_key), 4) < 0) { return false; }
+    if (!write_data(strm, reinterpret_cast<char *>(mask_key), 4)) {
+      return false;
+    }
 
     // Write masked payload in chunks
     const size_t chunk_size = 4096;
@@ -899,11 +907,11 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
         buf[i] =
             data[offset + i] ^ static_cast<char>(mask_key[(offset + i) % 4]);
       }
-      if (strm.write(buf.data(), n) < 0) { return false; }
+      if (!write_data(strm, buf.data(), n)) { return false; }
     }
   } else {
     if (len > 0) {
-      if (strm.write(data, len) < 0) { return false; }
+      if (!write_data(strm, data, len)) { return false; }
     }
   }
 
@@ -915,12 +923,22 @@ bool write_websocket_frame(Stream &strm, ws::Opcode opcode,
 namespace ws {
 namespace impl {
 
+static bool read_exact(Stream &strm, char *buf, size_t len) {
+  size_t total = 0;
+  while (total < len) {
+    auto n = strm.read(buf + total, len - total);
+    if (n <= 0) { return false; }
+    total += static_cast<size_t>(n);
+  }
+  return true;
+}
+
 bool read_websocket_frame(Stream &strm, Opcode &opcode,
                                  std::string &payload, bool &fin,
                                  bool expect_masked, size_t max_len) {
   // Read first 2 bytes
   uint8_t header[2];
-  if (strm.read(reinterpret_cast<char *>(header), 2) != 2) { return false; }
+  if (!read_exact(strm, reinterpret_cast<char *>(header), 2)) { return false; }
 
   fin = (header[0] & 0x80) != 0;
 
@@ -944,11 +962,11 @@ bool read_websocket_frame(Stream &strm, Opcode &opcode,
   // Extended payload length
   if (payload_len == 126) {
     uint8_t ext[2];
-    if (strm.read(reinterpret_cast<char *>(ext), 2) != 2) { return false; }
+    if (!read_exact(strm, reinterpret_cast<char *>(ext), 2)) { return false; }
     payload_len = (static_cast<uint64_t>(ext[0]) << 8) | ext[1];
   } else if (payload_len == 127) {
     uint8_t ext[8];
-    if (strm.read(reinterpret_cast<char *>(ext), 8) != 8) { return false; }
+    if (!read_exact(strm, reinterpret_cast<char *>(ext), 8)) { return false; }
     // RFC 6455 Section 5.2: the most significant bit MUST be 0
     if (ext[0] & 0x80) { return false; }
     payload_len = 0;
@@ -962,18 +980,16 @@ bool read_websocket_frame(Stream &strm, Opcode &opcode,
   // Read mask key if present
   uint8_t mask_key[4] = {0};
   if (masked) {
-    if (strm.read(reinterpret_cast<char *>(mask_key), 4) != 4) { return false; }
+    if (!read_exact(strm, reinterpret_cast<char *>(mask_key), 4)) {
+      return false;
+    }
   }
 
   // Read payload
   payload.resize(static_cast<size_t>(payload_len));
   if (payload_len > 0) {
-    size_t total_read = 0;
-    while (total_read < payload_len) {
-      auto n = strm.read(&payload[total_read],
-                         static_cast<size_t>(payload_len - total_read));
-      if (n <= 0) { return false; }
-      total_read += static_cast<size_t>(n);
+    if (!read_exact(strm, &payload[0], static_cast<size_t>(payload_len))) {
+      return false;
     }
   }
 
@@ -1245,6 +1261,7 @@ bool parse_trailers(stream_line_reader &line_reader, Headers &dest,
 
   size_t trailer_header_count = 0;
   while (strcmp(line_reader.ptr(), "\r\n") != 0) {
+    if (!line_reader.end_with_crlf()) { return false; }
     if (line_reader.size() > CPPHTTPLIB_HEADER_MAX_LENGTH) { return false; }
     if (trailer_header_count >= CPPHTTPLIB_HEADER_MAX_COUNT) { return false; }
 
@@ -1255,10 +1272,10 @@ bool parse_trailers(stream_line_reader &line_reader, Headers &dest,
 
     if (!parse_header(line_beg, line_end,
                       [&](const std::string &key, const std::string &val) {
+                        trailer_header_count++;
                         if (declared_trailers.find(key) !=
                             declared_trailers.end()) {
                           dest.emplace(key, val);
-                          trailer_header_count++;
                         }
                       })) {
       return false;
@@ -1702,6 +1719,7 @@ public:
   socket_t socket() const override;
   time_t duration() const override;
   void set_read_timeout(time_t sec, time_t usec = 0) override;
+  void set_max_read_timeout(time_t msec) override;
 
 private:
   socket_t sock_;
@@ -1710,7 +1728,7 @@ private:
   time_t write_timeout_sec_;
   time_t write_timeout_usec_;
   time_t max_timeout_msec_;
-  const std::chrono::time_point<std::chrono::steady_clock> start_time_;
+  std::chrono::time_point<std::chrono::steady_clock> start_time_;
 
   std::vector<char> read_buff_;
   size_t read_buff_off_ = 0;
@@ -1726,8 +1744,12 @@ bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
   const auto interval_usec =
       CPPHTTPLIB_KEEPALIVE_TIMEOUT_CHECK_INTERVAL_USECOND;
 
+  if (svr_sock == INVALID_SOCKET) { return false; }
+
   // Avoid expensive `steady_clock::now()` call for the first time
-  if (select_read(sock, 0, interval_usec) > 0) { return true; }
+  if (select_read(sock, 0, interval_usec) > 0) {
+    return svr_sock != INVALID_SOCKET;
+  }
 
   const auto start = steady_clock::now() - microseconds{interval_usec};
   const auto timeout = seconds{keep_alive_timeout_sec};
@@ -1745,7 +1767,7 @@ bool keep_alive(const std::atomic<socket_t> &svr_sock, socket_t sock,
         break; // Timeout
       }
     } else {
-      return true; // Ready for read
+      return svr_sock != INVALID_SOCKET; // Ready for read
     }
   }
 
@@ -1777,13 +1799,23 @@ process_server_socket(const std::atomic<socket_t> &svr_sock, socket_t sock,
                       time_t keep_alive_timeout_sec, time_t read_timeout_sec,
                       time_t read_timeout_usec, time_t write_timeout_sec,
                       time_t write_timeout_usec, T callback) {
-  return process_server_socket_core(
-      svr_sock, sock, keep_alive_max_count, keep_alive_timeout_sec,
-      [&](bool close_connection, bool &connection_closed) {
-        SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
-                          write_timeout_sec, write_timeout_usec);
-        return callback(strm, close_connection, connection_closed);
-      });
+  assert(keep_alive_max_count > 0);
+  SocketStream strm(sock, read_timeout_sec, read_timeout_usec,
+                    write_timeout_sec, write_timeout_usec);
+  auto ret = false;
+  auto count = keep_alive_max_count;
+  while (count > 0 && svr_sock != INVALID_SOCKET &&
+         (strm.is_readable() ||
+          keep_alive(svr_sock, sock, keep_alive_timeout_sec))) {
+    strm.set_read_timeout(read_timeout_sec, read_timeout_usec);
+    strm.set_max_read_timeout(0);
+    auto close_connection = count == 1;
+    auto connection_closed = false;
+    ret = callback(strm, close_connection, connection_closed);
+    if (!ret || connection_closed) { break; }
+    count--;
+  }
+  return ret;
 }
 
 bool process_client_socket(
@@ -3410,6 +3442,28 @@ bool is_chunked_transfer_encoding(const Headers &headers) {
   return chunked_present;
 }
 
+bool is_sole_chunked_transfer_encoding(const Headers &headers) {
+  auto rng = headers.equal_range("Transfer-Encoding");
+  size_t total_tokens = 0;
+  bool sole_is_chunked = false;
+  for (auto it = rng.first; it != rng.second; ++it) {
+    const auto &value = it->second;
+    bool has_token_on_line = false;
+    split(value.data(), value.data() + value.size(), ',',
+          [&](const char *b, const char *e) {
+            std::string tok(b, e);
+            if (!tok.empty()) {
+              has_token_on_line = true;
+              total_tokens++;
+              sole_is_chunked =
+                  (total_tokens == 1) && case_ignore::equal(tok, "chunked");
+            }
+          });
+    if (!has_token_on_line) { return false; }
+  }
+  return total_tokens == 1 && sole_is_chunked;
+}
+
 template <typename T, typename U>
 bool prepare_content_receiver(T &x, int &status,
                               ContentReceiverWithProgress receiver,
@@ -3577,7 +3631,7 @@ bool write_data(Stream &strm, const char *d, size_t l) {
   size_t offset = 0;
   while (offset < l) {
     auto length = strm.write(d + offset, l - offset);
-    if (length < 0) { return false; }
+    if (length <= 0) { return false; }
     offset += static_cast<size_t>(length);
   }
   return true;
@@ -3593,10 +3647,11 @@ bool write_content_with_progress(Stream &strm,
   size_t end_offset = offset + length;
   size_t start_offset = offset;
   auto ok = true;
+  auto done_called = false;
   DataSink data_sink;
 
   data_sink.write = [&](const char *d, size_t l) -> bool {
-    if (ok) {
+    if (ok && !done_called) {
       if (write_data(strm, d, l)) {
         offset += l;
 
@@ -3611,12 +3666,14 @@ bool write_content_with_progress(Stream &strm,
         ok = false;
       }
     }
-    return ok;
+    return ok && !done_called;
   };
 
   data_sink.is_writable = [&]() -> bool { return strm.is_peer_alive(); };
+  data_sink.done = [&]() { done_called = true; };
+  data_sink.done_with_trailer = [&](const Headers &) { done_called = true; };
 
-  while (offset < end_offset && !is_shutting_down()) {
+  while (offset < end_offset && !done_called && !is_shutting_down()) {
     if (!strm.wait_writable() || !strm.is_peer_alive()) {
       error = Error::Write;
       return false;
@@ -3666,16 +3723,17 @@ write_content_without_length(Stream &strm,
   DataSink data_sink;
 
   data_sink.write = [&](const char *d, size_t l) -> bool {
-    if (ok) {
+    if (ok && data_available) {
       offset += l;
       if (!write_data(strm, d, l)) { ok = false; }
     }
-    return ok;
+    return ok && data_available;
   };
 
   data_sink.is_writable = [&]() -> bool { return strm.is_peer_alive(); };
 
   data_sink.done = [&](void) { data_available = false; };
+  data_sink.done_with_trailer = [&](const Headers &) { data_available = false; };
 
   while (data_available && !is_shutting_down()) {
     if (!strm.wait_writable() || !strm.is_peer_alive()) {
@@ -3700,25 +3758,24 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
   DataSink data_sink;
 
   data_sink.write = [&](const char *d, size_t l) -> bool {
-    if (ok) {
-      data_available = l > 0;
-      offset += l;
+    if (!ok || !data_available) { return false; }
+    if (l == 0) { return true; }
+    offset += l;
 
-      std::string payload;
-      if (compressor.compress(d, l, false,
-                              [&](const char *data, size_t data_len) {
-                                payload.append(data, data_len);
-                                return true;
-                              })) {
-        if (!payload.empty()) {
-          // Emit chunked response header and footer for each chunk
-          auto chunk =
-              from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
-          if (!write_data(strm, chunk.data(), chunk.size())) { ok = false; }
-        }
-      } else {
-        ok = false;
+    std::string payload;
+    if (compressor.compress(d, l, false,
+                            [&](const char *data, size_t data_len) {
+                              payload.append(data, data_len);
+                              return true;
+                            })) {
+      if (!payload.empty()) {
+        // Emit chunked response header and footer for each chunk
+        auto chunk =
+            from_i_to_hex(payload.size()) + "\r\n" + payload + "\r\n";
+        if (!write_data(strm, chunk.data(), chunk.size())) { ok = false; }
       }
+    } else {
+      ok = false;
     }
     return ok;
   };
@@ -3726,7 +3783,7 @@ write_content_chunked(Stream &strm, const ContentProvider &content_provider,
   data_sink.is_writable = [&]() -> bool { return strm.is_peer_alive(); };
 
   auto done_with_trailer = [&](const Headers *trailer) {
-    if (!ok) { return; }
+    if (!ok || !data_available) { return; }
 
     data_available = false;
 
@@ -3971,14 +4028,22 @@ bool parse_range_header(const std::string &s, Ranges &ranges) try {
       if (!lhs.empty()) {
         ssize_t v;
         auto res = detail::from_chars(lhs.data(), lhs.data() + lhs.size(), v);
-        if (res.ec == std::errc{}) { first = v; }
+        if (res.ec != std::errc{} || res.ptr != lhs.data() + lhs.size()) {
+          all_valid_ranges = false;
+          return;
+        }
+        first = v;
       }
 
       ssize_t last = -1;
       if (!rhs.empty()) {
         ssize_t v;
         auto res = detail::from_chars(rhs.data(), rhs.data() + rhs.size(), v);
-        if (res.ec == std::errc{}) { last = v; }
+        if (res.ec != std::errc{} || res.ptr != rhs.data() + rhs.size()) {
+          all_valid_ranges = false;
+          return;
+        }
+        last = v;
       }
 
       if ((first == -1 && last == -1) ||
@@ -4825,15 +4890,35 @@ write_multipart_ranges_data(Stream &strm, const Request &req, Response &res,
       });
 }
 
+bool has_connection_token(const Headers &headers, const char *token) {
+  auto rng = headers.equal_range("Connection");
+  for (auto it = rng.first; it != rng.second; ++it) {
+    bool found = false;
+    split(it->second.data(), it->second.data() + it->second.size(), ',',
+          [&](const char *b, const char *e) {
+            auto r = trim(b, e, 0, static_cast<size_t>(e - b));
+            if (r.second > r.first &&
+                case_ignore::equal(std::string(b + r.first, r.second - r.first),
+                                   token)) {
+              found = true;
+            }
+          });
+    if (found) { return true; }
+  }
+  return false;
+}
+
 bool has_framed_body(const Request &req) {
   return is_chunked_transfer_encoding(req.headers) ||
          req.get_header_value_u64("Content-Length") > 0;
 }
 
 bool is_connection_persistent(const Request &req) {
-  auto conn = req.get_header_value("Connection");
-  if (conn == "close") { return false; }
-  if (req.version == "HTTP/1.0" && conn != "Keep-Alive") { return false; }
+  if (has_connection_token(req.headers, "close")) { return false; }
+  if (req.version == "HTTP/1.0" &&
+      !has_connection_token(req.headers, "keep-alive")) {
+    return false;
+  }
   return true;
 }
 
@@ -5043,6 +5128,7 @@ public:
   socket_t socket() const override;
   time_t duration() const override;
   void set_read_timeout(time_t sec, time_t usec = 0) override;
+  void set_max_read_timeout(time_t msec) override;
 
 private:
   socket_t sock_;
@@ -5052,7 +5138,7 @@ private:
   time_t write_timeout_sec_;
   time_t write_timeout_usec_;
   time_t max_timeout_msec_;
-  const std::chrono::time_point<std::chrono::steady_clock> start_time_;
+  std::chrono::time_point<std::chrono::steady_clock> start_time_;
 };
 
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
@@ -6250,9 +6336,11 @@ void Response::set_content(std::string &&s,
 void Response::set_content_provider(
     size_t in_length, const std::string &content_type, ContentProvider provider,
     ContentProviderResourceReleaser resource_releaser) {
+  body.clear();
+  file_content_path_.clear();
   set_header("Content-Type", content_type);
   content_length_ = in_length;
-  if (in_length > 0) { content_provider_ = std::move(provider); }
+  content_provider_ = (in_length > 0) ? std::move(provider) : nullptr;
   content_provider_resource_releaser_ = std::move(resource_releaser);
   is_chunked_content_provider_ = false;
 }
@@ -6260,6 +6348,8 @@ void Response::set_content_provider(
 void Response::set_content_provider(
     const std::string &content_type, ContentProviderWithoutLength provider,
     ContentProviderResourceReleaser resource_releaser) {
+  body.clear();
+  file_content_path_.clear();
   set_header("Content-Type", content_type);
   content_length_ = 0;
   content_provider_ = detail::ContentProviderAdapter(std::move(provider));
@@ -6270,6 +6360,8 @@ void Response::set_content_provider(
 void Response::set_chunked_content_provider(
     const std::string &content_type, ContentProviderWithoutLength provider,
     ContentProviderResourceReleaser resource_releaser) {
+  body.clear();
+  file_content_path_.clear();
   set_header("Content-Type", content_type);
   content_length_ = 0;
   content_provider_ = detail::ContentProviderAdapter(std::move(provider));
@@ -6583,9 +6675,12 @@ bool SocketStream::wait_readable() const {
     return select_read(sock_, read_timeout_sec_, read_timeout_usec_) > 0;
   }
 
+  const auto elapsed = duration();
+  if (elapsed >= max_timeout_msec_) { return false; }
+
   time_t read_timeout_sec;
   time_t read_timeout_usec;
-  calc_actual_timeout(max_timeout_msec_, duration(), read_timeout_sec_,
+  calc_actual_timeout(max_timeout_msec_, elapsed, read_timeout_sec_,
                       read_timeout_usec_, read_timeout_sec, read_timeout_usec);
 
   return select_read(sock_, read_timeout_sec, read_timeout_usec) > 0;
@@ -6664,7 +6759,7 @@ ssize_t SocketStream::read(char *ptr, size_t size) {
 ssize_t SocketStream::write(const char *ptr, size_t size) {
   if (!wait_writable()) { return -1; }
 
-#if defined(_WIN32) && !defined(_WIN64)
+#ifdef _WIN32
   size =
       (std::min)(size, static_cast<size_t>((std::numeric_limits<int>::max)()));
 #endif
@@ -6693,6 +6788,11 @@ time_t SocketStream::duration() const {
 void SocketStream::set_read_timeout(time_t sec, time_t usec) {
   read_timeout_sec_ = sec;
   read_timeout_usec_ = usec;
+}
+
+void SocketStream::set_max_read_timeout(time_t msec) {
+  start_time_ = std::chrono::steady_clock::now();
+  max_timeout_msec_ = msec;
 }
 
 // Buffer stream implementation
@@ -7086,9 +7186,12 @@ bool SSLSocketStream::wait_readable() const {
     return select_read(sock_, read_timeout_sec_, read_timeout_usec_) > 0;
   }
 
+  const auto elapsed = duration();
+  if (elapsed >= max_timeout_msec_) { return false; }
+
   time_t read_timeout_sec;
   time_t read_timeout_usec;
-  calc_actual_timeout(max_timeout_msec_, duration(), read_timeout_sec_,
+  calc_actual_timeout(max_timeout_msec_, elapsed, read_timeout_sec_,
                       read_timeout_usec_, read_timeout_sec, read_timeout_usec);
 
   return select_read(sock_, read_timeout_sec, read_timeout_usec) > 0;
@@ -7196,6 +7299,11 @@ time_t SSLSocketStream::duration() const {
 void SSLSocketStream::set_read_timeout(time_t sec, time_t usec) {
   read_timeout_sec_ = sec;
   read_timeout_usec_ = usec;
+}
+
+void SSLSocketStream::set_max_read_timeout(time_t msec) {
+  start_time_ = std::chrono::steady_clock::now();
+  max_timeout_msec_ = msec;
 }
 
 } // namespace detail
@@ -7534,10 +7642,11 @@ void Server::wait_until_ready() const {
 
 void Server::stop() noexcept {
   if (is_running_) {
-    assert(svr_sock_ != INVALID_SOCKET);
-    std::atomic<socket_t> sock(svr_sock_.exchange(INVALID_SOCKET));
-    detail::shutdown_socket(sock);
-    detail::close_socket(sock);
+    auto sock = svr_sock_.exchange(INVALID_SOCKET);
+    if (sock != INVALID_SOCKET) {
+      detail::shutdown_socket(sock);
+      detail::close_socket(sock);
+    }
   }
   is_decommissioned = false;
 }
@@ -7630,9 +7739,16 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   if (need_apply_ranges) { apply_ranges(req, res, content_type, boundary); }
 
   // Prepare additional headers
-  if (close_connection || req.get_header_value("Connection") == "close" ||
+  const bool unchunked_lengthless_stream =
+      res.content_provider_ && res.content_length_ == 0 &&
+      !(res.is_chunked_content_provider_ && req.version != "HTTP/1.0");
+  if (close_connection || unchunked_lengthless_stream ||
+      detail::has_connection_token(req.headers, "close") ||
+      detail::has_connection_token(res.headers, "close") ||
       400 <= res.status) { // Don't leave connections open after errors
-    res.set_header("Connection", "close");
+    if (!detail::has_connection_token(res.headers, "close")) {
+      res.set_header("Connection", "close");
+    }
   } else {
     std::string s = "timeout=";
     s += std::to_string(keep_alive_timeout_sec_);
@@ -7647,7 +7763,9 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
   }
 
   if (res.body.empty() && !res.content_length_ && !res.content_provider_ &&
-      !res.has_header("Content-Length")) {
+      !res.has_header("Content-Length") &&
+      res.status != StatusCode::NoContent_204 &&
+      !(res.status >= 100 && res.status < 200)) {
     res.set_header("Content-Length", "0");
   }
 
@@ -7659,7 +7777,7 @@ bool Server::write_response_core(Stream &strm, bool close_connection,
 
   // Response line and headers
   detail::BufferStream bstrm;
-  if (!detail::write_response_line(bstrm, res.status)) { return false; }
+  if (detail::write_response_line(bstrm, res.status) <= 0) { return false; }
   if (header_writer_(bstrm, res.headers) <= 0) { return false; }
 
   // Combine small body with headers to reduce write syscalls
@@ -7713,7 +7831,7 @@ Server::write_content_with_provider(Stream &strm, const Request &req,
           is_shutting_down);
     }
   } else {
-    if (res.is_chunked_content_provider_) {
+    if (res.is_chunked_content_provider_ && req.version != "HTTP/1.0") {
       auto type = detail::encoding_type(req, res);
 
       auto compressor = detail::make_compressor(type);
@@ -7860,8 +7978,11 @@ bool Server::read_content_core(
             detail::read_content_without_length(strm, payload_max_length_, out);
         if (result == detail::ReadContentResult::PayloadTooLarge) {
           res.status = StatusCode::PayloadTooLarge_413;
+          req.body_read_failed_ = true;
           return false;
         } else if (result != detail::ReadContentResult::Success) {
+          res.status = StatusCode::BadRequest_400;
+          req.body_read_failed_ = true;
           return false;
         }
         return true;
@@ -7878,6 +7999,7 @@ bool Server::read_content_core(
 
   if (!detail::read_content(strm, req, payload_max_length_, res.status, nullptr,
                             out, true)) {
+    req.body_read_failed_ = true;
     return false;
   }
 
@@ -8132,16 +8254,32 @@ bool Server::listen_internal() {
 #endif
 
       if (sock == INVALID_SOCKET) {
-        if (errno == EMFILE) {
-          // The per-process limit of open file descriptors has been reached.
-          // Try to accept new connections after a short sleep.
+        if (svr_sock_ == INVALID_SOCKET) {
+          break; // The server socket was closed by user.
+        }
+#ifdef _WIN32
+        const int err = WSAGetLastError();
+        if (err == WSAEMFILE || err == WSAENOBUFS) {
           std::this_thread::sleep_for(std::chrono::microseconds{1});
           continue;
-        } else if (errno == EINTR || errno == EAGAIN) {
+        } else if (err == WSAEINTR || err == WSAEWOULDBLOCK ||
+                   err == WSAECONNRESET || err == WSAENETRESET) {
           continue;
         }
-        if (svr_sock_ != INVALID_SOCKET) {
-          detail::close_socket(svr_sock_);
+#else
+        const int err = errno;
+        if (err == EMFILE || err == ENFILE || err == ENOBUFS || err == ENOMEM) {
+          // Transient file-descriptor or kernel buffer pressure: retry after a brief pause.
+          std::this_thread::sleep_for(std::chrono::microseconds{1});
+          continue;
+        } else if (err == EINTR || err == EAGAIN || err == EWOULDBLOCK ||
+                   err == ECONNABORTED || err == ECONNRESET || err == EPROTO) {
+          continue;
+        }
+#endif
+        auto err_sock = svr_sock_.exchange(INVALID_SOCKET);
+        if (err_sock != INVALID_SOCKET) {
+          detail::close_socket(err_sock);
           ret = false;
           output_error_log(Error::Connection, nullptr);
         } else {
@@ -8172,8 +8310,9 @@ bool Server::listen_internal() {
   return ret;
 }
 
-bool Server::routing(Request &req, Response &res, Stream &strm) {
-  if (pre_routing_handler_ &&
+bool Server::routing(Request &req, Response &res, Stream &strm,
+                     bool pre_routing_done) {
+  if (!pre_routing_done && pre_routing_handler_ &&
       pre_routing_handler_(req, res) == HandlerResponse::Handled) {
     return true;
   }
@@ -8342,7 +8481,7 @@ void Server::apply_ranges(const Request &req, Response &res,
       res.set_header("Content-Length", std::to_string(length));
     } else {
       if (res.content_provider_) {
-        if (res.is_chunked_content_provider_) {
+        if (res.is_chunked_content_provider_ && req.version != "HTTP/1.0") {
           res.set_header("Transfer-Encoding", "chunked");
           if (type != detail::EncodingType::None) {
             res.set_header("Content-Encoding", detail::encoding_name(type));
@@ -8480,26 +8619,46 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
+    connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidRequestLine, &req);
-    return write_response(strm, close_connection, req, res);
+    return write_response(strm, true, req, res);
   }
 
   // Request headers
   if (!detail::read_headers(strm, req.headers)) {
-    res.status = StatusCode::BadRequest_400;
-    output_error_log(Error::InvalidHeaders, &req);
-    return write_response(strm, close_connection, req, res);
-  }
-
-  // RFC 9112 §6.3: Reject requests with both a non-zero Content-Length and
-  // any Transfer-Encoding to prevent request smuggling. Content-Length: 0 is
-  // tolerated for compatibility with existing clients.
-  if (req.get_header_value_u64("Content-Length") > 0 &&
-      req.has_header("Transfer-Encoding")) {
     connection_closed = true;
     res.status = StatusCode::BadRequest_400;
-    return write_response(strm, close_connection, req, res);
+    output_error_log(Error::InvalidHeaders, &req);
+    return write_response(strm, true, req, res);
+  }
+
+  // RFC 9110 §8.6 / RFC 9112 §6.3: Reject malformed Content-Length,
+  // non-chunked Transfer-Encoding, or non-zero Content-Length combined with
+  // Transfer-Encoding to prevent request smuggling. Content-Length: 0 is
+  // tolerated alongside chunked Transfer-Encoding for client compatibility.
+  if (req.has_header("Content-Length")) {
+    bool is_invalid_cl = false;
+    (void)detail::get_header_value_u64(req.headers, "Content-Length", 0, 0,
+                                       is_invalid_cl);
+    if (is_invalid_cl) {
+      connection_closed = true;
+      res.status = StatusCode::BadRequest_400;
+      return write_response(strm, true, req, res);
+    }
+  }
+  if (req.has_header("Transfer-Encoding")) {
+    if (!detail::is_sole_chunked_transfer_encoding(req.headers) ||
+        req.get_header_value_u64("Content-Length") > 0) {
+      connection_closed = true;
+      res.status = StatusCode::BadRequest_400;
+      return write_response(strm, true, req, res);
+    }
+    if (req.has_header("Content-Length")) {
+      // RFC 9112 §6.3 Rule 3: close the connection when both Transfer-Encoding
+      // and Content-Length (even 0) appear on the same request.
+      connection_closed = true;
+    }
   }
 
   // Check if the request URI doesn't exceed the limit
@@ -8507,15 +8666,10 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     connection_closed = true;
     res.status = StatusCode::UriTooLong_414;
     output_error_log(Error::ExceedUriMaxLength, &req);
-    return write_response(strm, close_connection, req, res);
+    return write_response(strm, true, req, res);
   }
 
-  if (req.get_header_value("Connection") == "close") {
-    connection_closed = true;
-  }
-
-  if (req.version == "HTTP/1.0" &&
-      req.get_header_value("Connection") != "Keep-Alive") {
+  if (!detail::is_connection_persistent(req)) {
     connection_closed = true;
   }
 
@@ -8544,7 +8698,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       connection_closed = true;
       res.status = StatusCode::BadRequest_400;
       output_error_log(Error::HTTPParsing, &req);
-      return write_response(strm, close_connection, req, res);
+      return write_response(strm, true, req, res);
     }
   }
 
@@ -8554,24 +8708,30 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
       connection_closed = true;
       res.status = StatusCode::RangeNotSatisfiable_416;
       output_error_log(Error::InvalidRangeHeader, &req);
-      return write_response(strm, close_connection, req, res);
+      return write_response(strm, true, req, res);
     }
   }
 
   if (setup_request) { setup_request(req); }
 
-  if (req.get_header_value("Expect") == "100-continue") {
+  if (req.version != "HTTP/1.0" &&
+      detail::case_ignore::equal(req.get_header_value("Expect"),
+                                 "100-continue")) {
     int status = StatusCode::Continue_100;
     if (expect_100_continue_handler_) {
       status = expect_100_continue_handler_(req, res);
     }
     switch (status) {
-    case StatusCode::Continue_100:
-    case StatusCode::ExpectationFailed_417:
-      detail::write_response_line(strm, status);
-      strm.write("\r\n");
+    case StatusCode::Continue_100: {
+      static constexpr char kContinueResp[] = "HTTP/1.1 100 Continue\r\n\r\n";
+      if (!detail::write_data(strm, kContinueResp, sizeof(kContinueResp) - 1)) {
+        connection_closed = true;
+        return false;
+      }
       break;
+    }
     default:
+      if (res.status == -1) { res.status = status; }
       connection_closed = true;
       return write_response(strm, true, req, res);
     }
@@ -8586,13 +8746,42 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
   // WebSocket upgrade
   // Check pre_routing_handler_ before upgrading so that authentication
   // and other middleware can reject the request with an HTTP response
-  // (e.g., 401) before the protocol switches.
+  // (e.g., 401) before the protocol switches. Run it at most once per request
+  // and fall through to the unified response + body-drain path if handled.
+  auto routed = false;
+  auto pre_routing_done = false;
   if (detail::is_websocket_upgrade(req)) {
-    if (pre_routing_handler_ &&
-        pre_routing_handler_(req, res) == HandlerResponse::Handled) {
-      if (res.status == -1) { res.status = StatusCode::OK_200; }
-      return write_response(strm, close_connection, req, res);
+    if (pre_routing_handler_) {
+      pre_routing_done = true;
+#ifdef CPPHTTPLIB_NO_EXCEPTIONS
+      if (pre_routing_handler_(req, res) == HandlerResponse::Handled) {
+        routed = true;
+      }
+#else
+      try {
+        if (pre_routing_handler_(req, res) == HandlerResponse::Handled) {
+          routed = true;
+        }
+      } catch (std::exception &) {
+        if (exception_handler_) {
+          auto ep = std::current_exception();
+          exception_handler_(req, res, ep);
+        } else {
+          res.status = StatusCode::InternalServerError_500;
+        }
+        routed = true;
+      } catch (...) {
+        if (exception_handler_) {
+          auto ep = std::current_exception();
+          exception_handler_(req, res, ep);
+        } else {
+          res.status = StatusCode::InternalServerError_500;
+        }
+        routed = true;
+      }
+#endif
     }
+    if (!routed) {
     // Find matching WebSocket handler
     for (const auto &entry : websocket_handlers_) {
       if (entry.matcher->match(req)) {
@@ -8634,8 +8823,8 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
               "Sec-WebSocket-Protocol: " + selected_subprotocol + "\r\n";
         }
         handshake_response += "\r\n";
-        if (strm.write(handshake_response.data(), handshake_response.size()) <
-            0) {
+        if (!detail::write_data(strm, handshake_response.data(),
+                                handshake_response.size())) {
           return false;
         }
 
@@ -8652,34 +8841,37 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
         return true;
       }
     }
-    // No matching handler - fall through to 404
+    }
+    // No matching handler (or handled by pre_routing_handler_) - fall through
   }
 
   // Routing
-  auto routed = false;
+  if (!routed) {
 #ifdef CPPHTTPLIB_NO_EXCEPTIONS
-  routed = routing(req, res, strm);
+    routed = routing(req, res, strm, pre_routing_done);
 #else
-  try {
-    routed = routing(req, res, strm);
-  } catch (std::exception &) {
-    if (exception_handler_) {
-      auto ep = std::current_exception();
-      exception_handler_(req, res, ep);
-      routed = true;
-    } else {
-      res.status = StatusCode::InternalServerError_500;
+    try {
+      routed = routing(req, res, strm, pre_routing_done);
+    } catch (std::exception &) {
+      if (exception_handler_) {
+        auto ep = std::current_exception();
+        exception_handler_(req, res, ep);
+        routed = true;
+      } else {
+        res.status = StatusCode::InternalServerError_500;
+      }
+    } catch (...) {
+      if (exception_handler_) {
+        auto ep = std::current_exception();
+        exception_handler_(req, res, ep);
+        routed = true;
+      } else {
+        res.status = StatusCode::InternalServerError_500;
+      }
     }
-  } catch (...) {
-    if (exception_handler_) {
-      auto ep = std::current_exception();
-      exception_handler_(req, res, ep);
-      routed = true;
-    } else {
-      res.status = StatusCode::InternalServerError_500;
-    }
-  }
 #endif
+  }
+  const bool effective_close = close_connection || connection_closed;
   auto ret = false;
   if (routed) {
     if (res.status == -1) {
@@ -8716,38 +8908,67 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
     }
 
     if (file_open_error) {
-      ret = write_response(strm, close_connection, req, res);
+      ret = write_response(strm, effective_close, req, res);
     } else if (detail::range_error(req, res)) {
       res.body.clear();
       res.content_length_ = 0;
       res.content_provider_ = nullptr;
       res.status = StatusCode::RangeNotSatisfiable_416;
-      ret = write_response(strm, close_connection, req, res);
+      ret = write_response(strm, effective_close, req, res);
     } else {
-      ret = write_response_with_content(strm, close_connection, req, res);
+      ret = write_response_with_content(strm, effective_close, req, res);
     }
   } else {
     if (res.status == -1) { res.status = StatusCode::NotFound_404; }
-    ret = write_response(strm, close_connection, req, res);
+    ret = write_response(strm, effective_close, req, res);
   }
 
   // Drain any unconsumed framed body to prevent request smuggling on
   // keep-alive. Without framing there is no body to drain — reading would
-  // consume the next request (issue #2450). If the response has committed the
-  // connection to close, there is no next request to protect.
-  if (!req.body_consumed_ && detail::has_framed_body(req)) {
-    if (res.get_header_value("Connection") == "close") {
+  // consume the next request (issue #2450). Both closing and keep-alive drains
+  // are bounded (<= 64 KiB, 50 ms socket + wall-clock deadline) so slow or
+  // oversized peers cannot stall worker threads; any incomplete drain closes
+  // the connection.
+  const bool closing =
+      close_connection || connection_closed ||
+      detail::has_connection_token(res.headers, "close");
+  if (req.body_read_failed_) {
+    // read_content_core already failed or partially consumed the request body;
+    // do not re-read from byte 0 — close the connection immediately.
+    connection_closed = true;
+  } else if (!req.body_consumed_ && detail::has_framed_body(req)) {
+    if (!ret) {
       connection_closed = true;
     } else {
-      int dummy_status;
-      if (!detail::read_content(
-              strm, req, payload_max_length_, dummy_status, nullptr,
-              [](const char *, size_t, size_t, size_t) { return true; },
-              false)) {
+      const size_t drain_limit =
+          (std::min)(payload_max_length_, static_cast<size_t>(65536));
+      const bool skip_large_cl =
+          req.has_header("Content-Length") &&
+          req.get_header_value_u64("Content-Length") > drain_limit;
+      if (skip_large_cl) {
         connection_closed = true;
+      } else {
+        strm.set_read_timeout(0, 50000);
+        strm.set_max_read_timeout(50);
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+        int dummy_status = 0;
+        const bool drained = detail::read_content(
+            strm, req, drain_limit, dummy_status, nullptr,
+            [deadline](const char *, size_t, size_t, size_t) {
+              return std::chrono::steady_clock::now() < deadline;
+            },
+            false);
+        if (closing || !drained) {
+          connection_closed = true;
+        } else {
+          strm.set_read_timeout(read_timeout_sec_, read_timeout_usec_);
+          strm.set_max_read_timeout(0);
+        }
       }
     }
   }
+  if (!ret || closing) { connection_closed = true; }
 
   return ret;
 }
@@ -9420,24 +9641,30 @@ ssize_t ChunkedDecoder::read_payload(char *buf, size_t len,
 
   if (chunk_remaining == 0) {
     stream_line_reader lr(strm, line_buf, sizeof(line_buf));
-    if (!lr.getline()) { return -1; }
+    if (!lr.getline() || !lr.end_with_crlf()) { return -1; }
 
-    // RFC 9112 §7.1: chunk-size = 1*HEXDIG
+    // RFC 9112 §7.1: chunk-size = 1*HEXDIG [ chunk-ext ] CRLF
     const char *p = lr.ptr();
+    const char *line_end = lr.ptr() + lr.size() - 2;
     int v = 0;
-    if (!is_hex(*p, v)) { return -1; }
+    if (p >= line_end || !is_hex(*p, v)) { return -1; }
 
     size_t chunk_len = 0;
     constexpr size_t chunk_len_max = (std::numeric_limits<size_t>::max)();
-    for (; is_hex(*p, v); ++p) {
+    for (; p < line_end && is_hex(*p, v); ++p) {
       if (chunk_len > (chunk_len_max >> 4)) { return -1; }
       chunk_len = (chunk_len << 4) | static_cast<size_t>(v);
     }
 
-    while (is_space_or_tab(*p)) {
+    while (p < line_end && is_space_or_tab(*p)) {
       ++p;
     }
-    if (*p != '\0' && *p != ';' && *p != '\r' && *p != '\n') { return -1; }
+    if (p < line_end) {
+      if (*p != ';') { return -1; }
+      for (const char *q = p; q < line_end; ++q) {
+        if (!fields::is_field_vchar(*q) && !is_space_or_tab(*q)) { return -1; }
+      }
+    }
 
     if (chunk_len == 0) {
       chunk_remaining = 0;
@@ -9465,8 +9692,10 @@ ssize_t ChunkedDecoder::read_payload(char *buf, size_t len,
 
   if (chunk_remaining == 0) {
     stream_line_reader lr(strm, line_buf, sizeof(line_buf));
-    if (!lr.getline()) { return -1; }
-    if (std::strcmp(lr.ptr(), "\r\n") != 0) { return -1; }
+    if (!lr.getline() || !lr.end_with_crlf()) { return -1; }
+    if (lr.size() != 2 || lr.ptr()[0] != '\r' || lr.ptr()[1] != '\n') {
+      return -1;
+    }
   }
 
   return n;
@@ -10023,11 +10252,12 @@ ClientImpl::send_with_content_provider_and_receiver(
 
     if (content_provider) {
       auto ok = true;
+      auto done_called = false;
       size_t offset = 0;
       DataSink data_sink;
 
       data_sink.write = [&](const char *data, size_t data_len) -> bool {
-        if (ok) {
+        if (ok && !done_called) {
           auto last = offset + data_len == content_length;
 
           auto ret = compressor->compress(
@@ -10043,15 +10273,24 @@ ClientImpl::send_with_content_provider_and_receiver(
             ok = false;
           }
         }
-        return ok;
+        return ok && !done_called;
       };
 
-      while (ok && offset < content_length) {
+      data_sink.is_writable = [&]() -> bool { return true; };
+      data_sink.done = [&]() { done_called = true; };
+      data_sink.done_with_trailer = [&](const Headers &) { done_called = true; };
+
+      while (ok && !done_called && offset < content_length) {
         if (!content_provider(offset, content_length - offset, data_sink)) {
           error = Error::Canceled;
           output_error_log(error, &req);
           return nullptr;
         }
+      }
+      if (!ok || offset < content_length) {
+        error = ok ? Error::Write : Error::Compression;
+        output_error_log(error, &req);
+        return nullptr;
       }
     } else {
       if (!compressor->compress(body, content_length, true,
@@ -10341,8 +10580,14 @@ ContentProviderWithoutLength ClientImpl::get_multipart_content_provider(
 
       DataSink cur_sink;
       auto has_data = true;
-      cur_sink.write = sink.write;
+      cur_sink.write = [&](const char *d, size_t l) -> bool {
+        return has_data ? sink.write(d, l) : false;
+      };
+      cur_sink.is_writable = [&]() -> bool {
+        return sink.is_writable ? sink.is_writable() : true;
+      };
       cur_sink.done = [&]() { has_data = false; };
+      cur_sink.done_with_trailer = [&](const Headers &) { has_data = false; };
 
       if (!provider_items[cur_item].provider(offset - cur_start, cur_sink)) {
         return false;
@@ -16561,11 +16806,13 @@ ReadResult WebSocket::read(std::string &msg) {
             closed_ = true;
             return Fail;
           }
-          msg += cont_payload;
-          if (msg.size() > CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH) {
+          if (msg.size() > CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH ||
+              cont_payload.size() >
+                  CPPHTTPLIB_WEBSOCKET_MAX_PAYLOAD_LENGTH - msg.size()) {
             closed_ = true;
             return Fail;
           }
+          msg += cont_payload;
           if (cont_fin) { break; }
         }
       }
@@ -16592,6 +16839,9 @@ bool WebSocket::send(const char *data, size_t len) {
 
 void WebSocket::close(CloseStatus status, const std::string &reason) {
   if (closed_.exchange(true)) { return; }
+  {
+    std::lock_guard<std::mutex> lock(ping_mutex_);
+  }
   ping_cv_.notify_all();
   std::string payload;
   auto code = static_cast<uint16_t>(status);
@@ -16639,7 +16889,20 @@ void WebSocket::start_heartbeat() {
       // opt-in liveness check controlled by max_missed_pongs_.
       if (max_missed_pongs_ > 0 && unacked_pings_ >= max_missed_pongs_) {
         lock.unlock();
-        close(CloseStatus::GoingAway, "pong timeout");
+        if (!closed_.exchange(true)) {
+          std::string payload;
+          auto code = static_cast<uint16_t>(CloseStatus::GoingAway);
+          payload.push_back(static_cast<char>((code >> 8) & 0xFF));
+          payload.push_back(static_cast<char>(code & 0xFF));
+          payload += "pong timeout";
+          {
+            std::lock_guard<std::mutex> wlock(write_mutex_);
+            detail::write_websocket_frame(strm_, Opcode::Close, payload.data(),
+                                          payload.size(), true, !is_server_);
+          }
+          auto sock = strm_.socket();
+          if (sock != INVALID_SOCKET) { detail::shutdown_socket(sock); }
+        }
         return;
       }
       lock.unlock();

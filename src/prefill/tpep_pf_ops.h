@@ -63,6 +63,9 @@ bool pf_tpep_can_skip_prep_dense(int dev, bool hilo, int n_tok, int K, size_t ma
 void pf_tpep_cublas_set_active(int dev, bool active);
 void pf_tpep_cublas_invalidate_x(int dev);
 void pf_tpep_clear_moe_ntiles(int dev);
+void pf_tpep_shared_device_enter(int dev);
+void pf_tpep_shared_device_leave(int dev);
+bool pf_tpep_device_shared(int dev);
 
 // Patch 15e 16B-aligned Split-Q8_0 (Q8S) Volta TC GEMM (bit-identical to pf_gemm_kernel<T_Q8_0>)
 void pf_launch_hc_q8s(const kern::PfGemmArgs& a, bool is_up, dim3 grid, cudaStream_t s);
@@ -84,7 +87,8 @@ void pf_launch_qsa_attn_tc_g6(dim3 grid, cudaStream_t s, const exec::WindowHeade
 // EP-filtered MoE hist + plan + scatter for local slice [ep_lo, ep_hi)
 void pf_tpep_moe_plan(const int32_t* chosen, int cells, int ep_lo, int ep_hi, const uint64_t* eptr,
                       int32_t* cnt, int32_t* off, int32_t* fill, kern::PfTile* tiles, int32_t* n_tiles,
-                      unsigned long long* route, unsigned int* flags, int32_t* order, cudaStream_t s);
+                      unsigned long long* route, unsigned int* flags, int32_t* order, cudaStream_t s,
+                      bool allow_t64 = true);
 
 // Fused gate_exps + up_exps + silu_mul writing directly to hbuf (implemented in engine_pf_gemm.cu)
 bool pf_tpep_launch_moe_gu_silu(uint32_t type, const kern::PfGemmArgs& a, int64_t slab_gu, float* hbuf,
@@ -104,10 +108,11 @@ void pf_tpep_ag_mixed(const PfTpEpView& view, int slot, uint64_t seq, int n, flo
 void pf_tpep_ag_ffn(const PfTpEpView& view, int slot, uint64_t seq, int n, int k_keep, float* mixed,
                     int32_t* chosen, float* wts, float* sg, bool hilo, cudaStream_t s);
 void pf_tpep_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n, const float* inj_loc,
-                       float* hy, bool hilo, cudaStream_t s);
+                       float* hy, bool hilo, cudaStream_t s, bool repro_or_exact = false);
 void pf_tpep_moe_combine_rs_inject(const PfTpEpView& view, int slot, uint64_t seq, int n,
                                    unsigned long long* yfx, const float* sg, const float* shared,
-                                   int sh_sharded, const float* inj_loc, float* hy, bool hilo, cudaStream_t s);
+                                   int sh_sharded, const float* inj_loc, float* hy, bool hilo, cudaStream_t s,
+                                   bool repro_or_exact = false);
 void pf_tpep_pack_ybuf(const float* src, float* dst, int H, int n, bool fp16_wire, cudaStream_t s);
 void pf_tpep_allgather_hyper(const PfTpEpView& view, uint64_t seq0, int r0, int n, float* hyper_base, cudaStream_t s);
 

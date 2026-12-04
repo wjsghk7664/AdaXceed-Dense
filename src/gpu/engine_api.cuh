@@ -91,6 +91,17 @@ std::vector<LayerTime> Engine::layer_times() const {
 double Engine::head_us() const { return impl_->t_steps > 0 ? impl_->head_us / impl_->t_steps : 0.0; }
 double Engine::window_gap_us() const { return impl_->gap_n > 0 ? impl_->gap_us / impl_->gap_n : 0.0; }
 std::vector<Counters> Engine::counters() const {
+  int prev = 0;
+  VX_CK(cudaGetDevice(&prev));
+  struct DevRestore {
+    int prev;
+    bool changed;
+    ~DevRestore() {
+      if (changed) cudaSetDevice(prev);
+    }
+  } restore{prev, prev != impl_->cfg.device};
+  if (restore.changed) VX_CK(cudaSetDevice(impl_->cfg.device));
+  VX_CK(cudaStreamSynchronize(impl_->st));
   std::vector<kern::MoeStats> s(impl_->L.size());
   VX_CK(cudaMemcpy(s.data(), impl_->stats, s.size() * sizeof(kern::MoeStats), cudaMemcpyDeviceToHost));
   std::vector<Counters> c(s.size());
@@ -98,7 +109,17 @@ std::vector<Counters> Engine::counters() const {
   return c;
 }
 void Engine::reset_counters() {
-  VX_CK(cudaMemset(impl_->stats, 0, impl_->L.size() * sizeof(kern::MoeStats)));
+  int prev = 0;
+  VX_CK(cudaGetDevice(&prev));
+  struct DevRestore {
+    int prev;
+    bool changed;
+    ~DevRestore() {
+      if (changed) cudaSetDevice(prev);
+    }
+  } restore{prev, prev != impl_->cfg.device};
+  if (restore.changed) VX_CK(cudaSetDevice(impl_->cfg.device));
+  VX_CK(cudaMemsetAsync(impl_->stats, 0, impl_->L.size() * sizeof(kern::MoeStats), impl_->st));
   for (auto& t : impl_->t_sum) t = {};
   impl_->t_steps = 0;
   impl_->gap_us = 0;
@@ -115,6 +136,22 @@ double Engine::link_gbs() const { return impl_->link_gbs; }
 const kern::CardKey& Engine::card() const { return impl_->cfg.card; }
 std::vector<float> Engine::dump_kv(int req, int n) const {
   const auto& I = *impl_;
+  if (req < 0 || req >= I.cfg.max_requests)
+    fail("gpu: dump_kv request {} out of range [0, {})", req, I.cfg.max_requests);
+  if (n < 0 || n > I.cfg.max_context)
+    fail("gpu: dump_kv n={} out of range [0, {}]", n, I.cfg.max_context);
+  if (n == 0 || I.n_qsa == 0) return {};
+  int prev = 0;
+  VX_CK(cudaGetDevice(&prev));
+  struct DevRestore {
+    int prev;
+    bool changed;
+    ~DevRestore() {
+      if (changed) cudaSetDevice(prev);
+    }
+  } restore{prev, prev != I.cfg.device};
+  if (restore.changed) VX_CK(cudaSetDevice(I.cfg.device));
+  VX_CK(cudaStreamSynchronize(I.st));  // I.st is cudaStreamNonBlocking; sync before synchronous D2H reads
   const KvMode km = I.P.kv_mode;
   const size_t per = static_cast<size_t>(I.n_qsa) * I.P.n_pages_total * I.D.page * I.D.kv_heads * I.D.hd;
   const size_t kb_elem = static_cast<size_t>(kv_k_bytes(km));
@@ -143,11 +180,7 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
   const size_t bt_len = std::max<size_t>(1, static_cast<size_t>(I.cfg.max_requests) * I.n_qsa * I.D.max_pages);
   std::vector<int32_t> hbt(bt_len, 0);
   if (I.n_qsa > 0 && I.P.block_table) {
-    int prev = 0;
-    VX_CK(cudaGetDevice(&prev));
-    if (prev != I.cfg.device) VX_CK(cudaSetDevice(I.cfg.device));
     VX_CK(cudaMemcpy(hbt.data(), I.P.block_table, bt_len * sizeof(int32_t), cudaMemcpyDeviceToHost));
-    if (prev != I.cfg.device) VX_CK(cudaSetDevice(prev));
   }
   const size_t row = static_cast<size_t>(I.D.kv_heads) * I.D.hd;
   std::vector<float> out(2 * static_cast<size_t>(I.n_qsa) * n * row);
@@ -158,6 +191,8 @@ std::vector<float> Engine::dump_kv(int req, int n) const {
         const int64_t page_id = bt_idx < hbt.size()
                                     ? static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(hbt[bt_idx])))
                                     : static_cast<int64_t>(req) * I.D.max_pages + t / I.D.page;
+        if (page_id < 0 || page_id >= I.P.n_pages_total)
+          fail("gpu: dump_kv page_id={} out of range [0, {})", page_id, I.P.n_pages_total);
         const size_t src = static_cast<size_t>(((static_cast<int64_t>(q) * I.P.n_pages_total + page_id) * I.D.page + t % I.D.page)) * row;
         float* dst = &out[((static_cast<size_t>(part) * I.n_qsa + q) * n + t) * row];
         if (km == KvMode::Int8) {

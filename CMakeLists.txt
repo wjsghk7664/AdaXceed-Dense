@@ -7,7 +7,7 @@ include(cmake/arch_pack.cmake)
 if(DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH)
   set(VX_CUDA_ARCH "${CX_CUDA_ARCH}")
 endif()
-if(DEFINED CX_NATIVE_ARCH AND NOT DEFINED VX_NATIVE_ARCH)
+if(DEFINED CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)
   set(VX_NATIVE_ARCH "${CX_NATIVE_ARCH}")
 endif()
 
@@ -15,8 +15,8 @@ endif()
 # a 3-tier (VRAM / RAM / SSD) offloading inference engine across Pascal through Blackwell (sm_61 to sm_121a).
 # Host code is portable C++20 (Linux and Windows); GPU code builds fatbinaries (SASS + PTX) or single-arch native targets.
 option(VX_CUDA "Build the CUDA parts (sm_61..sm_121a)" ON)
-if(APPLE AND VX_CUDA)
-  message(FATAL_ERROR "CUDA builds are supported on Linux and Windows only; configure with -DVX_CUDA=OFF for host-only build/tests on macOS.")
+if(APPLE)
+  message(FATAL_ERROR "macOS is not currently supported; CUDAXceed/VoltaXceed targets Linux and Windows.")
 endif()
 set(VX_KV_MODE "f16" CACHE STRING "KV build variant: f16, f32, k32, i8")
 set_property(CACHE VX_KV_MODE PROPERTY STRINGS f16 f32 k32 i8)
@@ -35,6 +35,19 @@ if(VX_ENABLE_TEST_HOOKS)
   add_compile_definitions(VX_ENABLE_TEST_HOOKS=1)
 endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/HEAD")
+  file(READ "${CMAKE_SOURCE_DIR}/.git/HEAD" _VX_GIT_HEAD_RAW)
+  string(STRIP "${_VX_GIT_HEAD_RAW}" _VX_GIT_HEAD_STR)
+  if(_VX_GIT_HEAD_STR MATCHES "^ref: (.+)$")
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/${CMAKE_MATCH_1}")
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/.git/packed-refs")
+    endif()
+  endif()
+endif()
 if(NOT VX_GIT_SHA OR VX_GIT_SHA STREQUAL "unknown")
   execute_process(
     COMMAND git describe --always --dirty --abbrev=12
@@ -66,12 +79,16 @@ else()
 endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
+  src/prefill/vx_pf_main.cpp
+  src/tier/vx_tier_main.cpp
   src/probe/probe_host.cpp
+  src/probe/probe_cuda.cu
   src/serve/notice.cpp
   src/serve/cli.cpp
   src/serve/openai.cpp
   src/serve/ollama.cpp
   src/serve/gpu_backend.cpp
+  src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
@@ -117,7 +134,7 @@ if(MSVC)
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 else()
   add_compile_options(
-    "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,vxserve_tp>>:-Wall;-Wextra;-Wno-unused-parameter>"
+    "$<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,vxserve_tp>>>:-Wall;-Wextra;-Wno-unused-parameter>"
     "$<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>"
     "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>"
   )
@@ -142,12 +159,20 @@ if(VX_CUDA)
   elseif(DEFINED ENV{CUDACXX} AND EXISTS "$ENV{CUDACXX}")
     set(_VX_NVCC_PROBE "$ENV{CUDACXX}")
   else()
+    set(_VX_NVCC_HINTS "")
+    if(CUDAToolkit_ROOT)
+      list(APPEND _VX_NVCC_HINTS "${CUDAToolkit_ROOT}/bin")
+    endif()
+    if(DEFINED ENV{CUDAToolkit_ROOT} AND NOT "$ENV{CUDAToolkit_ROOT}" STREQUAL "")
+      list(APPEND _VX_NVCC_HINTS "$ENV{CUDAToolkit_ROOT}/bin")
+    endif()
+    if(DEFINED ENV{CUDA_PATH} AND NOT "$ENV{CUDA_PATH}" STREQUAL "")
+      list(APPEND _VX_NVCC_HINTS "$ENV{CUDA_PATH}/bin")
+    endif()
     find_program(_VX_NVCC_FOUND nvcc
-      HINTS
-        "${CUDAToolkit_ROOT}/bin"
-        "$ENV{CUDAToolkit_ROOT}/bin"
-        "$ENV{CUDA_PATH}/bin"
-        "/usr/local/cuda/bin"
+      HINTS ${_VX_NVCC_HINTS}
+      PATHS "/usr/local/cuda/bin"
+      NO_CACHE
     )
     if(_VX_NVCC_FOUND)
       set(_VX_NVCC_PROBE "${_VX_NVCC_FOUND}")
@@ -179,7 +204,7 @@ if(VX_CUDA)
     endif()
   endif()
 
-  if(_VX_NVCC_VER AND NOT DEFINED CMAKE_CUDA_HOST_COMPILER AND NOT DEFINED ENV{CUDAHOSTCXX})
+  if(_VX_NVCC_VER AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "")
     if(_VX_NVCC_VER VERSION_LESS "13.0")
       if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 15)
         message(${_VX_COMP_CHECK_LEVEL} "CUDA ${_VX_NVCC_VER} needs GCC 13-14 (found ${CMAKE_CXX_COMPILER_VERSION}). ${_VX_CUDA12_COMPILER_HINT}, pass -DVX_ALLOW_UNSUPPORTED_COMPILER=ON, or configure with -DVX_CUDA=OFF.")
@@ -219,11 +244,17 @@ if(VX_CUDA)
       set(_VX_MULTI_ARCHS "${_VX_CANDIDATE_ARCHS}")
     endif()
     if(VX_NATIVE_ARCH)
+      set(_VX_SMI_PATHS "")
+      if(DEFINED ENV{SystemRoot} AND NOT "$ENV{SystemRoot}" STREQUAL "")
+        list(APPEND _VX_SMI_PATHS "$ENV{SystemRoot}/System32")
+      endif()
+      if(DEFINED ENV{ProgramW6432} AND NOT "$ENV{ProgramW6432}" STREQUAL "")
+        list(APPEND _VX_SMI_PATHS "$ENV{ProgramW6432}/NVIDIA Corporation/NVSMI")
+      endif()
+      list(APPEND _VX_SMI_PATHS "/usr/bin")
       find_program(_VX_NVIDIA_SMI nvidia-smi
-        HINTS
-          "$ENV{SystemRoot}/System32"
-          "$ENV{ProgramW6432}/NVIDIA Corporation/NVSMI"
-          "/usr/bin"
+        PATHS ${_VX_SMI_PATHS}
+        NO_CACHE
       )
       set(_VX_DETECTED_ARCHS "")
       if(_VX_NVIDIA_SMI)
@@ -286,12 +317,23 @@ if(VX_CUDA)
   set(_VX_NORM_ARCHS "")
   foreach(_VX_ARCH_ITEM IN LISTS VX_CUDA_ARCH)
     string(STRIP "${_VX_ARCH_ITEM}" _VX_ARCH_ITEM)
+    if(_VX_ARCH_ITEM MATCHES "^sm_([0-9]+a?)$")
+      set(_VX_ARCH_ITEM "${CMAKE_MATCH_1}-real")
+    elseif(_VX_ARCH_ITEM MATCHES "^compute_([0-9]+a?)$")
+      set(_VX_ARCH_ITEM "${CMAKE_MATCH_1}-virtual")
+    endif()
     if(_VX_ARCH_ITEM STREQUAL "native")
+      set(_VX_SMI_NAT_PATHS "")
+      if(DEFINED ENV{SystemRoot} AND NOT "$ENV{SystemRoot}" STREQUAL "")
+        list(APPEND _VX_SMI_NAT_PATHS "$ENV{SystemRoot}/System32")
+      endif()
+      if(DEFINED ENV{ProgramW6432} AND NOT "$ENV{ProgramW6432}" STREQUAL "")
+        list(APPEND _VX_SMI_NAT_PATHS "$ENV{ProgramW6432}/NVIDIA Corporation/NVSMI")
+      endif()
+      list(APPEND _VX_SMI_NAT_PATHS "/usr/bin")
       find_program(_VX_NVIDIA_SMI_NAT nvidia-smi
-        HINTS
-          "$ENV{SystemRoot}/System32"
-          "$ENV{ProgramW6432}/NVIDIA Corporation/NVSMI"
-          "/usr/bin"
+        PATHS ${_VX_SMI_NAT_PATHS}
+        NO_CACHE
       )
       set(_VX_NAT_ITEMS "")
       if(_VX_NVIDIA_SMI_NAT)
@@ -306,7 +348,7 @@ if(VX_CUDA)
           string(REGEX REPLACE "[\r\n]+" ";" _VX_NS_LINES "${_VX_NS_OUT}")
           foreach(_VX_NS_RAW IN LISTS _VX_NS_LINES)
             string(STRIP "${_VX_NS_RAW}" _VX_NS_CC)
-            if(_VX_NS_CC MATCHES "^([0-9]+)\.([0-9]+)$")
+            if(_VX_NS_CC MATCHES "^([0-9]+)\\.([0-9]+)$")
               set(_VX_NS_NUM "${CMAKE_MATCH_1}${CMAKE_MATCH_2}")
               if(_VX_NS_NUM GREATER_EQUAL 61)
                 if(_VX_NS_NUM STREQUAL "90" OR _VX_NS_NUM STREQUAL "100" OR _VX_NS_NUM STREQUAL "120" OR _VX_NS_NUM STREQUAL "121")
@@ -319,6 +361,23 @@ if(VX_CUDA)
           endforeach()
           if(_VX_NAT_ITEMS)
             list(REMOVE_DUPLICATES _VX_NAT_ITEMS)
+            if(_VX_NVCC_GPU_CODES)
+              set(_VX_NAT_RAW "${_VX_NAT_ITEMS}")
+              set(_VX_NAT_FILTERED "")
+              foreach(_VX_NAT_A IN LISTS _VX_NAT_ITEMS)
+                if(_VX_NAT_A MATCHES "^([0-9]+)a?-(real|virtual)$")
+                  if("sm_${CMAKE_MATCH_1}" IN_LIST _VX_NVCC_GPU_CODES)
+                    list(APPEND _VX_NAT_FILTERED "${_VX_NAT_A}")
+                  else()
+                    message(WARNING "VX_CUDA_ARCH=native: skipping detected GPU sm_${CMAKE_MATCH_1} because CUDA ${_VX_NVCC_VER} does not support offline compilation for it.")
+                  endif()
+                endif()
+              endforeach()
+              if(NOT _VX_NAT_FILTERED)
+                message(FATAL_ERROR "VX_CUDA_ARCH=native: none of the locally detected GPUs are supported by CUDA ${_VX_NVCC_VER} (detected: ${_VX_NAT_RAW}). Pascal/Volta (sm_61/sm_70) require CUDA 12.8-12.9.")
+              endif()
+              set(_VX_NAT_ITEMS "${_VX_NAT_FILTERED}")
+            endif()
           endif()
         endif()
       endif()
@@ -337,10 +396,8 @@ if(VX_CUDA)
     elseif(_VX_ARCH_ITEM STREQUAL "90" OR _VX_ARCH_ITEM STREQUAL "100" OR _VX_ARCH_ITEM STREQUAL "120" OR _VX_ARCH_ITEM STREQUAL "121")
       message(STATUS "VX_CUDA_ARCH: preserving '${_VX_ARCH_ITEM}' (SASS + PTX without 'a' tensor-core ISA extensions; pass '${_VX_ARCH_ITEM}a-real;${_VX_ARCH_ITEM}-virtual' for sm_${_VX_ARCH_ITEM}a instructions + PTX).")
       list(APPEND _VX_NORM_ARCHS "${_VX_ARCH_ITEM}")
-    elseif(_VX_ARCH_ITEM STREQUAL "90a-virtual")
-      list(APPEND _VX_NORM_ARCHS "90-virtual")
-    elseif(_VX_ARCH_ITEM STREQUAL "120a-virtual")
-      list(APPEND _VX_NORM_ARCHS "120-virtual")
+    elseif(_VX_ARCH_ITEM MATCHES "^([0-9]+)a-virtual$")
+      list(APPEND _VX_NORM_ARCHS "${CMAKE_MATCH_1}-virtual")
     elseif(NOT _VX_ARCH_ITEM STREQUAL "")
       list(APPEND _VX_NORM_ARCHS "${_VX_ARCH_ITEM}")
     endif()
@@ -360,16 +417,16 @@ if(VX_CUDA)
   endif()
   # Keep "120-virtual" (compute_120 PTX) intact for forward-compatible Blackwell JIT;
   # sm_100a / sm_120a / sm_121a arch-specific PTX in arch_policy.cuh is guarded by feature macros.
-  set(CMAKE_CUDA_ARCHITECTURES ${VX_CUDA_ARCH} CACHE STRING "SASS + PTX for Hopper/Blackwell JIT" FORCE)
+  set(CMAKE_CUDA_ARCHITECTURES "${VX_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
-  if(UNIX AND NOT DEFINED CMAKE_CUDA_HOST_COMPILER AND NOT DEFINED ENV{CUDAHOSTCXX} AND CMAKE_CXX_COMPILER)
+  if(UNIX AND NOT CMAKE_CUDA_HOST_COMPILER AND "$ENV{CUDAHOSTCXX}" STREQUAL "" AND CMAKE_CXX_COMPILER)
     set(CMAKE_CUDA_HOST_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "CUDA host compiler" FORCE)
   endif()
   if(MSVC)
     add_link_options(/NODEFAULTLIB:LIBCMT)
   endif()
   enable_language(CUDA)
-  if(_VX_NVCC_VER AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+\.[0-9]+)")
+  if(_VX_NVCC_VER AND CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+\\.[0-9]+)")
     if(NOT "${CMAKE_MATCH_1}" STREQUAL "${_VX_NVCC_VER}")
       message(FATAL_ERROR "Pre-configure nvcc probe found CUDA ${_VX_NVCC_VER} (${_VX_NVCC_PROBE}), but CMake enabled CUDA ${CMAKE_CUDA_COMPILER_VERSION} (${CMAKE_CUDA_COMPILER}). Pass -DCMAKE_CUDA_COMPILER=/path/to/nvcc or -DCUDAToolkit_ROOT=/path/to/cuda so both match.")
     endif()
@@ -382,7 +439,7 @@ if(VX_CUDA)
   set(_VX_CUDA_HOST_IS_MSVC "${MSVC}")
   set(_VX_CUDA_HOST_MSVC_VER "${MSVC_VERSION}")
   set(_VX_EFF_CUDA_HOST "${CMAKE_CUDA_HOST_COMPILER}")
-  if(NOT _VX_EFF_CUDA_HOST AND DEFINED ENV{CUDAHOSTCXX})
+  if(NOT _VX_EFF_CUDA_HOST AND NOT "$ENV{CUDAHOSTCXX}" STREQUAL "")
     set(_VX_EFF_CUDA_HOST "$ENV{CUDAHOSTCXX}")
   endif()
   if(_VX_EFF_CUDA_HOST AND NOT _VX_EFF_CUDA_HOST STREQUAL "${CMAKE_CXX_COMPILER}")
@@ -457,8 +514,9 @@ if(VX_CUDA)
   find_package(CUDAToolkit REQUIRED)
   if(UNIX AND DEFINED CUDAToolkit_LIBRARY_DIR AND EXISTS "${CUDAToolkit_LIBRARY_DIR}")
     list(APPEND CMAKE_BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
+    list(APPEND CMAKE_INSTALL_RPATH "${CUDAToolkit_LIBRARY_DIR}")
   endif()
-  if(CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\.([0-9]+)")
+  if(CMAKE_CUDA_COMPILER_VERSION MATCHES "^([0-9]+)\\.([0-9]+)")
     set(_VX_EFF_CUDA_MAJOR "${CMAKE_MATCH_1}")
     set(_VX_EFF_CUDA_MINOR "${CMAKE_MATCH_2}")
   else()
@@ -589,14 +647,14 @@ if(Python3_Interpreter_FOUND)
   endif()
   add_test(
     NAME vx-mtp-fetch-offline
-    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mtp_fetch_e2e.py ${_VX_MTP_FETCH_TEST_ARGS}
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mtp_fetch_offline.py ${_VX_MTP_FETCH_TEST_ARGS}
   )
   set_tests_properties(vx-mtp-fetch-offline PROPERTIES TIMEOUT 60)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)
+set_tests_properties(vx-close-fixture PROPERTIES TIMEOUT 90)
 set_tests_properties(
-  vx-close-fixture
   vx-gold-verify-input-fixture
   vx-loss-policy-fixture
   vx-p1-lease-bulk-fixture

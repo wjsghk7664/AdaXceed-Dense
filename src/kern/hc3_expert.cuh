@@ -28,6 +28,7 @@
 #include <cstdio>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <cuda_fp16.h>
 #include "kern/dense_expert.cuh"
 #include "kern/expert_lane_layout.h"
@@ -1274,6 +1275,10 @@ struct Groups {
   int32_t grp_start[kMaxCells + 1];
   int32_t ent_tok[kMaxCells], ent_dst[kMaxCells];
   int32_t cell_ent[kMaxCells];  // tail fuse: cell t -> entry e (ent_dst[e] == t), -1 if inactive
+  int32_t frp_cnt[128];
+  int32_t frp_loc[160];
+  uint64_t frp_ptr[128];
+  unsigned frp_done;
 };
 // block 0: the table (4 passes of 256 cells up to kMaxCells = 1024: each cell's blob rank k among earlier cells on it,
 // the leader = the first such cell; leaders in cell order are the groups, a group's entries its cells in cell order).
@@ -1466,11 +1471,10 @@ inline bool gu_supported(int type) {  // an L4 type (layout mark) is served as i
 inline bool early(int layer) { return layer >= 0 && layer < knobs().lmin; }
 inline bool serves(int gu_type, const Dims& d, int cells, int layer = -1) {
   const bool on = g_expert_hc3 && env_on() && gu_supported(gu_type) && d.H == 2560 &&
-                  (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells <= kMaxCells &&
+                  (d.ff == 640 || (d.ff > 0 && d.ff <= 640 && (d.ff % 32) == 0)) && cells > 0 && cells <= kMaxCells &&
                   cells % d.n_used == 0 && !(early(layer) && knobs().early_gu < 0);
   return on;
 }
-inline int g_sms = 0;
 // gate/up + SwiGLU + down for the launch. down_type: IQ4_NL / Q8_0 / Q2_0 take the q8_1 down here; any other format takes the
 // fp32 h (hbuf, per cell) and dense_expert.cuh's down (v4 / v2, as launch_expert_down2 picks).
 // gulop for one format; LANE: the tensor's type is the format's L4 lane-layout type
@@ -1540,25 +1544,9 @@ inline bool compiled_imma_sm80(int dev) {
 }
 
 // Patch 15d-B: STACK:0 Fused 1-launch EP-4 top-10 router + O(1) 128-bucket Groups prep + q8_1 x quantization
-__device__ int g_frp_cnt[6][128];
-__device__ int16_t g_frp_loc[6][160];
-__device__ uint64_t g_frp_ptr[6][128];
-__device__ unsigned g_frp_done[6];
-
-inline int frp_slot(cudaStream_t s) {
-  static std::atomic<uintptr_t> keys[6]{};
-  const uintptr_t k = reinterpret_cast<uintptr_t>(s) + 1u;
-  for (int i = 0; i < 6; ++i) {
-    uintptr_t cur = keys[i].load(std::memory_order_relaxed);
-    if (cur == k) return i;
-    if (cur == 0u && keys[i].compare_exchange_strong(cur, k, std::memory_order_relaxed)) return i;
-    if (cur == k) return i;
-  }
-  return static_cast<int>((k >> 4) % 6u);
-}
-
+// Uses per-stream Groups::frp_* scratch (zero static cross-stream aliasing) and __ldcg L1-bypass cross-CTA reads.
 [[maybe_unused]] static __global__ void __launch_bounds__(128, 4) fused_rp_v2_kernel(
-    const exec::WindowHeader* hdr, int R, int cells, int slot,
+    const exec::WindowHeader* hdr, int R, int cells,
     const float* __restrict__ logits, const float* __restrict__ sh_logit,
     int tp_layer, const uint64_t* __restrict__ vram_ptr, int ep_lo, int ep_n,
     int32_t* __restrict__ chosen, float* __restrict__ wts, float* __restrict__ sg,
@@ -1580,7 +1568,12 @@ inline int frp_slot(cudaStream_t s) {
   if (r < n_rows) {
     const float* row = logits + static_cast<int64_t>(r) * 512;
     const float4 f = __ldg(reinterpret_cast<const float4*>(row) + tid);
-    float v0 = f.x, v1 = f.y, v2 = f.z, v3 = f.w;
+    float v[4] = {
+        isnan(f.x) ? -INFINITY : f.x,
+        isnan(f.y) ? -INFINITY : f.y,
+        isnan(f.z) ? -INFINITY : f.z,
+        isnan(f.w) ? -INFINITY : f.w};
+    unsigned taken = 0u;
     const int base_e = tid * 4;
     __shared__ float wv[4];
     __shared__ int we[4];
@@ -1589,11 +1582,14 @@ inline int frp_slot(cudaStream_t s) {
 
 #pragma unroll 1
     for (int k = 0; k < K; ++k) {
-      float lv = v0;
-      int le = base_e;
-      if (v1 > lv) { lv = v1; le = base_e + 1; }
-      if (v2 > lv) { lv = v2; le = base_e + 2; }
-      if (v3 > lv) { lv = v3; le = base_e + 3; }
+      float lv = -INFINITY;
+      int le = 0x7fffffff, lj = -1;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (!(taken & (1u << j))) {
+          if (lj < 0 || v[j] > lv) { lv = v[j]; le = base_e + j; lj = j; }
+        }
+      }
       float bv = lv;
       int be = le;
 #pragma unroll
@@ -1611,37 +1607,36 @@ inline int frp_slot(cudaStream_t s) {
         for (int w = 1; w < 4; ++w)
           if (wv[w] > gv || (wv[w] == gv && we[w] < ge)) { gv = wv[w]; ge = we[w]; }
         top_v[k] = gv;
-        top_e[k] = ge;
+        top_e[k] = (ge >= 0 && ge < 512) ? ge : k;
       }
       __syncthreads();
       const int ge = top_e[k];
-      if (ge == base_e + 0) v0 = -INFINITY;
-      else if (ge == base_e + 1) v1 = -INFINITY;
-      else if (ge == base_e + 2) v2 = -INFINITY;
-      else if (ge == base_e + 3) v3 = -INFINITY;
+      const int d_ge = ge - base_e;
+      if (d_ge >= 0 && d_ge < 4) taken |= (1u << d_ge);
     }
 
     if (warp == 0) {
       const float m = top_v[0];
-      const double p = (lane < K) ? exp(static_cast<double>(top_v[lane] - m)) : 0.0;
+      const bool m_fin = isfinite(m);
+      const double p = (lane < K && m_fin && isfinite(top_v[lane])) ? exp(static_cast<double>(top_v[lane] - m)) : 0.0;
       double sum = p;
 #pragma unroll
       for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
       uint64_t vp = 0ull;
       if (lane < K) {
         const int c = r * K + lane;
-        const int e = top_e[lane];
+        const int e = (top_e[lane] >= 0 && top_e[lane] < 512) ? top_e[lane] : lane;
         chosen[c] = e;
-        wts[c] = static_cast<float>(p / sum);
+        wts[c] = (sum > 0.0 && isfinite(sum)) ? static_cast<float>(p / sum) : (1.f / static_cast<float>(K));
         vp = vram_ptr[static_cast<int64_t>(tp_layer) * 512 + e];
         cell_ptr[c] = vp;
         const int le_id = e - ep_lo;
-        if (vp != 0ull && le_id >= 0 && le_id < ep_n) {
-          g_frp_loc[slot][c] = static_cast<int16_t>(le_id);
-          g_frp_ptr[slot][le_id] = vp;
-          atomicAdd(&g_frp_cnt[slot][le_id], 1);
+        if (vp != 0ull && le_id >= 0 && le_id < ep_n && le_id < 128) {
+          G->frp_loc[c] = le_id;
+          G->frp_ptr[le_id] = vp;
+          atomicAdd(&G->frp_cnt[le_id], 1);
         } else {
-          g_frp_loc[slot][c] = -1;
+          G->frp_loc[c] = -1;
         }
       }
       if (tp_stats) {
@@ -1654,20 +1649,20 @@ inline int frp_slot(cudaStream_t s) {
       if (lane == 0) sg[r] = 1.f / (1.f + expf(-sh_logit[r]));
     }
   } else {
-    if (tid < K) g_frp_loc[slot][r * K + tid] = -1;
+    if (tid < K) G->frp_loc[r * K + tid] = -1;
   }
 
   __syncthreads();
   if (tid == 0) {
     __threadfence();
-    is_last = (atomicAdd(&g_frp_done[slot], 1u) == static_cast<unsigned>(R - 1)) ? 1 : 0;
+    is_last = (atomicAdd(&G->frp_done, 1u) == static_cast<unsigned>(R - 1)) ? 1 : 0;
   }
   __syncthreads();
   if (!is_last) return;
   __threadfence();
 
   __shared__ int s_off[128], s_gi[128], w_ng[4], w_ne[4];
-  const int cnt = g_frp_cnt[slot][tid];
+  const int cnt = __ldcg(&G->frp_cnt[tid]);
   const int is_g = cnt > 0 ? 1 : 0;
   int pg = is_g, pe = cnt;
 #pragma unroll
@@ -1688,24 +1683,24 @@ inline int frp_slot(cudaStream_t s) {
   const int gi = goff + s_gi[tid];
   s_off[tid] = estart;
   if (cnt > 0) {
-    G->grp_ptr[gi] = g_frp_ptr[slot][tid];
+    G->grp_ptr[gi] = __ldcg(&G->frp_ptr[tid]);
     G->grp_start[gi] = estart;
   }
-  g_frp_cnt[slot][tid] = 0;
+  G->frp_cnt[tid] = 0;
   if (tid == 0) {
     const int ng = w_ng[0] + w_ng[1] + w_ng[2] + w_ng[3];
     const int ne = w_ne[0] + w_ne[1] + w_ne[2] + w_ne[3];
     G->n_groups = ng;
     G->n_entries = ne;
     G->grp_start[ng] = ne;
-    g_frp_done[slot] = 0u;
+    G->frp_done = 0u;
   }
   __syncthreads();
 
   const int c_lim = cells < kMaxCells ? cells : kMaxCells;
   const int active_c = n_rows * K;
   for (int c = tid; c < c_lim; c += 128) {
-    const int le_id = (c < active_c) ? static_cast<int>(g_frp_loc[slot][c]) : -1;
+    const int le_id = (c < active_c && c < 160) ? __ldcg(&G->frp_loc[c]) : -1;
     if (le_id >= 0) {
       const int e = atomicAdd(&s_off[le_id], 1);
       G->ent_tok[e] = c / K;
@@ -1741,59 +1736,61 @@ inline void launch_fused_route_prep_ep4(
     int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr, MoeStats* tp_stats,
     const Scratch& sc, const float* x, const Dims& d, cudaStream_t s) {
   const int cells = R * d.n_used;
+  if (R <= 0 || R > 16 || cells > 160 || ep_n <= 0 || ep_n > 128)
+    vx::fail("hc3: launch_fused_route_prep_ep4 out of range (R={}, cells={}, ep_n={})", R, cells, ep_n);
   const int64_t nx = static_cast<int64_t>(R) * d.H;
   const unsigned x_blks = static_cast<unsigned>((nx + 127) / 128);
-  const int slot = frp_slot(s);
   fused_rp_v2_kernel<<<static_cast<unsigned>(R) + x_blks, 128, 0, s>>>(
-      hdr, R, cells, slot, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
+      hdr, R, cells, logits, sh_logit, tp_layer, vram_ptr, ep_lo, ep_n,
       chosen, wts, sg, cell_ptr, tp_stats, sc.groups, x, d.H, sc.xq);
 }
 
 inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, int64_t down_row,
                    const float* x, const Dims& d, float* hbuf, float* dbuf, int cells, const Scratch& sc, cudaStream_t s,
-                   int layer = -1, bool all_vram = false, bool skip_prep = false) {
-  static int g_sms_by_dev[64] = {};
-  static int g_cc_by_dev[64] = {};
-  static int g_bps1_by_dev[64] = {};
-  static int g_bps2_by_dev[64] = {};
-  static int g_bps_g3_by_dev[64] = {};
-  static int g_bps_imma_by_dev[64] = {};
+                   int layer = -1, bool all_vram = false, bool skip_prep = false, const vx::kern::lane::CanonBuf* canon = nullptr) {
+  struct DevCaps {
+    std::atomic<int> ready{0};
+    int sms = 0, cc = 70, bps1 = 3, bps2 = 3, bps_g3 = 3, bps_imma = 2;
+  };
+  static DevCaps g_caps[64];
+  static std::mutex g_caps_mu;
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
-  int sms = g_sms_by_dev[dev];
-  int cc = g_cc_by_dev[dev];
-  int bps1 = g_bps1_by_dev[dev];
-  int bps2 = g_bps2_by_dev[dev];
-  int bps_g3 = g_bps_g3_by_dev[dev];
-  int bps_imma = g_bps_imma_by_dev[dev];
-  if (!sms || !bps1) {
-    int cc_maj = 7, cc_min = 0;
-    (void) cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
-    (void) cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
-    cc = cc_maj * 10 + cc_min;
-    const int max_bps = (cc >= 80) ? 4 : 3;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 80;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps1, gulop_kernel<21, 1, false>, 256, 0) != cudaSuccess || bps1 <= 0)
-      bps1 = 3;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps2, gulop_kernel<21, 2, false>, 256, 0) != cudaSuccess || bps2 <= 0)
-      bps2 = bps1;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps_g3, gulop_g3_kernel<16, 1>, 256, 0) != cudaSuccess || bps_g3 <= 0)
-      bps_g3 = bps1;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps_imma, gulop_imma16832_cta_kernel<21, 1, false>, 256, 0) != cudaSuccess ||
-        bps_imma <= 0)
-      bps_imma = 2;
-    bps1 = std::clamp(bps1, 1, max_bps);
-    bps2 = std::clamp(bps2, 1, max_bps);
-    bps_g3 = std::clamp(bps_g3, 1, max_bps);
-    bps_imma = std::clamp(bps_imma, 1, max_bps);
-    g_sms_by_dev[dev] = sms;
-    g_cc_by_dev[dev] = cc;
-    g_bps1_by_dev[dev] = bps1;
-    g_bps2_by_dev[dev] = bps2;
-    g_bps_g3_by_dev[dev] = bps_g3;
-    g_bps_imma_by_dev[dev] = bps_imma;
-    g_sms = sms;
+  DevCaps& dc = g_caps[dev];
+  if (dc.ready.load(std::memory_order_acquire) == 0) {
+    std::lock_guard<std::mutex> lk(g_caps_mu);
+    if (dc.ready.load(std::memory_order_relaxed) == 0) {
+      int cc_maj = 7, cc_min = 0;
+      (void)cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev);
+      (void)cudaDeviceGetAttribute(&cc_min, cudaDevAttrComputeCapabilityMinor, dev);
+      const int cc_v = cc_maj * 10 + cc_min;
+      const int max_bps = (cc_v >= 80) ? 4 : 3;
+      int sms_v = 0, b1 = 0, b2 = 0, bg3 = 0, bim = 0;
+      if (cudaDeviceGetAttribute(&sms_v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms_v <= 0) sms_v = 80;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b1, gulop_kernel<21, 1, false>, 256, 0) != cudaSuccess || b1 <= 0)
+        b1 = 3;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&b2, gulop_kernel<21, 2, false>, 256, 0) != cudaSuccess || b2 <= 0)
+        b2 = b1;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bg3, gulop_g3_kernel<16, 1>, 256, 0) != cudaSuccess || bg3 <= 0)
+        bg3 = b1;
+      if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bim, gulop_imma16832_cta_kernel<21, 1, false>, 256, 0) != cudaSuccess ||
+          bim <= 0)
+        bim = 2;
+      dc.sms = sms_v;
+      dc.cc = cc_v;
+      dc.bps1 = std::clamp(b1, 1, max_bps);
+      dc.bps2 = std::clamp(b2, 1, max_bps);
+      dc.bps_g3 = std::clamp(bg3, 1, max_bps);
+      dc.bps_imma = std::clamp(bim, 1, max_bps);
+      dc.ready.store(1, std::memory_order_release);
+    }
   }
+  const int sms = dc.sms;
+  const int cc = dc.cc;
+  const int bps1 = dc.bps1;
+  const int bps2 = dc.bps2;
+  const int bps_g3 = dc.bps_g3;
+  const int bps_imma = dc.bps_imma;
   static const bool av_q8 = [] {
     const char* e = std::getenv("VX_HC3_ALL_VRAM_Q8");
     return !e || !*e || std::atoi(e) != 0;
@@ -1810,10 +1807,11 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
   const int gum = (!gu_q8_dis && !gu_nvfp4_dis && ((gu_mask >> base_gu) & 1ull)) ? gsel : 0;
   const bool dn_q8_ok = (q8_on() || iq4_q4k_on()) && down_type == T_Q8_0;
   const bool dn_nvfp4_ok = nvfp4_on() && (down_type == T_MXFP4 || down_type == T_NVFP4);
-  const bool dnq = dsel == 1 && (K.dn_types >> down_type & 1) && (down_type == T_IQ4_NL || down_type == T_Q2_0 || dn_q8_ok || dn_nvfp4_ok);
+  const bool dn_q2_ok = (down_type == T_Q2_0) && ((d.ff % 64) == 0);
+  const bool dnq = dsel == 1 && (K.dn_types >> down_type & 1) && (down_type == T_IQ4_NL || dn_q2_ok || dn_q8_ok || dn_nvfp4_ok);
   const bool dn2 = dsel == 2 && (K.dn_types >> down_type & 1) && (down_type == T_IQ4_NL || dn_q8_ok || dn_nvfp4_ok);
   if (gum == 0 && !dnq && !dn2) {  // both halves on the v4/v2 path: the dense track's launches as they are
-    dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s);
+    dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s, canon);
     dense::launch_expert_down2(down_type, hdr, cell_ptr, slab, down_row, hbuf, d, dbuf, cells, s);
     return;
   }
@@ -1831,7 +1829,7 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
   const unsigned nb = static_cast<unsigned>(bps * sms);
   const unsigned sw_blocks = static_cast<unsigned>((static_cast<int64_t>(cells) * d.ff + 255) / 256);
   if (gum == 0) {  // v4 gate/up (fp32 x, h per cell) then the q8_1 h for the q8_1 down
-    dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s);
+    dense::launch_expert_gate_up2(gu_type, hdr, cell_ptr, slab, x, d, hbuf, cells, s, canon);
     if (dn2)
       h_q8_2l_entries_kernel<<<sw_blocks, 256, 0, s>>>(hbuf, G->grp_start, &G->n_groups, G->ent_dst, d.ff, sc.hq, sc.hq2);
     else
@@ -1891,8 +1889,11 @@ inline void launch(int gu_type, int down_type, const exec::WindowHeader* hdr, co
     else if (down_type == T_NVFP4)
       exp_down_pre_kernel<54><<<dim3(static_cast<unsigned>((d.H + 31) / 32), dn_gy), 256, 0, s>>>(
           G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, sc.hq, L, dbuf);
-    else
+    else if (d.ff == 640)
       exp_down_v2_kernel<<<dim3(static_cast<unsigned>(d.H / D2_RPB), dn_gy), 256, 0, s>>>(
+          G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, sc.hq, L, dbuf);
+    else
+      exp_down_pre_kernel<42><<<dim3(static_cast<unsigned>((d.H + 15) / 16), dn_gy), 256, 0, s>>>(
           G->grp_ptr, G->grp_start, &G->n_groups, G->ent_dst, sc.hq, L, dbuf);
   } else {
     swiglu_cells_kernel<<<sw_blocks, 256, 0, s>>>(sc.gate, sc.up, G->grp_start, &G->n_groups, G->ent_dst, d.ff, hbuf);

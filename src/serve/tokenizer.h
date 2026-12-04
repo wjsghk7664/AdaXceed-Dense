@@ -8,6 +8,7 @@
 //                   (type 3: <|im_start|>, <|im_end|>, ...) only with parse_special (llama.cpp / Strata behaviour)
 //   BPE           : merges by rank over the GPT-2 byte -> unicode mapping
 // Validated for exact token-level parity against Strata's Python tokenizer on the same vocabulary files.
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>

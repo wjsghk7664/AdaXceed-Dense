@@ -66,32 +66,54 @@ inline void* weight_cache_take(const std::string& key, size_t bytes, std::vector
 // An engine is done with a weight block it uploaded or took: kept for the next engine while the cache is on, else freed.
 inline void weight_cache_give(const std::string& key, void* d, size_t bytes, const std::vector<uint8_t>* hc_up_positive = nullptr) noexcept {
   if (!d) return;
-  auto& c = weight_cache();
-  std::lock_guard<std::mutex> g(c.mu);
-  for (auto& it : c.items)
-    if (it.d == d) {
+  try {
+    auto& c = weight_cache();
+    std::lock_guard<std::mutex> g(c.mu);
+    for (size_t i = 0; i < c.items.size(); ++i) {
+      auto& it = c.items[i];
+      if (it.d != d) continue;
+      if (!c.on) {
+        int cur_dev = -1;
+        (void)cudaGetDevice(&cur_dev);
+        if (it.dev >= 0 && it.dev != cur_dev) (void)cudaSetDevice(it.dev);
+        (void)cudaFree(it.d);
+        if (cur_dev >= 0 && it.dev != cur_dev) (void)cudaSetDevice(cur_dev);
+        c.items.erase(c.items.begin() + static_cast<std::ptrdiff_t>(i));
+        return;
+      }
       if (hc_up_positive) it.hc_up_positive = *hc_up_positive;
       it.lent = false;
       return;
     }
-  if (!c.on) {
-    cudaFree(d);
-    return;
+    if (!c.on) {
+      (void)cudaFree(d);
+      return;
+    }
+    int dev = -1;
+    (void)cudaGetDevice(&dev);
+    c.items.push_back({key, d, bytes, false, hc_up_positive ? *hc_up_positive : std::vector<uint8_t>{}, dev});
+    ++c.given;
+  } catch (...) {
+    (void)cudaFree(d);
   }
-  int dev = -1;
-  cudaGetDevice(&dev);
-  c.items.push_back({key, d, bytes, false, hc_up_positive ? *hc_up_positive : std::vector<uint8_t>{}, dev});
-  ++c.given;
 }
 // Free every block no engine holds (the end of a bundle) and switch the cache on or off.
 inline void weight_cache_reset(bool on) noexcept {
   auto& c = weight_cache();
   std::lock_guard<std::mutex> g(c.mu);
+  int cur_dev = -1;
+  (void)cudaGetDevice(&cur_dev);
+  int active_dev = cur_dev;
   for (size_t i = c.items.size(); i-- > 0;)
     if (!c.items[i].lent) {
-      cudaFree(c.items[i].d);
+      if (c.items[i].dev >= 0 && c.items[i].dev != active_dev) {
+        (void)cudaSetDevice(c.items[i].dev);
+        active_dev = c.items[i].dev;
+      }
+      (void)cudaFree(c.items[i].d);
       c.items.erase(c.items.begin() + static_cast<std::ptrdiff_t>(i));
     }
+  if (cur_dev >= 0 && active_dev != cur_dev) (void)cudaSetDevice(cur_dev);
   c.on = on;
 }
 // 64-bit FNV-1a of a layout description (the cache keys)

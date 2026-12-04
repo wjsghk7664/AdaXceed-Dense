@@ -22,6 +22,7 @@
 // authors) as carried by Strata (8183c6b6, MIT (c) 2026 Niko1221 and the Strata contributors) and kern/gemv.cuh; the 16-entry PRMT table lookup idea of llama.cpp
 // get_int_from_table_16 (ggml-cuda vecdotq.cuh, MIT) - rewritten here (selector bit 3 handled by a third PRMT);
 // the 0x4B000000 exact int -> float trick (IEEE-754 2^23 + byte bias). Formulas: ggml dequantize_row_*.
+#include <algorithm>
 #include <cstdlib>
 
 #include "core/error.h"
@@ -482,10 +483,15 @@ struct Off { int al; uint32_t sh; };
 __device__ __forceinline__ Off off_of(int o) { return {o & ~3, static_cast<uint32_t>(o & 3) * 8}; }
 __device__ __forceinline__ uint32_t ld4_at(const uint8_t* p, const Off& o) {
   const uint32_t* q = reinterpret_cast<const uint32_t*>(p + o.al);
-  return __funnelshift_r(ewld32(q), ewld32(q + 1), o.sh);
+  const uint32_t lo = ewld32(q);
+  const uint32_t hi = (o.sh != 0u) ? ewld32(q + 1) : 0u;
+  return __funnelshift_r(lo, hi, o.sh);
 }
 __device__ __forceinline__ uint32_t ld2_at(const uint8_t* p, const Off& o) {  // 16-bit value at an even offset
   return (ewld32(reinterpret_cast<const uint32_t*>(p + o.al)) >> o.sh) & 0xffffu;
+}
+__device__ __forceinline__ uint32_t ld1_at(const uint8_t* p, const Off& o) {  // 8-bit value at any byte offset
+  return static_cast<uint32_t>(__ldg(p + o.al + (o.sh >> 3)));
 }
 __device__ __forceinline__ float sgn_if(float v, uint32_t signs, int j) { return (signs >> j) & 1u ? -v : v; }
 // ggml ksigns_iq2xs[k] = k | (parity(k) << 7) (checked against the table for all 128 entries): no lookup
@@ -571,7 +577,7 @@ template <> struct Dec<T_IQ2_XS> {
     return L;
   }
   static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
-    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.sc = ld4_at(p, L.sc);
+    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.sc = ld1_at(p, L.sc);
   }
   template <class LK = GridGlobal>
   static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s, const LK& lk = LK{}) {
@@ -642,7 +648,7 @@ template <> struct Dec<T_IQ2_S> {
     return L;
   }
   static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
-    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.sg = ld4_at(p, L.sg), r.qh = ld4_at(p, L.qh), r.sc = ld4_at(p, L.sc);
+    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.sg = ld4_at(p, L.sg), r.qh = ld1_at(p, L.qh), r.sc = ld1_at(p, L.sc);
   }
   template <class LK = GridGlobal>
   static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s, const LK& lk = LK{}) {
@@ -682,7 +688,7 @@ template <> struct Dec<T_IQ3_S> {
     return L;
   }
   static __device__ __forceinline__ void load(const uint8_t* p, const Lane& L, Raw& r) {
-    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.qh = ld4_at(p, L.qh), r.sg = ld4_at(p, L.sg), r.sc = ld4_at(p, L.sc);
+    r.d = ld2_at(p, L.d), r.qs = ld4_at(p, L.qs), r.qh = ld1_at(p, L.qh), r.sg = ld4_at(p, L.sg), r.sc = ld1_at(p, L.sc);
   }
   template <class LK = GridGlobal>
   static __device__ __forceinline__ void scales(const Raw& r, const Lane& L, Sc& s, const LK& lk = LK{}) {
@@ -799,19 +805,20 @@ __device__ __forceinline__ void quant8_3limb_sm61(const float4& v0, const float4
     mx = fmaxf(mx, fabsf(xf[k]));
     xsum += xf[k];
   }
-  d0 = mx * (1.f / 127.f);
-  const float inv0 = mx > 0.f ? (127.f / mx) : 0.f;
+  const bool nz = mx >= 1e-30f;
+  d0 = nz ? (mx * (1.f / 127.f)) : 0.f;
+  const float inv0 = nz ? (127.f / mx) : 0.f;
   d1 = d0 * (1.f / 254.f);
-  const float inv1 = d0 > 0.f ? (254.f / d0) : 0.f;
+  const float inv1 = (nz && d0 >= 1e-30f) ? (254.f / d0) : 0.f;
   d2 = d1 * (1.f / 254.f);
-  const float inv2 = d1 > 0.f ? (254.f / d1) : 0.f;
+  const float inv2 = (nz && d1 >= 1e-30f) ? (254.f / d1) : 0.f;
 #pragma unroll
   for (int w = 0; w < 2; ++w) {
     uint32_t pk0 = 0u, pk1 = 0u, pk2 = 0u;
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
       const float x = xf[4 * w + b];
-      const int c0 = __float2int_rn(x * inv0);
+      const int c0 = max(-127, min(127, __float2int_rn(x * inv0)));
       const float r1 = fmaf(-static_cast<float>(c0), d0, x);
       const int c1 = max(-127, min(127, __float2int_rn(r1 * inv1)));
       const float r2 = fmaf(-static_cast<float>(c1), d1, r1);
@@ -1424,7 +1431,19 @@ inline Shape gemv2_shape(int ncols, int total_rows, int T) {
   return s;
 }
 
+inline thread_local int g_gemv2_disable_sm61_dp4a = 0;
+struct ScopedSm61Dp4aDisable {
+  bool active = false;
+  explicit ScopedSm61Dp4aDisable(bool disable) : active(disable) {
+    if (active) ++g_gemv2_disable_sm61_dp4a;
+  }
+  ~ScopedSm61Dp4aDisable() {
+    if (active) --g_gemv2_disable_sm61_dp4a;
+  }
+};
+
 inline int gemv2_sm61_dp4a_flag() {
+  if (g_gemv2_disable_sm61_dp4a > 0) return 0;
   static const int flag = [] {
     const char* s = std::getenv("VX_SM61_DP4A");
     return ((s && *s) ? std::atoi(s) : 1) != 0 ? 1 : 0;

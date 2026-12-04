@@ -140,6 +140,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -208,15 +209,68 @@ std::vector<std::pair<uint64_t, std::string>>& ext_pinned() {
   return v;
 }
 
+int s3_parse_i(const std::string& sv, const char* what = "option") {
+  size_t pos = 0;
+  int v = 0;
+  try {
+    v = std::stoi(sv, &pos);
+  } catch (const std::exception&) {
+    fail("s3: invalid integer '{}' for {}", sv, what);
+  }
+  if (pos != sv.size()) fail("s3: invalid integer '{}' for {}", sv, what);
+  return v;
+}
+
+long long s3_parse_ll(const std::string& sv, const char* what = "option") {
+  size_t pos = 0;
+  long long v = 0;
+  try {
+    v = std::stoll(sv, &pos);
+  } catch (const std::exception&) {
+    fail("s3: invalid integer '{}' for {}", sv, what);
+  }
+  if (pos != sv.size()) fail("s3: invalid integer '{}' for {}", sv, what);
+  return v;
+}
+
+double s3_parse_d(const std::string& sv, const char* what = "option") {
+  size_t pos = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(sv, &pos);
+  } catch (const std::exception&) {
+    fail("s3: invalid number '{}' for {}", sv, what);
+  }
+  if (pos != sv.size() || !std::isfinite(v)) fail("s3: finite number required for {} (got '{}')", what, sv);
+  return v;
+}
+
+float s3_parse_f(const std::string& sv, const char* what = "option") {
+  const double v = s3_parse_d(sv, what);
+  if (std::fabs(v) > static_cast<double>(std::numeric_limits<float>::max()))
+    fail("s3: float overflow for {} (got '{}')", what, sv);
+  return static_cast<float>(v);
+}
+
 std::vector<int> cpu_list(const std::string& s) {
   std::vector<int> out;
   std::stringstream ss(s);
   std::string part;
   while (std::getline(ss, part, ',')) {
+    if (part.empty()) continue;
     const size_t d = part.find('-');
-    if (d == std::string::npos) out.push_back(std::stoi(part));
-    else
-      for (int i = std::stoi(part.substr(0, d)); i <= std::stoi(part.substr(d + 1)); ++i) out.push_back(i);
+    if (d == std::string::npos) {
+      const int id = s3_parse_i(part, "cpu list");
+      if (id < 0 || id >= 65536) fail("s3: CPU id {} out of range in '{}'", id, s);
+      out.push_back(id);
+    } else {
+      if (part.find('-', d + 1) != std::string::npos) fail("s3: invalid CPU range '{}' in '{}'", part, s);
+      const int lo = s3_parse_i(part.substr(0, d), "cpu range");
+      const int hi = s3_parse_i(part.substr(d + 1), "cpu range");
+      if (lo < 0 || hi < lo || hi >= 65536 || (hi - lo) > 4096)
+        fail("s3: invalid CPU range '{}' in '{}'", part, s);
+      for (int i = lo; i <= hi; ++i) out.push_back(i);
+    }
   }
   return out;
 }
@@ -280,7 +334,9 @@ std::vector<int> irq_cpus() {
     std::istringstream hs(head);
     std::string t;
     while (hs >> t)
-      if (t.rfind("CPU", 0) == 0) ids.push_back(std::stoi(t.substr(3)));
+      if (t.rfind("CPU", 0) == 0) {
+        try { ids.push_back(s3_parse_i(t.substr(3), "irq_cpu")); } catch (...) {}
+      }
   }
   std::vector<double> total(ids.size(), 0.0);
   std::vector<double> err(ids.size(), 0.0);
@@ -335,7 +391,7 @@ struct State {
   bool builtin_moe = false;  // test: S1's built-in Moe step over the exported tables while S3 runs its windows
   bool tail_depth_default_r6 = false;  // true iff verified 16 GB MissServer/MissDesktop default-on tail-depth-r6 is active
   int32_t* d_prune = nullptr;  // [n, order, subtree, pruned[64]] + float [lambda, gain[64]]
-  double t0 = 0;
+  std::atomic<double> t0{0.0};
   bool mw_valid = true;
   int device = 0;
   bool plan_deferred = false, plan_sealed = false, materialized = false;
@@ -364,9 +420,11 @@ struct State {
 };
 // Serialized control-thread PP only: one registered state per engine, one outstanding window per engine.
 // These containers/legacy helpers do not implement lane isolation or concurrent MTP/microbatch control.
+std::mutex g_states_mu;
 std::vector<std::pair<const Engine::Impl*, State*>> g_states;
 thread_local State* g_last = nullptr;
 State* state_of(const Engine::Impl& e) {
+  std::lock_guard<std::mutex> lk(g_states_mu);
   for (const auto& [key, state] : g_states)
     if (key == &e) return state;
   return nullptr;
@@ -477,10 +535,10 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     int card_pkg = -1;
     for (const auto& c : ci.cpus)
       if (node >= 0 && c.numa_node == node) { card_pkg = c.package; break; }
-    const int pkg_idx = o.count("pkg_idx") ? std::max(0, std::stoi(o.at("pkg_idx"))) : 0;
-    const int pkg_cnt = o.count("pkg_cnt") ? std::max(1, std::stoi(o.at("pkg_cnt"))) : 1;
-    const int node_idx = o.count("node_idx") ? std::max(0, std::stoi(o.at("node_idx"))) : pkg_idx;
-    const int node_cnt = o.count("node_cnt") ? std::max(1, std::stoi(o.at("node_cnt"))) : pkg_cnt;
+    const int pkg_idx = o.count("pkg_idx") ? std::max(0, s3_parse_i(o.at("pkg_idx"))) : 0;
+    const int pkg_cnt = o.count("pkg_cnt") ? std::max(1, s3_parse_i(o.at("pkg_cnt"))) : 1;
+    const int node_idx = o.count("node_idx") ? std::max(0, s3_parse_i(o.at("node_idx"))) : pkg_idx;
+    const int node_cnt = o.count("node_cnt") ? std::max(1, s3_parse_i(o.at("node_cnt"))) : pkg_cnt;
     std::vector<int> pkg_nodes, other_nodes;
     const char* env_xnuma = std::getenv("VX_S3_CROSS_NUMA");
     const bool allow_cross_numa = (env_xnuma && *env_xnuma && std::atoi(env_xnuma) > 0);
@@ -769,8 +827,8 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   const double raw_quota_cores = platform::cpu_quota_cores();
   if (!o.count("cpus") || get("cpus", "") == "auto") {
     if (raw_quota_cores > 0.0) {
-      const int proc_stages = o.count("proc_stages") ? std::max(1, std::stoi(o.at("proc_stages")))
-                            : (o.count("pkg_cnt") ? std::max(1, std::stoi(o.at("pkg_cnt"))) : 1);
+      const int proc_stages = o.count("proc_stages") ? std::max(1, s3_parse_i(o.at("proc_stages")))
+                            : (o.count("pkg_cnt") ? std::max(1, s3_parse_i(o.at("pkg_cnt"))) : 1);
       const double quota_cores = raw_quota_cores / static_cast<double>(proc_stages);
       const size_t max_w = quota_cores >= 2.0 ? static_cast<size_t>(std::floor(quota_cores - 1.0)) : 0;
       if (s.cpu.p_cpus.size() > max_w) {
@@ -789,7 +847,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   }
   s.cpu.e_take_grade0 = o.count("e_grade0") ? (get("e_grade0", "0") == "1") : use_ecores_opt;
   s.cpu.e_tail_guard = get("e_tail", "1") != "0";
-  s.cpu.e_slow_us = std::stod(get("e_slow_us", "0"));
+  s.cpu.e_slow_us = s3_parse_d(get("e_slow_us", "0"));
+  if (!std::isfinite(s.cpu.e_slow_us) || s.cpu.e_slow_us < 0.0 || s.cpu.e_slow_us > 1e6)
+    fail("VX_S3 e_slow_us={}: finite value in [0, 1e6] us required", s.cpu.e_slow_us);
   const std::string acc = get("acc", "f32");
   s.cpu.accum = acc == "f32" ? offload::cpu::Accum::F32 : acc == "f32d" ? offload::cpu::Accum::F32D : offload::cpu::Accum::F64;
   // cpu_act=q8 (lossy default-on in Default mode for 16 GB class / S5 tier / rule v0 when AVX2 is available; gated via Registry entry moe_cpu_act)
@@ -806,8 +866,10 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.cpu.act_q8 = (get("cpu_act", "f32") == "q8" || (!o.count("cpu_act") && act_q8_opt_in)) && reg_act_q8;
   if (get("cpu_act", "f32") == "q8" && !s.cpu.act_q8) note += "S3: cpu_act=q8 left out (lossy or no AVX2; disabled by mode/registry). ";
   // Software prefetch distance (rows ahead) for int8 down-projection column slices (timing only, bit-identical; default 32)
-  s.cpu.q8_pf_down = std::stoi(get("cpu_pf8", "32"));
-  s.cpu.spin_us = std::stoi(get("spin_us", raw_quota_cores > 0.0 ? "0" : "2000"));  // idle spin before naps (between windows)
+  s.cpu.q8_pf_down = s3_parse_i(get("cpu_pf8", "32"));
+  if (s.cpu.q8_pf_down < 0 || s.cpu.q8_pf_down > 4096)
+    fail("VX_S3 cpu_pf8={}: integer in [0, 4096] required", s.cpu.q8_pf_down);
+  s.cpu.spin_us = s3_parse_i(get("spin_us", raw_quota_cores > 0.0 ? "0" : "2000"));  // idle spin before naps (between windows)
   // Keep workers spinning without sleeping while a stage window is open: opt-in on Linux, default on Windows (15.6 ms timer quantum)
 #if defined(_WIN32)
   s.cpu.spin_window = get("spin_window", raw_quota_cores > 0.0 ? "0" : "1") == "1";
@@ -823,15 +885,22 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
      // second engine in the same process (bench --arms) does not keep the first one's value
     int pg = 0, pd = 32;
     if (o.count("cpu_pf") && std::sscanf(o.at("cpu_pf").c_str(), "%d,%d", &pg, &pd) != 2) fail("VX_S3 cpu_pf={}: want G,D", o.at("cpu_pf"));
+    if (pg < 0 || pg > 4096 || pd < 0 || pd > 4096) fail("VX_S3 cpu_pf={},{}: values in [0, 4096] required", pg, pd);
     offload::cpu::set_prefetch(pg, pd);
   }
-  s.cpu.delay_max_us = std::stod(get("delay_us", "0"));
-  s.cpu.delay_prob = std::stod(get("delay_prob", "0.3"));
-  s.cpu.seed = static_cast<uint64_t>(std::stoll(get("seed", "1")));
+  s.cpu.delay_max_us = s3_parse_d(get("delay_us", "0"));
+  if (!std::isfinite(s.cpu.delay_max_us) || s.cpu.delay_max_us < 0.0 || s.cpu.delay_max_us > 1e6)
+    fail("VX_S3 delay_us={}: finite value in [0, 1e6] us required", s.cpu.delay_max_us);
+  s.cpu.delay_prob = s3_parse_d(get("delay_prob", "0.3"));
+  if (!std::isfinite(s.cpu.delay_prob) || s.cpu.delay_prob < 0.0 || s.cpu.delay_prob > 1.0)
+    fail("VX_S3 delay_prob={}: finite value in [0, 1] required", s.cpu.delay_prob);
+  s.cpu.seed = static_cast<uint64_t>(s3_parse_ll(get("seed", "1")));
   const std::string f = get("force", "none");
   s.force = f == "gpu" ? offload::PathForce::Gpu : f == "cpu" ? offload::PathForce::Cpu : f == "fallback" ? offload::PathForce::Fallback
           : f == "mix" ? offload::PathForce::Mix : offload::PathForce::None;
-  s.force_take_prob = std::stod(get("take", "0"));
+  s.force_take_prob = s3_parse_d(get("take", "0"));
+  if (!std::isfinite(s.force_take_prob) || s.force_take_prob < 0.0 || s.force_take_prob > 1.0)
+    fail("VX_S3 take={}: finite value in [0, 1] required", s.force_take_prob);
   s.count_sums = get("count", "0") == "1";
   s.in_place = get("inplace", "0") == "1";
   s.diag = get("diag", "0") == "1";
@@ -840,7 +909,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // Kernel fusion bitmask `a6`: bit 1 = fused route + plan, bit 2 = fused join + fallback + assemble, bit 4 = fused window
   // begin, bit 8 = two-barrier top-k inside fused route + plan, bit 16 = lean route + plan kernel for speculative Tree
   // windows, bit 32 = batched host-mapped PCIe copies (timing only, bit-identical; 0 = unfused).
-  s.a6 = std::stoi(get("a6", "7"));  // bits 1|2|4 enabled by default; bit 8/16/32 opt-in
+  s.a6 = s3_parse_i(get("a6", "7"));  // bits 1|2|4 enabled by default; bit 8/16/32 opt-in
   if (o.count("band_order")) {
     if (o.at("band_order") == "1") s.a6 |= 64;
     else if (o.at("band_order") == "0") s.a6 &= ~64;
@@ -853,31 +922,35 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.sched_log = get("sched_log", "");  // scheduler audit records (diagnostic, binary; timing only)
   s.g2_async = get("g2_async", "1") == "1";  // default on; disabled below when an S5 SSD tier is active
   s.g2_yield = get("g2_yield", "0") == "1";   // yield async refill link copies to active demand pulls (timing only)
-  s.g2_yield_us = std::stod(get("g2_yield_us", "300"));
+  s.g2_yield_us = s3_parse_d(get("g2_yield_us", "300"));
+  if (!std::isfinite(s.g2_yield_us) || s.g2_yield_us < 0.0 || s.g2_yield_us > 1e6)
+    fail("VX_S3 g2_yield_us={}: finite value in [0, 1e6] us required", s.g2_yield_us);
   s.g2_dma = get("g2_dma", "0") == "1";  // gap work: the cross-window refill by the copy engine (timing only)
   s.defer_after = get("defer_after", "0") == "1";  // after_sync's market/scheduler rest under the next pass 0 (timing only)
-  s.pre_launch = std::stoi(get("pre_launch", "0"));  // gap work: the next before_launch on a helper thread (1) or at once (2); needs defer_after
+  s.pre_launch = s3_parse_i(get("pre_launch", "0"));  // gap work: the next before_launch on a helper thread (1) or at once (2); needs defer_after
   s.host_ts = get("host_ts", "0") == "1";          // gap work: report before_launch / after_sync parts at exit
   s.pull_async = get("pull_async", "1") == "1";      // overlap PCIe demand pulls with VRAM-hit expert kernels on a side stream
   s.shared_async = get("shared_async", "1") == "1";  // run shared-expert gate/up + SiLU concurrently on a side stream
   // Fork point for shared_async: 0 = MoE step start, 1 = after router GEMV, 2 = after route + plan
-  s.shared_at = std::stoi(get("shared_at", "0"));
+  s.shared_at = s3_parse_i(get("shared_at", "0"));
   if (s.shared_at < 0 || s.shared_at > 2)
     fail("VX_S3 shared_at={}: 0 the MoE step start, 1 after the router GEMV, 2 after the route + plan", s.shared_at);
   // Preserve the explicit override. Otherwise use the caller's one deferred
   // reservation, resolved before either S1 or S3 performs expert placement.
   if (o.count("reserve_gb")) {
-    s.vram_reserve_gb = std::stod(get("reserve_gb", "0"));
+    s.vram_reserve_gb = s3_parse_d(get("reserve_gb", "0"));
+    if (!std::isfinite(s.vram_reserve_gb) || s.vram_reserve_gb < 0.0 || s.vram_reserve_gb > 1e6)
+      fail("VX_S3 reserve_gb={}: finite value in [0, 1e6] GB required", s.vram_reserve_gb);
   } else {
     s.vram_reserve_gb = static_cast<double>(e.prefill_reserve_bytes) / 1e9;
     note += std::format("S4 caller workspace {} bytes reserved before S3 placement. ", e.prefill_reserve_bytes);
   }
-  s.vram_reserve_extra_mb = std::stod(get("reserve_extra_mb", "256"));
+  s.vram_reserve_extra_mb = s3_parse_d(get("reserve_extra_mb", "256"));
   if (!std::isfinite(s.vram_reserve_extra_mb) || s.vram_reserve_extra_mb < 0 || s.vram_reserve_extra_mb > 16384)
     fail("VX_S3 reserve_extra_mb={}: 0 .. 16384 (MB kept free beside a deferred reserve)", s.vram_reserve_extra_mb);
   if (s.vram_reserve_gb > 0 && s.vram_reserve_extra_mb > 0)
     note += std::format("+ {:.0f} MB kept free for what is allocated after placement (s3:reserve_extra_mb). ", s.vram_reserve_extra_mb);
-  s.grow_margin_mb = std::stod(get("grow", "-1"));  // Post-capture VRAM pool expansion margin in MB (s3:grow): expands dynamic VRAM expert slots into remaining free HBM after CUDA Graph capture (-1 = off)
+  s.grow_margin_mb = s3_parse_d(get("grow", "-1"));  // Post-capture VRAM pool expansion margin in MB (s3:grow): expands dynamic VRAM expert slots into remaining free HBM after CUDA Graph capture (-1 = off)
   if (!std::isfinite(s.grow_margin_mb) || (s.grow_margin_mb != -1 && (s.grow_margin_mb < 0 || s.grow_margin_mb > 4096)))
     fail("VX_S3 grow={}: -1 (off) or 0 .. 4096 (MB kept free beside the deferred reserve once graphs are captured)", s.grow_margin_mb);
   if ((!e.first_stage || !e.last_stage) && s.grow_margin_mb >= 0 && s.grow_margin_mb < 32)
@@ -886,7 +959,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     note += std::format("Grow after capture: VRAM beyond the deferred reserve + {:.0f} MB becomes empty dynamic slots (s3:grow). ", s.grow_margin_mb);
   // Q2 cold-expert skip (lossy opt-in): q2=8|7;q2_mask=FILE
   const bool q2_live_req = get("q2_live", "0") == "1";
-  s.q2_rank = std::stoi(get("q2", q2_live_req ? "7" : "-1"));  // off by default, or rank 7 when q2_live=1
+  s.q2_rank = s3_parse_i(get("q2", q2_live_req ? "7" : "-1"));  // off by default, or rank 7 when q2_live=1
   s.q2_mask = get("q2_mask", "");
   // q2_diag=1 enables baseline calibration diagnostics on the Q2 skip path (same mask, provenance checks, and
   // s3_q2_skip_r7 registry entry as --opt-in q2-skip-r7; default mode only).
@@ -905,7 +978,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     fail("VX_S3 q2={}: rank 8 (--opt-in q2-skip-r8) or rank 7 (--opt-in q2-skip-r7)", s.q2_rank);
   // Tail skip (lossy, default-on in default mode as window mode, rank 8, any tier). Exact
   // mode leaves it out (registry), the reproducible mode leaves the window form out (below); tail_skip=-1 turns it off
-  s.tail_rank = std::stoi(get("tail_skip", "8"));
+  s.tail_rank = s3_parse_i(get("tail_skip", "8"));
   if (s.tail_rank == 0 || s.tail_rank > 9) fail("VX_S3 tail_skip={}: expected rank 1..9 (-1 = off)", s.tail_rank);
   const std::string tw = get("tail_where", "any");
   s.tail_where = tw == "any" ? 0 : tw == "ram" ? 1 : tw == "ssd" ? 2 : -1;
@@ -915,28 +988,36 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   s.tail_mode = tm == "static" ? 0 : tm == "request" ? 1 : tm == "window" ? 2 : -1;
   if (s.tail_mode < 0) fail("VX_S3 tail_mode={}: static | request | window", tm);
   // Tail-defer (lossy opt-in): tail_defer=1;defer=D - compute tail-skipped cells and inject them D layers later
-  if (get("tail_defer", "0") == "1") s.tail_defer = std::stoi(get("defer", "1"));
+  if (get("tail_defer", "0") == "1") s.tail_defer = s3_parse_i(get("defer", "1"));
   if (s.tail_defer && (s.tail_defer < 1 || s.tail_defer > 4)) fail("VX_S3 defer={}: 1..4 layers", s.tail_defer);
   // defer_cpu=1 dispatches deferred tail-only non-VRAM experts to the background CPU queue (zero link bytes; implies defer_fetch=0),
   // capped at defer_cpu_max=N concurrent workers (0 = half the lane); defer_inj=src|dst selects source-layer injection
   // weights (default) vs. target-layer combine.
   s.defer_cpu = get("defer_cpu", "0") == "1";
   s.defer_fetch = get("defer_fetch", s.defer_cpu ? "0" : "1") == "1";
-  s.defer_cpu_max = std::stoi(get("defer_cpu_max", "0"));
+  s.defer_cpu_max = s3_parse_i(get("defer_cpu_max", "0"));
   if (get("defer_inj", "src") != "src" && get("defer_inj", "src") != "dst") fail("VX_S3 defer_inj={}: src | dst", get("defer_inj", "src"));
   s.defer_inj_src = get("defer_inj", "src") == "src";
   // defer_skip=S keeps tail-only experts with minimum rank >= S skipped while deferring ranks < S
-  s.defer_skip = std::stoi(get("defer_skip", "0"));
+  s.defer_skip = s3_parse_i(get("defer_skip", "0"));
   // Late join (lossy, default off): late=1;late_us=U;late_rank=R carries late CPU items into the next layer
   s.late_join = get("late", "0") == "1";
-  s.late_us = std::stod(get("late_us", "0"));
-  s.late_rank = std::stoi(get("late_rank", "0"));
-  s.defer_slots = std::stoi(get("defer_slots", "8"));
-  s.defer_yield_us = std::stod(get("defer_yield_us", "2000"));
+  s.late_us = s3_parse_d(get("late_us", "0"));
+  if (!std::isfinite(s.late_us) || s.late_us < 0.0 || s.late_us > 1e6)
+    fail("VX_S3 late_us={}: finite value in [0, 1e6] us required", s.late_us);
+  s.late_rank = s3_parse_i(get("late_rank", "0"));
+  s.defer_slots = s3_parse_i(get("defer_slots", "8"));
+  s.defer_yield_us = s3_parse_d(get("defer_yield_us", "2000"));
+  if (!std::isfinite(s.defer_yield_us) || s.defer_yield_us < 0.0 || s.defer_yield_us > 1e6)
+    fail("VX_S3 defer_yield_us={}: finite value in [0, 1e6] us required", s.defer_yield_us);
   // Additional lossy pruning / sparsity options (opt-in via --opt-in p1-cache-route / p2-down-sparse / p3-layer-topk)
-  s.p1_rank = std::stoi(get("p1", "-1"));      // p1=R: from rank R (e.g. 7)
-  s.p1_delta = std::stof(get("p1_delta", "0.5"));
-  s.p2_thr = std::stof(get("p2", "0"));        // p2=THR: |h| threshold of a 32-neuron group
+  s.p1_rank = s3_parse_i(get("p1", "-1"));      // p1=R: from rank R (e.g. 7)
+  s.p1_delta = s3_parse_f(get("p1_delta", "0.5"));
+  if (!std::isfinite(s.p1_delta) || s.p1_delta < 0.f || s.p1_delta > 1e6f)
+    fail("VX_S3 p1_delta={}: finite value in [0, 1e6] required", s.p1_delta);
+  s.p2_thr = s3_parse_f(get("p2", "0"));        // p2=THR: |h| threshold of a 32-neuron group
+  if (!std::isfinite(s.p2_thr) || s.p2_thr < 0.f || s.p2_thr > 1e6f)
+    fail("VX_S3 p2={}: finite value in [0, 1e6] required", s.p2_thr);
   if (o.count("topk") || o.count("layer_topk")) {
     const std::string lt_val = o.count("topk") ? get("topk", "") : get("layer_topk", "");
     const int total_L = e.n_model_layers > 0 ? e.n_model_layers : static_cast<int>(e.L.size());
@@ -984,16 +1065,20 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
       (e.cfg.sel.mode != kern::Mode::Default || s.reproducible || !act_q8_opt_in)) {
     fail("s3: VX_CPU_Q8_B32 requires Default mode (non-reproducible) and --opt-in cpu-act-q8");
   }
-  s.tail_vram = std::stoi(get("tail_vram", std::getenv("VX_TAIL_VRAM") ? std::getenv("VX_TAIL_VRAM") : "0"));
-  const std::string td_str = get("tail_depth", std::getenv("VX_TAIL_DEPTH") ? std::getenv("VX_TAIL_DEPTH") : "-1");
-  s.tail_depth = std::stoi(td_str);
-  if (s.tail_depth == 0 && !o.count("tail_depth") && (!std::getenv("VX_TAIL_DEPTH") || std::string(std::getenv("VX_TAIL_DEPTH")) == "0"))
+  auto env_or = [](const char* name, const char* def) -> const char* {
+    const char* v = std::getenv(name);
+    return (v && *v) ? v : def;
+  };
+  s.tail_vram = s3_parse_i(get("tail_vram", env_or("VX_TAIL_VRAM", "0")));
+  const std::string td_str = get("tail_depth", env_or("VX_TAIL_DEPTH", "-1"));
+  s.tail_depth = s3_parse_i(td_str);
+  if (s.tail_depth == 0 && !o.count("tail_depth") && (!std::getenv("VX_TAIL_DEPTH") || !*std::getenv("VX_TAIL_DEPTH") || std::string(std::getenv("VX_TAIL_DEPTH")) == "0"))
     s.tail_depth = -1;
-  s.tail_depth_rank = std::stoi(get("tail_depth_rank", "5"));
-  s.tail_depth_vram_rank = std::stoi(get("tail_depth_vram_rank", std::getenv("VX_TAIL_DEPTH_VRAM_RANK") ? std::getenv("VX_TAIL_DEPTH_VRAM_RANK") : "-1"));
+  s.tail_depth_rank = s3_parse_i(get("tail_depth_rank", "5"));
+  s.tail_depth_vram_rank = s3_parse_i(get("tail_depth_vram_rank", env_or("VX_TAIL_DEPTH_VRAM_RANK", "-1")));
   if (s.tail_depth_vram_rank > 0 && s.tail_depth < 0) s.tail_depth = 1;
-  s.union_cap = std::stoi(get("union_cap", "-1"));
-  s.mass_k = std::stof(get("mass_k", "0"));
+  s.union_cap = s3_parse_i(get("union_cap", "-1"));
+  s.mass_k = s3_parse_f(get("mass_k", "0"));
   if (s.tail_depth < -1 || (s.tail_depth >= 0 && (s.tail_depth_rank < 1 || s.tail_depth_rank > e.D.n_used)))
     fail("VX_S3 tail_depth/tail_depth_rank: depth >= 0 (-1 off), rank 1..{}", e.D.n_used);
   if (s.union_cap < -1 || s.union_cap > e.D.n_expert)
@@ -1009,11 +1094,11 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   const bool nc_explicit = o.count("cpu_nc") || o.count("nc");
   const char* env_nc = std::getenv("VX_CPU_NC");
   const bool has_env_nc = !nc_explicit && env_nc && *env_nc;
-  s.cpu_nc = nc_str == "auto" ? -1 : (nc_str == "micro" ? -2 : std::stoi(nc_str));
+  s.cpu_nc = nc_str == "auto" ? -1 : (nc_str == "micro" ? -2 : s3_parse_i(nc_str));
   if (e.cfg.sel.mode == kern::Mode::Exact) s.cpu_nc = 0;
   else if (has_env_nc && !s.reproducible) {
     const std::string enc(env_nc);
-    s.cpu_nc = enc == "auto" ? -1 : (enc == "micro" ? -2 : std::stoi(enc));
+    s.cpu_nc = enc == "auto" ? -1 : (enc == "micro" ? -2 : s3_parse_i(enc));
   } else if (!nc_explicit && s.cpu_nc == 0 && !s.reproducible) {
     const char* env_mc = std::getenv("VX_CPU_MICRO_CHUNK");
     const size_t nw = s.cpu.p_cpus.size() + (s.cpu.e_take_grade0 ? s.cpu.e_cpus.size() : 0);
@@ -1023,7 +1108,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     else if (nw == 5) s.cpu_nc = 5;
     else if (nw == 7 || (nw >= 11 && nw <= 16)) s.cpu_nc = -1;
   }
-  if (o.count("load_threads")) s.load_threads = std::max(0, std::stoi(o.at("load_threads")));
+  if (o.count("load_threads")) s.load_threads = std::max(0, s3_parse_i(o.at("load_threads")));
   s.host_pin = get("host_pin", "auto") != "0";  // keep host window control thread off CPU lane worker cores
   // pool_node=card (the card's NUMA node) | N | off (default: first touch by the workers + the process policy)
   const char* env_xnuma_pool = std::getenv("VX_S3_CROSS_NUMA");
@@ -1031,7 +1116,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
       o.count("cross_node") ? (get("cross_node", "0") != "0")
                             : (env_xnuma_pool && *env_xnuma_pool && std::atoi(env_xnuma_pool) > 0);
   if (o.count("pool_node") && o.at("pool_node") != "off") {
-    s.pool_node = o.at("pool_node") == "card" ? std::max(-2, card_numa_node(e.cfg.device)) : std::stoi(o.at("pool_node"));
+    s.pool_node = o.at("pool_node") == "card" ? std::max(-2, card_numa_node(e.cfg.device)) : s3_parse_i(o.at("pool_node"));
   } else if (!o.count("pool_node") && !allow_xnuma_pool) {
     const int cnode = card_numa_node(e.cfg.device);
     const bool worker_on_cnode = cnode >= 0 && std::any_of(s.cpu.p_cpus.begin(), s.cpu.p_cpus.end(),
@@ -1040,8 +1125,12 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   }
   if (s.pool_node >= 64) fail("VX_S3 pool_node={}: a NUMA node below 64", s.pool_node);
   if (s.cpu_nc < -2 || s.cpu_nc > offload::kMaxChunks) fail("VX_S3 cpu_nc={}: 0, auto (-1), micro (-2) or 1..{}", nc_str, offload::kMaxChunks);
-  s.ram_budget_gb = std::stod(get("ram_gb", e.cfg.expert_ram_gb >= 0 ? std::to_string(e.cfg.expert_ram_gb) : std::string("-1")));
-  s.vram_budget_gb = std::stod(get("vram_gb", e.cfg.expert_vram_gb >= 0 ? std::to_string(e.cfg.expert_vram_gb) : std::string("-1")));
+  s.ram_budget_gb = s3_parse_d(get("ram_gb", e.cfg.expert_ram_gb >= 0 ? std::to_string(e.cfg.expert_ram_gb) : std::string("-1")));
+  if (!std::isfinite(s.ram_budget_gb) || s.ram_budget_gb > 1e6)
+    fail("VX_S3 ram_gb={}: finite value <= 1e6 GB required", s.ram_budget_gb);
+  s.vram_budget_gb = s3_parse_d(get("vram_gb", e.cfg.expert_vram_gb >= 0 ? std::to_string(e.cfg.expert_vram_gb) : std::string("-1")));
+  if (!std::isfinite(s.vram_budget_gb) || s.vram_budget_gb > 1e6)
+    fail("VX_S3 vram_gb={}: finite value <= 1e6 GB required", s.vram_budget_gb);
   {
     int uma_mode = -1;
     if (const char* env_uma = std::getenv("VX_UMA_ZEROCOPY"); env_uma && *env_uma) {
@@ -1050,7 +1139,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     }
     if (o.count("uma_zerocopy")) {
       const std::string uv = o.at("uma_zerocopy");
-      uma_mode = (uv == "auto") ? -1 : std::stoi(uv);
+      uma_mode = (uv == "auto") ? -1 : s3_parse_i(uv);
     }
     bool dev_integrated = e.cfg.card_integrated;
     if (!dev_integrated) {
@@ -1067,7 +1156,7 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (o.count("static_excl")) {
     const std::string se = o.at("static_excl");
     if (se != "auto" && se != "0" && se != "1") fail("VX_S3 static_excl={}: auto, 0 or 1", se);
-    s.static_excl = (se == "auto") ? -1 : std::stoi(se);
+    s.static_excl = (se == "auto") ? -1 : s3_parse_i(se);
   }
   {
     size_t phys_fb = 0, phys_tb = 0;
@@ -1096,7 +1185,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     const std::string tier_opt = get("tier", "auto");
     const uint64_t vram_cap = tier_opt != "1" ? tier::static_vram_cap_for_s3(e, s) : 0;
     const double avail_gb = static_cast<double>(rp.avail) / 1e9;
-    const double margin_gb = o.count("ram_margin_gb") ? std::stod(o.at("ram_margin_gb")) : platform::ram_margin_gb(avail_gb);
+    const double margin_gb = o.count("ram_margin_gb") ? s3_parse_d(o.at("ram_margin_gb")) : platform::ram_margin_gb(avail_gb);
+    if (!std::isfinite(margin_gb) || margin_gb < 0.0 || margin_gb > 1e6)
+      fail("VX_S3 ram_margin_gb={}: finite value in [0, 1e6] GB required", margin_gb);
     double usable_gb = avail_gb - margin_gb;
 #if defined(_WIN32)
     const double want_win_gb = s.ram_budget_gb >= 0 ? s.ram_budget_gb : static_cast<double>(total) / 1e9;
@@ -1164,20 +1255,22 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
     const std::string wl = get("ws_lend", (e.cfg.prefill_allowed && s7_opt_env()) ? "1" : "0");
     if (wl != "0" && wl != "1") fail("VX_S3 ws_lend={}: 0 or 1", wl);
     s.ws_lend = wl == "1";
-    s.ws_fill_gb = std::stod(get("ws_fill_gb", "-1"));
+    s.ws_fill_gb = s3_parse_d(get("ws_fill_gb", "-1"));
+    if (!std::isfinite(s.ws_fill_gb) || (s.ws_fill_gb < 0.0 && s.ws_fill_gb != -1.0) || s.ws_fill_gb > 1e6)
+      fail("VX_S3 ws_fill_gb={}: -1 (auto) or finite value in [0, 1e6] GB required", s.ws_fill_gb);
     if (s.ws_lend && (s.reproducible || e.cfg.sel.mode != kern::Mode::Default)) {
       s.ws_lend = false;
       note += "S3: ws_lend left out (default mode only: it changes the residency the reproducible / exact paths depend on). ";
     }
-    s.excl = x == "auto" ? -1 : std::stoi(x);
-    s.excl_zone = std::stod(get("excl_zone", "2.0"));
-    s.excl_seed = std::stod(get("excl_seed", "0.05"));
-    s.excl_wb = std::stoi(get("excl_wb", "192"));
+    s.excl = x == "auto" ? -1 : s3_parse_i(x);
+    s.excl_zone = s3_parse_d(get("excl_zone", "2.0"));
+    s.excl_seed = s3_parse_d(get("excl_seed", "0.05"));
+    s.excl_wb = s3_parse_i(get("excl_wb", "192"));
     if (!(s.excl_zone > 0 && s.excl_zone <= 64) || !(s.excl_seed >= 0 && s.excl_seed <= 1) || s.excl_wb < 0 || s.excl_wb > 4096)
       fail("VX_S3 excl_zone={} (0..64], excl_seed={} [0,1], excl_wb={} [0,4096]", s.excl_zone, s.excl_seed, s.excl_wb);
-    s.ssd_pf = std::stoi(get("ssd_pf", "0"));
-    s.ssd_pf_d = std::stoi(get("ssd_pf_d", "1"));
-    s.ssd_pf_top = std::stoi(get("ssd_pf_top", "12"));
+    s.ssd_pf = s3_parse_i(get("ssd_pf", "0"));
+    s.ssd_pf_d = s3_parse_i(get("ssd_pf_d", "1"));
+    s.ssd_pf_top = s3_parse_i(get("ssd_pf_top", "12"));
     const std::string pp = get("ssd_pf_pred", "plain");
     if (pp != "plain" && pp != "meangate") fail("VX_S3 ssd_pf_pred={}: plain or meangate", pp);
     s.ssd_pf_plain = pp == "plain";
@@ -1245,7 +1338,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (s.pf_slots) {
     const char* s_pt = std::getenv("VX_PF_SLOTS_TRANSIENT");
     const char* s_ps = std::getenv("VX_PF_SLOTS");
-    const double thr_ap = pfs == "auto" ? std::stod(get("pf_auto_gbps", "4.0")) : 0.0;
+    const double thr_ap = pfs == "auto" ? s3_parse_d(get("pf_auto_gbps", "4.0")) : 0.0;
+    if (!std::isfinite(thr_ap) || thr_ap < 0.0 || thr_ap > 1e6)
+      fail("VX_S3 pf_auto_gbps={}: finite value in [0, 1e6] GB/s required", thr_ap);
     if (pfs_num >= 2 ||
         (pfs == "auto" && gpu::link_below_hyst(e.cfg.device, e.link_gbs, thr_ap, e.cfg.cached_h2d_gbs,
                                                e.cfg.card.pcie_gen, e.cfg.card.pcie_width)) ||
@@ -1261,7 +1356,9 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // saved link stalls exceed predictor overhead and host DRAM contention; on wider links (x8/x16) it disables the
   // predictor completely based on the load-time H2D bandwidth measurement (zero kernels, rings, or weight loads).
   if (pfs == "auto") {
-    const double thr = std::stod(get("pf_auto_gbps", "4.0"));
+    const double thr = s3_parse_d(get("pf_auto_gbps", "4.0"));
+    if (!std::isfinite(thr) || thr < 0.0 || thr > 1e6)
+      fail("VX_S3 pf_auto_gbps={}: finite value in [0, 1e6] GB/s required", thr);
     if (gpu::link_below_hyst(e.cfg.device, e.link_gbs, thr, e.cfg.cached_h2d_gbs,
                              e.cfg.card.pcie_gen, e.cfg.card.pcie_width)) {
       note += std::format("S3 pf_slots=auto: on (link {:.2f} GB/s <= {:.1f}). ", e.link_gbs, thr);
@@ -1282,9 +1379,11 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   // uses marginal window-model prices for single-request execution); g2_budget=tail|idle selects tail vs. idle refill budgeting.
   s.sched.price_mode = get("price", "util") == "util" ? 0 : 1;
   s.sched.g2_budget_mode = get("g2_budget", "tail") == "tail" ? 0 : 1;
-  s.sched.g2_hyst = std::stod(get("g2_hyst", "1.25"));
+  s.sched.g2_hyst = s3_parse_d(get("g2_hyst", "1.25"));
+  if (!std::isfinite(s.sched.g2_hyst) || s.sched.g2_hyst < 0.0 || s.sched.g2_hyst > 1e6)
+    fail("VX_S3 g2_hyst={}: finite value in [0, 1e6] required", s.sched.g2_hyst);
   s.sched.split_model = get("split_model", "0") == "1";  // R-bucketed affine PCIe link + GPU overlap split model
-  s.sched.pf_max = pfs_num >= 2 && !o.count("pf") ? pfs_num : std::stoi(get("pf", "4"));
+  s.sched.pf_max = pfs_num >= 2 && !o.count("pf") ? pfs_num : s3_parse_i(get("pf", "4"));
   // Reserve victim slots for prefetches only when a predictor is active (unless pf_victims=1 is set explicitly),
   // avoiding unnecessary victim evictions per layer when pred=off.
   s.sched.pf_on = s.sched.pf_max > 0 && (s.pred != offload::PredMode::Off || get("pf_victims", "1") == "1");
@@ -1293,11 +1392,22 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
   if (s.pred != offload::PredMode::Off && s.sched.pf_max > 0 && !s.pf_slots && get("pf_legacy", "0") != "1")
     fail("VX_S3 pred={} with pf={} needs pf_slots=1 (pred_side=1); the victim-slot prefetch pulls a copying expert twice "
          "- pf_legacy=1 keeps it for comparisons", pm, s.sched.pf_max);
-  s.sched.g2_max = std::stoi(get("g2", "8"));
-  s.sched.ram_Bpus = std::stod(get("ram_gbs", "0")) * 1e3;
-  s.sched.join_slack = std::stod(get("join_slack", "2.0"));
-  s.sched.join_floor_us = std::stod(get("join_floor_us", "50"));
-  s.sched.land_credit_us = std::stod(get("land_credit", "100"));
+  s.sched.g2_max = s3_parse_i(get("g2", "8"));
+  if (s.sched.g2_max < 0 || s.sched.g2_max > (1 << 20))
+    fail("VX_S3 g2={}: integer in [0, {}] required", s.sched.g2_max, 1 << 20);
+  const double ram_gbs = s3_parse_d(get("ram_gbs", "0"));
+  if (!std::isfinite(ram_gbs) || ram_gbs < 0.0 || ram_gbs > 1e6)
+    fail("VX_S3 ram_gbs={}: finite value in [0, 1e6] GB/s required", ram_gbs);
+  s.sched.ram_Bpus = ram_gbs * 1e3;
+  s.sched.join_slack = s3_parse_d(get("join_slack", "2.0"));
+  if (!std::isfinite(s.sched.join_slack) || s.sched.join_slack < 0.0 || s.sched.join_slack > 1e3)
+    fail("VX_S3 join_slack={}: finite value in [0, 1e3] required", s.sched.join_slack);
+  s.sched.join_floor_us = s3_parse_d(get("join_floor_us", "50"));
+  if (!std::isfinite(s.sched.join_floor_us) || s.sched.join_floor_us < 0.0 || s.sched.join_floor_us > 1e6)
+    fail("VX_S3 join_floor_us={}: finite value in [0, 1e6] us required", s.sched.join_floor_us);
+  s.sched.land_credit_us = s3_parse_d(get("land_credit", "100"));
+  if (!std::isfinite(s.sched.land_credit_us) || s.sched.land_credit_us < 0.0 || s.sched.land_credit_us > 1e6)
+    fail("VX_S3 land_credit={}: finite value in [0, 1e6] us required", s.sched.land_credit_us);
   // Affine CPU chunk latency model T_cpu = L0 + rounds * c1 (replaces fixed per-row chunk estimate; affects CPU/link
   // miss split only, lossless). Coefficients can be supplied via tcpu_l0=US, tcpu_c1=US, or tcpu_table=PATH, and
   // otherwise default to online runtime measurement.
@@ -1314,24 +1424,47 @@ offload::StageConfig config(Engine::Impl& e, const std::map<std::string, std::st
       else fail("VX_S3 tcpu_table={}: unknown key {}", o.at("tcpu_table"), k);
     }
   }
-  if (o.count("tcpu_l0")) s.sched.tcpu_l0_us = std::stod(o.at("tcpu_l0"));
-  if (o.count("tcpu_c1")) s.sched.tcpu_c1_us = std::stod(o.at("tcpu_c1"));
+  if (o.count("tcpu_l0")) s.sched.tcpu_l0_us = s3_parse_d(o.at("tcpu_l0"));
+  if (o.count("tcpu_c1")) s.sched.tcpu_c1_us = s3_parse_d(o.at("tcpu_c1"));
+  if (!std::isfinite(s.sched.tcpu_l0_us) || (s.sched.tcpu_l0_us < 0.0 && s.sched.tcpu_l0_us != -1.0) || s.sched.tcpu_l0_us > 1e6)
+    fail("VX_S3 tcpu_l0={}: -1 (auto) or finite value in [0, 1e6] us required", s.sched.tcpu_l0_us);
+  if (!std::isfinite(s.sched.tcpu_c1_us) || (s.sched.tcpu_c1_us < 0.0 && s.sched.tcpu_c1_us != -1.0) || s.sched.tcpu_c1_us > 1e6)
+    fail("VX_S3 tcpu_c1={}: -1 (auto) or finite value in [0, 1e6] us required", s.sched.tcpu_c1_us);
   // Tiered landing credit by VRAM capacity: GPUs with >= 24 GB use land_big (default 150 us), smaller GPUs use land_credit
   s.sched.land_table = get("land_table", "1") == "1";
-  s.sched.land_credit_big_us = std::stod(get("land_big", "150"));
-  s.land_rec = std::stoi(get("land_rec", std::getenv("VX_LAND_REC") ? std::getenv("VX_LAND_REC") : "0"));
-  s.land_rec_p = std::stod(get("land_rec_p", "0.25"));
-  s.prior_floor = std::stod(get("prior_floor", std::getenv("VX_PRIOR_FLOOR") ? std::getenv("VX_PRIOR_FLOOR") : "0"));
-  s.no_demand_land = get("demand_land", std::getenv("VX_DEMAND_LAND") ? std::getenv("VX_DEMAND_LAND") : "1") == "0";
-  s.cpu.sim_ram_gbs = std::stod(get("sim_ram_gbs", "0"));
+  s.sched.land_credit_big_us = s3_parse_d(get("land_big", "150"));
+  if (!std::isfinite(s.sched.land_credit_big_us) || s.sched.land_credit_big_us < 0.0 || s.sched.land_credit_big_us > 1e6)
+    fail("VX_S3 land_big={}: finite value in [0, 1e6] us required", s.sched.land_credit_big_us);
+  s.land_rec = s3_parse_i(get("land_rec", env_or("VX_LAND_REC", "0")));
+  s.land_rec_p = s3_parse_d(get("land_rec_p", "0.25"));
+  if (!std::isfinite(s.land_rec_p) || s.land_rec_p < 0.0 || s.land_rec_p > 1e6)
+    fail("VX_S3 land_rec_p={}: finite value in [0, 1e6] required", s.land_rec_p);
+  s.prior_floor = s3_parse_d(get("prior_floor", env_or("VX_PRIOR_FLOOR", "0")));
+  if (!std::isfinite(s.prior_floor) || s.prior_floor < 0.0 || s.prior_floor > 1e6)
+    fail("VX_S3 prior_floor={}: finite value in [0, 1e6] required", s.prior_floor);
+  s.no_demand_land = get("demand_land", env_or("VX_DEMAND_LAND", "1")) == "0";
+  s.cpu.sim_ram_gbs = s3_parse_d(get("sim_ram_gbs", "0"));
+  if (!std::isfinite(s.cpu.sim_ram_gbs) || (s.cpu.sim_ram_gbs != 0.0 && (s.cpu.sim_ram_gbs < 0.01 || s.cpu.sim_ram_gbs > 1e6)))
+    fail("VX_S3 sim_ram_gbs={}: 0 (off) or finite value in [0.01, 1e6] GB/s required", s.cpu.sim_ram_gbs);
   if (s.cpu.sim_ram_gbs > 0 && s.sched.ram_Bpus <= 0) s.sched.ram_Bpus = s.cpu.sim_ram_gbs * 1e3;
-  if (const char* ew = std::getenv("VX_EWMA_INV"))
-    if (std::atof(ew) > 0) s.p_use_ewma = 1.0 / std::atof(ew);
-  if (o.count("ewma_inv") && std::stod(o.at("ewma_inv")) > 0) s.p_use_ewma = 1.0 / std::stod(o.at("ewma_inv"));
+  if (const char* ew = std::getenv("VX_EWMA_INV")) {
+    const double ev = std::atof(ew);
+    if (std::isfinite(ev) && ev >= 1.0 && ev <= 1e9) s.p_use_ewma = 1.0 / ev;
+  }
+  if (o.count("ewma_inv")) {
+    const double ev = s3_parse_d(o.at("ewma_inv"));
+    if (!std::isfinite(ev) || ev < 1.0 || ev > 1e9)
+      fail("VX_S3 ewma_inv={}: finite value in [1, 1e9] required", ev);
+    s.p_use_ewma = 1.0 / ev;
+  }
   s.g2_recent = get("g2_pick", "value") == "recent" ? 2 : 0;  // recent misses first in the g2 list (2 windows: defer_after)
   s.shadow_tail = !s.reproducible && get("shadow_tail", "1") != "0";
-  s.shadow_margin_us = std::stod(get("shadow_margin_us", "45.0"));
-  s.shadow_util_cap = std::stod(get("shadow_util_cap", "0.65"));
+  s.shadow_margin_us = s3_parse_d(get("shadow_margin_us", "45.0"));
+  if (!std::isfinite(s.shadow_margin_us) || s.shadow_margin_us < 0.0 || s.shadow_margin_us > 1e6)
+    fail("VX_S3 shadow_margin_us={}: finite value in [0, 1e6] us required", s.shadow_margin_us);
+  s.shadow_util_cap = s3_parse_d(get("shadow_util_cap", "0.65"));
+  if (!std::isfinite(s.shadow_util_cap) || s.shadow_util_cap < 0.0 || s.shadow_util_cap > 1.0)
+    fail("VX_S3 shadow_util_cap={}: finite value in [0, 1] required", s.shadow_util_cap);
   s.pull_ctas = e.cfg.pull_ctas;
   s.n_layers = static_cast<int>(e.L.size()), s.n_expert = e.D.n_expert, s.n_used = e.D.n_used, s.d_model = e.D.H, s.d_ff = e.D.ff;
   s.hc = e.D.HC, s.max_rows = e.cfg.max_rows;
@@ -1353,7 +1486,9 @@ std::string stage_model_pop_cache_path(const Engine::Impl& e) {
                                        e.cfg.layer_begin, e.L.size(), e.n_model_layers,
                                        e.D.n_expert, e.D.n_used, e.D.H, e.D.ff, exp_total, fmt_mix);
   const std::string fp = serve::sha256_hex(seed.data(), seed.size()).substr(0, 16);
-  return (platform::cache_dir() / ("pop-" + fp + ".txt")).string();
+  const char* env_cd = std::getenv("VX_PROBE_CACHE_DIR");
+  const std::filesystem::path dir = (env_cd && *env_cd) ? std::filesystem::path(env_cd) : platform::cache_dir();
+  return (dir / ("pop-" + fp + ".txt")).string();
 }
 
 std::vector<double> load_auto_popularity_cache(const Engine::Impl& e, const std::string& cache_path) {
@@ -1413,7 +1548,7 @@ std::vector<double> popularity(const Engine::Impl& e, const std::string& auto_po
     std::istringstream is(line);
     int l, x;
     double c;
-    if (!(is >> l >> x >> c)) fail("s3: {}: bad line '{}'", e.cfg.popularity, line);
+    if (!(is >> l >> x >> c) || !std::isfinite(c) || c < 0.0) fail("s3: {}: bad line '{}'", e.cfg.popularity, line);
     if (l < 0 || l >= NL || x < 0 || x >= E) fail("s3: {}: layer/expert out of range in '{}'", e.cfg.popularity, line);
     cnt[static_cast<size_t>(l) * E + x] += c;
   }
@@ -1594,111 +1729,125 @@ void add_kernels(kern::Registry& reg) { offload::register_kernels(reg, offload::
 // Until the CLI prints track reports (requested from S1): the S3 summary at process exit, and the CPU lane stopped there.
 void report_and_stop(State* st) {
   if (!st || !st->stage || !st->materialized) return;
-  cudaSetDevice(st->device);
+  (void)cudaSetDevice(st->device);
   offload::MoeStage& sg = *st->stage;
-  sg.flush_deferred();  // defer_after: the last window's rest belongs to these counters
-  const auto r = sg.report();
-  const double w = static_cast<double>(std::max<uint64_t>(1, r.windows));
-  std::printf("s3: %llu windows; per window: misses %.1f (cpu items %.1f, link pulls %.1f), prefetch issued %.1f used %.1f, cpu sums %.1f, "
-              "fallback chunks %.2f; exposed: join wait %.1f us, demand pull %.1f us, fallback %.1f us; exactly-once violations %llu; "
-              "tree: pruned rows %.2f, misses read in place %.2f; skipped cells (Q2 / tail / P3) %.2f, P1 moved cells %.2f\n",
-              static_cast<unsigned long long>(r.windows), r.misses / w, r.cpu_items / w, r.link_pulls / w, r.pf_issued / w, r.pf_hits / w,
-              r.cpu_sums / w, r.fallback_chunks / w, r.wait_us / w, r.pull_us / w, r.fb_us / w, static_cast<unsigned long long>(r.sum_violations),
-              r.pruned_rows / w, r.in_place / w, r.q2_skipped / w, r.p1_swapped / w);
-  if (st->cfg.pf_slots)
-    std::printf("s3 pf_slots per window: issued %.2f, used %.2f (joined while copying %.2f), promoted %.2f, unused %.2f, routed "
-                "but not started %.2f; prediction precision %.4f\n",
-                r.pf_issued / w, r.pf_hits / w, r.pf_joined / w, r.pf_promoted / w, r.pf_cancelled / w, r.pf_late / w,
-                r.pf_issued ? static_cast<double>(r.pf_hits + r.pf_late) / static_cast<double>(r.pf_issued) : 0.0);
-  if (st->cfg.q2_live >= 0 && st->tier) {  // the harness check: the gate's held-back cells = k_plan's Q2 cells (pruned rows aside)
-    const auto ts = st->tier->stats();
-    std::printf("s3 Q2 live set (q2_live, rank >= %d): %llu SSD reads not made (%.2f per window); cells held back by the gate %llu, "
-                "skipped by k_plan (Q2) %llu (%.2f per window, %.3f %% of the routed cells), pruned %llu -> %s\n", st->cfg.q2_live,
-                static_cast<unsigned long long>(ts.q2_live), static_cast<double>(ts.q2_live) / w,
-                static_cast<unsigned long long>(ts.q2_live_cells), static_cast<unsigned long long>(r.policy_q2),
-                static_cast<double>(r.policy_q2) / w, r.policy_raw ? 100.0 * static_cast<double>(r.policy_q2) / static_cast<double>(r.policy_raw) : 0.0,
-                static_cast<unsigned long long>(r.policy_pruned),
-                ts.q2_live_cells == r.policy_q2 ? "same set" : r.policy_pruned ? "differ (the gate also counts pruned rows)" : "DIFFER");
+  sg.quiesce_for_unload();  // safely cancel any unjoined pre-launched window and flush deferred counters
+  try {
+    const auto r = sg.report();
+    const double w = static_cast<double>(std::max<uint64_t>(1, r.windows));
+    std::printf("s3: %llu windows; per window: misses %.1f (cpu items %.1f, link pulls %.1f), prefetch issued %.1f used %.1f, cpu sums %.1f, "
+                "fallback chunks %.2f; exposed: join wait %.1f us, demand pull %.1f us, fallback %.1f us; exactly-once violations %llu; "
+                "tree: pruned rows %.2f, misses read in place %.2f; skipped cells (Q2 / tail / P3) %.2f, P1 moved cells %.2f\n",
+                static_cast<unsigned long long>(r.windows), r.misses / w, r.cpu_items / w, r.link_pulls / w, r.pf_issued / w, r.pf_hits / w,
+                r.cpu_sums / w, r.fallback_chunks / w, r.wait_us / w, r.pull_us / w, r.fb_us / w, static_cast<unsigned long long>(r.sum_violations),
+                r.pruned_rows / w, r.in_place / w, r.q2_skipped / w, r.p1_swapped / w);
+    if (st->cfg.pf_slots)
+      std::printf("s3 pf_slots per window: issued %.2f, used %.2f (joined while copying %.2f), promoted %.2f, unused %.2f, routed "
+                  "but not started %.2f; prediction precision %.4f\n",
+                  r.pf_issued / w, r.pf_hits / w, r.pf_joined / w, r.pf_promoted / w, r.pf_cancelled / w, r.pf_late / w,
+                  r.pf_issued ? static_cast<double>(r.pf_hits + r.pf_late) / static_cast<double>(r.pf_issued) : 0.0);
+    if (st->cfg.q2_live >= 0 && st->tier) {  // the harness check: the gate's held-back cells = k_plan's Q2 cells (pruned rows aside)
+      const auto ts = st->tier->stats();
+      std::printf("s3 Q2 live set (q2_live, rank >= %d): %llu SSD reads not made (%.2f per window); cells held back by the gate %llu, "
+                  "skipped by k_plan (Q2) %llu (%.2f per window, %.3f %% of the routed cells), pruned %llu -> %s\n", st->cfg.q2_live,
+                  static_cast<unsigned long long>(ts.q2_live), static_cast<double>(ts.q2_live) / w,
+                  static_cast<unsigned long long>(ts.q2_live_cells), static_cast<unsigned long long>(r.policy_q2),
+                  static_cast<double>(r.policy_q2) / w, r.policy_raw ? 100.0 * static_cast<double>(r.policy_q2) / static_cast<double>(r.policy_raw) : 0.0,
+                  static_cast<unsigned long long>(r.policy_pruned),
+                  ts.q2_live_cells == r.policy_q2 ? "same set" : r.policy_pruned ? "differ (the gate also counts pruned rows)" : "DIFFER");
+    }
+    if (st->cfg.tail_depth >= 0 || st->cfg.union_cap >= 0 || st->cfg.mass_k > 0.f)
+      std::printf("s3 pruning: depth=%d rank=%d union_cap=%d mass_k=%.4f; skipped depth %.2f union %.2f mass %.2f cells/window (tail-family accounting)\n",
+                  st->cfg.tail_depth, st->cfg.tail_depth_rank, st->cfg.union_cap, st->cfg.mass_k,
+                  r.dyn_depth_skipped / w, r.dyn_union_skipped / w, r.dyn_mass_skipped / w);
+    std::printf("s3 host per window: before_launch %.1f us, after_sync %.1f us, window (begin .. end) %.1f us\n", r.host_before_us / w,
+                r.host_after_us / w, r.window_us / w);
+    std::printf("s3 link per window (own GPU stamps): pull layers %.2f, pull issue (plan end -> first pull block) %.1f us/layer; "
+                "prefetch copy layers %.2f, copy start (previous plan end -> first copy block) %.1f us/layer%s\n",
+                r.pull_layers / w, r.pull_layers ? r.pull_issue_us / static_cast<double>(r.pull_layers) : 0.0, r.pf_layers / w,
+                r.pf_layers ? r.pf_start_us / static_cast<double>(r.pf_layers) : 0.0,
+                st->cfg.pred_noop ? "; pred_noop: the predictor kernels return at once" : "");
+    if (st->cfg.defer_after)
+      std::printf("s3 host per window, deferred after_sync rest (defer_after=1): %.1f us\n", r.host_after_def_us / w);
+    if (st->cfg.host_ts)
+      std::printf("s3 host parts per window: before_launch poll %.1f, g2 candidates %.1f, victims %.1f, patches + ctl %.1f us; "
+                  "after_sync drains + disarm %.1f, landings + market end + refill %.1f, rest (values, scheduler) %.1f us\n",
+                  r.hb_us[0] / w, r.hb_us[1] / w, r.hb_us[2] / w, r.hb_us[3] / w, r.ha_us[0] / w, r.ha_us[1] / w, r.ha_us[2] / w);
+    if (st->cfg.pre_launch) {
+      const double j = static_cast<double>(std::max<uint64_t>(1, r.pre_jobs));
+      std::printf("s3 pre_launch: %llu jobs, %llu joins waited for the helper; per job: helper work %.1f us, refill wait %.1f us, join wait %.1f us\n",
+                  static_cast<unsigned long long>(r.pre_jobs), static_cast<unsigned long long>(r.pre_late), r.pre_work_us / j, r.pre_refill_us / j,
+                  r.pre_join_us / j);
+    }
+    if (st->cfg.diag)
+      std::printf("s3 diag per window: plan %.1f us, shared expert gate/up + silu %.1f us, join %.1f us, fallback + assemble %.1f us, "
+                  "shared down + combine %.1f us\n", r.plan_us / w, r.shared_us / w, r.join_us / w, r.fb_asm_us / w, r.down_us / w);
+    if (st->cfg.diag)
+      for (int k = 1; k < 4; ++k)
+        for (int j = 0; j < 4; ++j)
+          if (r.jb_n[k][j])
+            std::printf("s3 diag join: cpu items %d%s link pulls %d%s: %.1f layers / window, wait %.1f us / layer (%.1f us / window), "
+                        "GPU work before the join %.1f us / layer, fallback in %.1f %% of them\n", k, k == 3 ? "+" : "", j, j == 3 ? "+" : "",
+                        r.jb_n[k][j] / w, r.jb_wait_us[k][j] / r.jb_n[k][j], r.jb_wait_us[k][j] / w, r.jb_ov_us[k][j] / r.jb_n[k][j],
+                        100.0 * r.jb_late[k][j] / r.jb_n[k][j]);
+    if (r.a6_lean_captured || r.a6_generic_captured)
+      std::printf("s3 a6 route + plan launches captured: lean %llu (with the Tree prune view %llu), generic %llu\n",
+                  static_cast<unsigned long long>(r.a6_lean_captured), static_cast<unsigned long long>(r.a6_lean_prune_captured),
+                  static_cast<unsigned long long>(r.a6_generic_captured));
+    if (st->cfg.plan_ts && r.rt_n)  // Fuse bit 1: phases [0] = the one batch of reads (+ duplicate check), [1] = pruning + live set
+      std::printf("s3 route + plan (a6): the planning row block's route part %.1f us/layer (%llu layers); plan phases below: "
+                  "duplicate = reads + duplicate check, source = pruning + live set\n", r.rt_us / static_cast<double>(r.rt_n),
+                  static_cast<unsigned long long>(r.rt_n));
+    if (st->cfg.plan_ts)
+      for (int k = 0; k < 2; ++k)
+        if (r.ph_n[k]) {
+          const double n = static_cast<double>(r.ph_n[k]);
+          std::printf("s3 plan phases (%s CPU items, %.0f layers): duplicate %.1f, source %.1f, cells+split %.1f, area %.1f, misses %.1f, "
+                      "cells+x %.1f, drain_prepare %.1f, publish %.1f us/layer\n", k ? "with" : "no", n, r.ph_us[k][0] / n, r.ph_us[k][1] / n,
+                      r.ph_us[k][2] / n, r.ph_us[k][3] / n, r.ph_us[k][4] / n, r.ph_us[k][5] / n, r.ph_us[k][6] / n, r.ph_us[k][7] / n);
+        }
+    if (st->cfg.tail_defer)
+      std::printf("s3 tail-defer (delay %d layer(s)): per window deferred cells %.2f (computed in their layer %.2f), tail-only experts "
+                  "copied %.2f / read in place %.2f; defer copies %.1f us (yields included); main waited for the defer stream %.1f us "
+                  "(diag=1)\n", st->cfg.tail_defer, r.def_cells / w, r.def_inline / w, r.def_copied / w, r.def_inplace / w,
+                  r.def_copy_us / w, r.def_wait_us / w);
+    if (st->cfg.tail_defer && st->cfg.defer_cpu)
+      std::printf("s3 tail-defer CPU queue: per window published %.2f, left skipped (no drained slot) %.2f, carried %.2f, cancelled "
+                  "(not done by the target layer) %.2f\n", r.dq_pub / w, r.dq_busy / w, r.dq_done / w, r.dq_cancel / w);
+    if (st->cfg.late_join)
+      std::printf("s3 late join: per window CPU items left to the next layer %.2f; there, their cells carried %.2f / dropped "
+                  "(not done) %.2f\n", r.late_items / w, r.late_done / w, r.late_drop / w);
+    if (st->cfg.miss_ranks) {
+      std::string cells, exps;
+      for (int k = 0; k < st->cfg.n_used && k < 16; ++k)
+        cells += std::format(" {:.2f}", r.mr_cells[k] / w), exps += std::format(" {:.2f}", r.mr_exp[k] / w);
+      std::printf("s3 miss ranks per window (rank 0..%d): miss cells%s; miss experts by smallest rank%s\n", st->cfg.n_used - 1,
+                  cells.c_str(), exps.c_str());
+    }
+    std::printf("s3 status: %s\n", sg.status().c_str());
+    std::fflush(stdout);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "s3: shutdown report skipped: %s\n", e.what());
+  } catch (...) {
+    std::fprintf(stderr, "s3: shutdown report skipped (unknown error)\n");
   }
-  if (st->cfg.tail_depth >= 0 || st->cfg.union_cap >= 0 || st->cfg.mass_k > 0.f)
-    std::printf("s3 pruning: depth=%d rank=%d union_cap=%d mass_k=%.4f; skipped depth %.2f union %.2f mass %.2f cells/window (tail-family accounting)\n",
-                st->cfg.tail_depth, st->cfg.tail_depth_rank, st->cfg.union_cap, st->cfg.mass_k,
-                r.dyn_depth_skipped / w, r.dyn_union_skipped / w, r.dyn_mass_skipped / w);
-  std::printf("s3 host per window: before_launch %.1f us, after_sync %.1f us, window (begin .. end) %.1f us\n", r.host_before_us / w,
-              r.host_after_us / w, r.window_us / w);
-  std::printf("s3 link per window (own GPU stamps): pull layers %.2f, pull issue (plan end -> first pull block) %.1f us/layer; "
-              "prefetch copy layers %.2f, copy start (previous plan end -> first copy block) %.1f us/layer%s\n",
-              r.pull_layers / w, r.pull_layers ? r.pull_issue_us / static_cast<double>(r.pull_layers) : 0.0, r.pf_layers / w,
-              r.pf_layers ? r.pf_start_us / static_cast<double>(r.pf_layers) : 0.0,
-              st->cfg.pred_noop ? "; pred_noop: the predictor kernels return at once" : "");
-  if (st->cfg.defer_after)
-    std::printf("s3 host per window, deferred after_sync rest (defer_after=1): %.1f us\n", r.host_after_def_us / w);
-  if (st->cfg.host_ts)
-    std::printf("s3 host parts per window: before_launch poll %.1f, g2 candidates %.1f, victims %.1f, patches + ctl %.1f us; "
-                "after_sync drains + disarm %.1f, landings + market end + refill %.1f, rest (values, scheduler) %.1f us\n",
-                r.hb_us[0] / w, r.hb_us[1] / w, r.hb_us[2] / w, r.hb_us[3] / w, r.ha_us[0] / w, r.ha_us[1] / w, r.ha_us[2] / w);
-  if (st->cfg.pre_launch) {
-    const double j = static_cast<double>(std::max<uint64_t>(1, r.pre_jobs));
-    std::printf("s3 pre_launch: %llu jobs, %llu joins waited for the helper; per job: helper work %.1f us, refill wait %.1f us, join wait %.1f us\n",
-                static_cast<unsigned long long>(r.pre_jobs), static_cast<unsigned long long>(r.pre_late), r.pre_work_us / j, r.pre_refill_us / j,
-                r.pre_join_us / j);
-  }
-  if (st->cfg.diag)
-    std::printf("s3 diag per window: plan %.1f us, shared expert gate/up + silu %.1f us, join %.1f us, fallback + assemble %.1f us, "
-                "shared down + combine %.1f us\n", r.plan_us / w, r.shared_us / w, r.join_us / w, r.fb_asm_us / w, r.down_us / w);
-  if (st->cfg.diag)
-    for (int k = 1; k < 4; ++k)
-      for (int j = 0; j < 4; ++j)
-        if (r.jb_n[k][j])
-          std::printf("s3 diag join: cpu items %d%s link pulls %d%s: %.1f layers / window, wait %.1f us / layer (%.1f us / window), "
-                      "GPU work before the join %.1f us / layer, fallback in %.1f %% of them\n", k, k == 3 ? "+" : "", j, j == 3 ? "+" : "",
-                      r.jb_n[k][j] / w, r.jb_wait_us[k][j] / r.jb_n[k][j], r.jb_wait_us[k][j] / w, r.jb_ov_us[k][j] / r.jb_n[k][j],
-                      100.0 * r.jb_late[k][j] / r.jb_n[k][j]);
-  if (r.a6_lean_captured || r.a6_generic_captured)
-    std::printf("s3 a6 route + plan launches captured: lean %llu (with the Tree prune view %llu), generic %llu\n",
-                static_cast<unsigned long long>(r.a6_lean_captured), static_cast<unsigned long long>(r.a6_lean_prune_captured),
-                static_cast<unsigned long long>(r.a6_generic_captured));
-  if (st->cfg.plan_ts && r.rt_n)  // Fuse bit 1: phases [0] = the one batch of reads (+ duplicate check), [1] = pruning + live set
-    std::printf("s3 route + plan (a6): the planning row block's route part %.1f us/layer (%llu layers); plan phases below: "
-                "duplicate = reads + duplicate check, source = pruning + live set\n", r.rt_us / static_cast<double>(r.rt_n),
-                static_cast<unsigned long long>(r.rt_n));
-  if (st->cfg.plan_ts)
-    for (int k = 0; k < 2; ++k)
-      if (r.ph_n[k]) {
-        const double n = static_cast<double>(r.ph_n[k]);
-        std::printf("s3 plan phases (%s CPU items, %.0f layers): duplicate %.1f, source %.1f, cells+split %.1f, area %.1f, misses %.1f, "
-                    "cells+x %.1f, drain_prepare %.1f, publish %.1f us/layer\n", k ? "with" : "no", n, r.ph_us[k][0] / n, r.ph_us[k][1] / n,
-                    r.ph_us[k][2] / n, r.ph_us[k][3] / n, r.ph_us[k][4] / n, r.ph_us[k][5] / n, r.ph_us[k][6] / n, r.ph_us[k][7] / n);
-      }
-  if (st->cfg.tail_defer)
-    std::printf("s3 tail-defer (delay %d layer(s)): per window deferred cells %.2f (computed in their layer %.2f), tail-only experts "
-                "copied %.2f / read in place %.2f; defer copies %.1f us (yields included); main waited for the defer stream %.1f us "
-                "(diag=1)\n", st->cfg.tail_defer, r.def_cells / w, r.def_inline / w, r.def_copied / w, r.def_inplace / w,
-                r.def_copy_us / w, r.def_wait_us / w);
-  if (st->cfg.tail_defer && st->cfg.defer_cpu)
-    std::printf("s3 tail-defer CPU queue: per window published %.2f, left skipped (no drained slot) %.2f, carried %.2f, cancelled "
-                "(not done by the target layer) %.2f\n", r.dq_pub / w, r.dq_busy / w, r.dq_done / w, r.dq_cancel / w);
-  if (st->cfg.late_join)
-    std::printf("s3 late join: per window CPU items left to the next layer %.2f; there, their cells carried %.2f / dropped "
-                "(not done) %.2f\n", r.late_items / w, r.late_done / w, r.late_drop / w);
-  if (st->cfg.miss_ranks) {
-    std::string cells, exps;
-    for (int k = 0; k < st->cfg.n_used && k < 16; ++k)
-      cells += std::format(" {:.2f}", r.mr_cells[k] / w), exps += std::format(" {:.2f}", r.mr_exp[k] / w);
-    std::printf("s3 miss ranks per window (rank 0..%d): miss cells%s; miss experts by smallest rank%s\n", st->cfg.n_used - 1,
-                cells.c_str(), exps.c_str());
-  }
-  std::printf("s3 status: %s\n", sg.status().c_str());
-  std::fflush(stdout);
-  sg.sleep(true);
-  sg.stop_lane();
+  try { sg.sleep(true); } catch (...) {}
+  try { sg.stop_lane(); } catch (...) {}
 }
 
 void at_exit() {
-  for (size_t i = 0; i < g_states.size(); ++i) {
-    if (g_states.size() > 1) std::printf("s3 engine %zu of %zu (S7 pipeline stage):\n", i + 1, g_states.size());
-    report_and_stop(g_states[i].second);
-  }
+  try {
+    std::vector<State*> snap;
+    {
+      std::lock_guard<std::mutex> lk(g_states_mu);
+      snap.reserve(g_states.size());
+      for (const auto& [_, st] : g_states) snap.push_back(st);
+    }
+    for (size_t i = 0; i < snap.size(); ++i) {
+      if (snap.size() > 1) std::printf("s3 engine %zu of %zu (S7 pipeline stage):\n", i + 1, snap.size());
+      try { report_and_stop(snap[i]); } catch (...) {}
+    }
+  } catch (...) {}
 }
 
 void begin_close(Engine::Impl& e) {
@@ -1734,15 +1883,20 @@ exec::DrainState drain(Engine::Impl& e) {
 
 // Requires the S1 Track::on_unload hook and drain-before-unload contract. No engine-owned allocations are freed here.
 void unload(Engine::Impl& e) {
-  for (size_t i = 0; i < g_states.size(); ++i) {
-    if (g_states[i].first != &e) continue;
-    std::unique_ptr<State> state(g_states[i].second);
-    if (g_last == state.get()) g_last = nullptr;
-    g_states.erase(g_states.begin() + static_cast<std::ptrdiff_t>(i));
-    std::printf("s3 (engine unloaded):\n");
-    report_and_stop(state.get());
-    return;  // State destroys its stage and pruning allocation on its own device
+  std::unique_ptr<State> state;
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    for (size_t i = 0; i < g_states.size(); ++i) {
+      if (g_states[i].first != &e) continue;
+      state.reset(g_states[i].second);
+      if (g_last == state.get()) g_last = nullptr;
+      g_states.erase(g_states.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
   }
+  if (!state) return;
+  std::printf("s3 (engine unloaded):\n");
+  report_and_stop(state.get());
 }
 
 std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
@@ -1774,8 +1928,8 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
           w_nodes_claim.push_back(c.numa_node);
       }
     }
-    const int node_cnt_c = o.count("node_cnt") ? std::max(1, std::stoi(o.at("node_cnt"))) : 1;
-    const int pkg_cnt_c = o.count("pkg_cnt") ? std::max(1, std::stoi(o.at("pkg_cnt"))) : 1;
+    const int node_cnt_c = o.count("node_cnt") ? std::max(1, s3_parse_i(o.at("node_cnt"))) : 1;
+    const int pkg_cnt_c = o.count("pkg_cnt") ? std::max(1, s3_parse_i(o.at("pkg_cnt"))) : 1;
     const int share_cnt_c = std::max(node_cnt_c, pkg_cnt_c);
     std::lock_guard<std::mutex> lk(g_stage_cpus_mu);
     for (const auto& c : ci_claim.cpus) {
@@ -1801,7 +1955,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       }
     }
   }
-  const int auto_pol = o.count("auto_policy") ? std::stoi(o.at("auto_policy"))
+  const int auto_pol = o.count("auto_policy") ? s3_parse_i(o.at("auto_policy"))
                      : (std::getenv("VX_AUTO_POLICY") && *std::getenv("VX_AUTO_POLICY")) ? std::atoi(std::getenv("VX_AUTO_POLICY"))
                      : (e.cfg.sel.mode == kern::Mode::Default && !e.cfg.sel.verify && !s.cfg.reproducible) ? 2 : 0;
   const bool auto_pol_ok = auto_pol > 0 && e.cfg.sel.mode == kern::Mode::Default && !s.cfg.reproducible && !e.cfg.sel.verify;
@@ -1928,7 +2082,9 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (!will_tier && fv < 0.98) {
       const RamProbe rp_ap = ram_probe();
       const double avail_ap_gb = static_cast<double>(rp_ap.avail) / 1e9;
-      const double margin_ap_gb = o.count("ram_margin_gb") ? std::stod(o.at("ram_margin_gb")) : platform::ram_margin_gb(avail_ap_gb);
+      const double margin_ap_gb = o.count("ram_margin_gb") ? s3_parse_d(o.at("ram_margin_gb")) : platform::ram_margin_gb(avail_ap_gb);
+      if (!std::isfinite(margin_ap_gb) || margin_ap_gb < 0.0 || margin_ap_gb > 1e6)
+        fail("VX_S3 ram_margin_gb={}: finite value in [0, 1e6] GB required", margin_ap_gb);
       const double usable_ap_gb = avail_ap_gb - margin_ap_gb;
       const double exp_tot_gb = static_cast<double>(exp_total) / 1e9;
       const double stage_layer_frac = e.n_model_layers > 0
@@ -2008,17 +2164,24 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
       std::vector<probe::MemBwMeasure> smoothed;
       std::vector<probe::MemBwMeasure> raw;
     };
+    static std::mutex s_worker_curve_mu;
     static std::map<std::vector<int>, CachedCurve> s_worker_curve_cache;
     std::vector<probe::MemBwMeasure> worker_curve, raw_worker_curve;
     double bw_stream_meas = 0.0;
     const char* env_fsw = std::getenv("VX_S3_FORCE_SWEEP");
     const bool force_sweep = env_fsw && *env_fsw && std::atoi(env_fsw) != 0;
     if (!phys_w.empty() && fv < 0.98) {
-      auto it_bw = s_worker_curve_cache.find(phys_key);
-      if (!force_sweep && it_bw != s_worker_curve_cache.end()) {
-        worker_curve = it_bw->second.smoothed;
-        raw_worker_curve = it_bw->second.raw;
-      } else {
+      bool hit_cache = false;
+      if (!force_sweep) {
+        std::lock_guard<std::mutex> lk(s_worker_curve_mu);
+        auto it_bw = s_worker_curve_cache.find(phys_key);
+        if (it_bw != s_worker_curve_cache.end()) {
+          worker_curve = it_bw->second.smoothed;
+          raw_worker_curve = it_bw->second.raw;
+          hit_cache = true;
+        }
+      }
+      if (!hit_cache) {
         std::vector<platform::LogicalCpu> phys_sweep;
         phys_sweep.reserve(phys_w.size());
         if (w_nodes.size() >= 2) {
@@ -2059,6 +2222,18 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
         std::atomic<uint64_t> sink{0};
         std::vector<std::thread> ths;
         ths.reserve(nw_p);
+        struct SweepJoinGuard {
+          std::array<std::atomic<int>, 25>& go;
+          std::vector<std::thread>& v;
+          bool active = true;
+          ~SweepJoinGuard() {
+            if (active) {
+              for (auto& g : go) g.store(-1, std::memory_order_release);
+            }
+            for (auto& t : v)
+              if (t.joinable()) t.join();
+          }
+        } sweep_guard{step_go, ths};
         for (size_t k = 0; k < nw_p; ++k) {
           ths.emplace_back([&, k] {
             platform::pin_current_thread(phys_sweep[k]);
@@ -2144,8 +2319,12 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
             worker_curve.push_back(probe::MemBwMeasure{curve_node, sweep_ws[si], sm_gbs});
           }
         }
+        sweep_guard.active = false;
         for (auto& t : ths) t.join();
-        s_worker_curve_cache[phys_key] = CachedCurve{worker_curve, raw_worker_curve};
+        {
+          std::lock_guard<std::mutex> lk(s_worker_curve_mu);
+          s_worker_curve_cache[phys_key] = CachedCurve{worker_curve, raw_worker_curve};
+        }
       }
       if (!worker_curve.empty()) bw_stream_meas = worker_curve.back().read_gbs;
     }
@@ -2173,9 +2352,25 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     const double bw_link = std::max(1.0, e.link_gbs > 0.1 ? e.link_gbs : e.cfg.cached_h2d_gbs);
     const char* env_ssd_gbs = std::getenv("VX_SSD_GBS");
     const bool bw_ssd_explicit = o.count("ssd_gbs") || (env_ssd_gbs && *env_ssd_gbs);
-    const double bw_ssd = o.count("ssd_gbs") ? std::max(0.1, std::stod(o.at("ssd_gbs")))
-                        : (env_ssd_gbs && *env_ssd_gbs) ? std::max(0.1, std::atof(env_ssd_gbs))
-                        : 3.2;
+    double bw_ssd = 3.2;
+    if (o.count("ssd_gbs")) {
+      const std::string& sv = o.at("ssd_gbs");
+      size_t pos = 0;
+      double v = 0.0;
+      try {
+        v = std::stod(sv, &pos);
+      } catch (const std::exception&) {
+        fail("VX_S3 ssd_gbs={}: finite value in [0.05, 1e4] GB/s required", sv);
+      }
+      if (pos != sv.size() || !std::isfinite(v) || v < 0.05 || v > 1e4)
+        fail("VX_S3 ssd_gbs={}: finite value in [0.05, 1e4] GB/s required", sv);
+      bw_ssd = std::max(0.1, v);
+    } else if (env_ssd_gbs && *env_ssd_gbs) {
+      char* end = nullptr;
+      const double v = std::strtod(env_ssd_gbs, &end);
+      if (end != env_ssd_gbs && *end == '\0' && std::isfinite(v) && v >= 0.05 && v <= 1e4)
+        bw_ssd = std::max(0.1, v);
+    }
     const char* env_aw_spec = std::getenv("VX_AUTOWIN_SPEC_UNION");
     const bool autowin_spec_on = !env_aw_spec || !*env_aw_spec || std::atoi(env_aw_spec) != 0;
     const bool spec_verify_win = autowin_spec_on && (e.cfg.loss_mtp_bytes > 0 || e.cfg.max_rows >= 4);
@@ -2635,7 +2830,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   }
   {
     const char* env_ql_spec_prep = std::getenv("VX_Q2_LIVE_SPEC");
-    const int ql_spec_prep = o.count("q2_live_spec") ? std::stoi(o.at("q2_live_spec"))
+    const int ql_spec_prep = o.count("q2_live_spec") ? s3_parse_i(o.at("q2_live_spec"))
                            : (env_ql_spec_prep && *env_ql_spec_prep) ? std::atoi(env_ql_spec_prep)
                            : -1;
     if (ql_spec_prep >= 0 &&
@@ -2664,7 +2859,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
   }
   if (s.cfg.tail_rank >= 0 && !e.pick("s3_tail_skip", kern::kAnyFormat, 1)) {
-    if (o.count("tail_skip") && std::stoi(o.at("tail_skip")) > 0) {
+    if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0) {
       fail("s3: tail_skip={} is lossy and cannot be enabled in {} mode",
            s.cfg.tail_rank, e.cfg.sel.mode == kern::Mode::Exact ? "Exact" : "disabled");
     }
@@ -2672,7 +2867,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     cpu_note += "S3: tail skip left out (lossy; this mode takes exact-grade entries only, or --disable s3_tail_skip/s3). ";
   }
   if (s.cfg.tail_rank >= 0 && s.cfg.tail_mode == 2 && s.cfg.reproducible) {  // window mode depends on co-scheduled rows (not batch-invariant)
-    if (o.count("tail_skip") && std::stoi(o.at("tail_skip")) > 0 && o.count("tail_mode") && o.at("tail_mode") == "window") {
+    if (o.count("tail_skip") && s3_parse_i(o.at("tail_skip")) > 0 && o.count("tail_mode") && o.at("tail_mode") == "window") {
       fail("s3: tail_mode=window is not batch-invariant and cannot be enabled in reproducible mode");
     }
     s.cfg.tail_rank = -1;
@@ -2745,7 +2940,7 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     }
   }
   const bool tv_explicit_outer =
-      (o.count("tail_vram") && std::stoi(o.at("tail_vram")) > 0) ||
+      (o.count("tail_vram") && s3_parse_i(o.at("tail_vram")) > 0) ||
       (std::getenv("VX_TAIL_VRAM") && *std::getenv("VX_TAIL_VRAM") && std::atoi(std::getenv("VX_TAIL_VRAM")) > 0);
   if (s.cfg.tail_vram > 0 && (!dyn_loss_mode || !e.pick("s3_tail_vram", kern::kAnyFormat, 1))) {
     if (tv_explicit_outer)
@@ -2767,8 +2962,8 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
     if (!o.count("tail_depth_rank")) s.cfg.tail_depth_rank = 5;
   }
   const bool td_explicit =
-      (o.count("tail_depth") && std::stoi(o.at("tail_depth")) >= 0) ||
-      (o.count("tail_depth_vram_rank") && std::stoi(o.at("tail_depth_vram_rank")) > 0) ||
+      (o.count("tail_depth") && s3_parse_i(o.at("tail_depth")) >= 0) ||
+      (o.count("tail_depth_vram_rank") && s3_parse_i(o.at("tail_depth_vram_rank")) > 0) ||
       (std::getenv("VX_TAIL_DEPTH") && *std::getenv("VX_TAIL_DEPTH") && std::atoi(std::getenv("VX_TAIL_DEPTH")) > 0) ||
       (std::getenv("VX_TAIL_DEPTH_VRAM_RANK") && *std::getenv("VX_TAIL_DEPTH_VRAM_RANK") && std::atoi(std::getenv("VX_TAIL_DEPTH_VRAM_RANK")) > 0);
   const bool td_uses_r6 =
@@ -2899,8 +3094,15 @@ std::unique_ptr<State> prepare_state(Engine::Impl& e, bool deferred) {
   if (o.count("prune_test")) {
     const std::string v = o.at("prune_test");
     const size_t q = v.find(',');
-    s.prune_test_row = std::stoi(v.substr(0, q));
-    const float gain = q == std::string::npos ? 0.f : std::stof(v.substr(q + 1));
+    float gain = 0.f;
+    try {
+      s.prune_test_row = s3_parse_i(v.substr(0, q));
+      gain = q == std::string::npos ? 0.f : s3_parse_f(v.substr(q + 1));
+    } catch (const std::exception&) {
+      fail("s3: invalid prune_test '{}'", v);
+    }
+    if (s.prune_test_row < 0 || s.prune_test_row >= 64)
+      fail("s3: prune_test row {} out of range [0, 64)", s.prune_test_row);
     int32_t h[3 + 64 + 64] = {};
     float hf[1 + 64] = {};
     h[0] = 1;                       // n
@@ -3009,7 +3211,10 @@ bool plan_placement(Engine::Impl& e, offload::loss::StagePlanRecord& record) {
       (s.cfg.tail_rank >= 0 && (s.cfg.tail_mode == 0 || s.cfg.tail_where != 0));
   // The existing engine-keyed owner also reclaims a prepared stage if later
   // parent creation/finalization fails. Engine Ready admission still gates execution.
-  g_states.emplace_back(&e, owned_state.get());
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    g_states.emplace_back(&e, owned_state.get());
+  }
   owned_state.release();
   return true;
 }
@@ -3077,7 +3282,7 @@ bool finish_placement(Engine::Impl& e, State& s) {
       s.gate.q2_live = ql.rank;
       const auto o_ql = parse_opts(e);
       const char* env_ql_spec = std::getenv("VX_Q2_LIVE_SPEC");
-      int ql_spec = o_ql.count("q2_live_spec") ? std::stoi(o_ql.at("q2_live_spec"))
+      int ql_spec = o_ql.count("q2_live_spec") ? s3_parse_i(o_ql.at("q2_live_spec"))
                   : (env_ql_spec && *env_ql_spec) ? std::atoi(env_ql_spec)
                   : -1;
       if (ql_spec >= 0) {
@@ -3190,7 +3395,10 @@ bool place(Engine::Impl& e) {
   VX_CK(cudaMemGetInfo(&free_b, &total_b));
   s.stage->place(popularity(e, s.cfg.auto_pop_cache_path), e.link_gbs, free_b);
   finish_placement(e, s);
-  g_states.emplace_back(&e, owned_state.get());
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    g_states.emplace_back(&e, owned_state.get());
+  }
   owned_state.release();
   return true;
 }
@@ -3248,8 +3456,8 @@ bool step(Step st, StepCtx& c) {
   if (!gs->cfg.layer_topk.empty()) e.need("s3_layer_topk", kern::kAnyFormat, R);
   offload::DeviceView v = view(e);
   if (c.kind == WindowKind::Tree || gs->prune_test_row >= 0) v.prune = gs->prune;
-  // the online mean gates read mw, which the fused dense-track HC mix does not write
-  if (e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;  // the engine's own decision for hc_mix (the fused path writes no mw)
+  // the online mean gates read mw, which the fused dense-track / Q8S HC mix does not write
+  if (e.hc_q8s_will_run(w.hc_ffn) || e.hc_fused(w.hc_ffn, R)) v.mw = nullptr;
   sg.ffn_mixed(l, R, c.st, v);
   e.gemv({{&w.router, e.rlog, e.D.n_expert, EPI_NONE}, {&w.shg, e.shl, 1, EPI_NONE}}, e.mixed, e.D.H, R);
   if (sg.pull_async()) v.cell_ptr_pull = e.cell_ptr_pull;
@@ -3289,16 +3497,17 @@ bool step(Step st, StepCtx& c) {
   return true;
 }
 
-std::pair<size_t, size_t> pipeline_bounds(const Engine::Impl& eng) {
+std::vector<std::pair<const Engine::Impl*, State*>> pipeline_snapshot(const Engine::Impl& eng) {
+  std::lock_guard<std::mutex> lk(g_states_mu);
   size_t self_idx = g_states.size();
   for (size_t i = 0; i < g_states.size(); ++i)
     if (g_states[i].first == &eng) { self_idx = i; break; }
-  if (self_idx == g_states.size()) return {0, 0};
+  if (self_idx == g_states.size()) return {};
   size_t b = self_idx;
   while (b > 0 && !g_states[b].first->first_stage) --b;
   size_t ed = self_idx + 1;
   while (ed < g_states.size() && !g_states[ed - 1].first->last_stage) ++ed;
-  return {b, ed};
+  return {g_states.begin() + static_cast<std::ptrdiff_t>(b), g_states.begin() + static_cast<std::ptrdiff_t>(ed)};
 }
 
 void begin_window(Engine::Impl& e, const WindowIn& w) {
@@ -3319,8 +3528,8 @@ void begin_window(Engine::Impl& e, const WindowIn& w) {
     if (!s || !*s || std::strcmp(s, "auto") == 0) return -1;
     return std::atoi(s);
   }();
-  const auto [pb, pe] = pipeline_bounds(e);
-  const size_t p_stages = pe > pb ? (pe - pb) : 1;
+  const auto pipe = pipeline_snapshot(e);
+  const size_t p_stages = pipe.empty() ? 1 : pipe.size();
   const bool l1_pw_on = (l1_pw_env >= 0 ? (l1_pw_env == 1 || l1_pw_env == 2) : (p_stages > 1)) && (p_stages > 1);
   bool defer_cpu = false;
   uint32_t* next_wo = nullptr;
@@ -3328,10 +3537,9 @@ void begin_window(Engine::Impl& e, const WindowIn& w) {
   const bool handoff_s7 = multi_s7 && !e.s7_wavefront && !(l1_pw_on && w.kind == WindowKind::Tree);
   if (handoff_s7) {
     bool found_self = false;
-    for (size_t i = pb; i < pe; ++i) {
-      State* st = g_states[i].second;
+    for (const auto& [pe_impl, st] : pipe) {
       const bool has_cpu = st && st->stage && !st->stage->all_vram_static() && shares_cpu_cores(gs, st);
-      if (g_states[i].first == &e) {
+      if (pe_impl == &e) {
         found_self = true;
       } else if (!found_self) {
         if (has_cpu) defer_cpu = true;
@@ -3353,16 +3561,16 @@ void begin_window(Engine::Impl& e, const WindowIn& w) {
       if (std::find(reqs.begin(), reqs.end(), r.req) == reqs.end()) reqs.push_back(r.req);
     gs->stage->set_window_mode(static_cast<int>(reqs.size()), s7_opt_env() ? 1 : static_cast<int>(p_stages));
   }
-  gs->t0 = static_cast<double>(platform::now_ns()) * 1e-3;
+  gs->t0.store(static_cast<double>(platform::now_ns()) * 1e-3, std::memory_order_relaxed);
 }
 
 void end_window(Engine::Impl& e, const WindowIn& w, StepOut&) {
   State* gs = state_of(e);
   if (!gs || !serves(w.kind)) return;
   const double now_us = static_cast<double>(platform::now_ns()) * 1e-3;
-  const double win_us = now_us - gs->t0;
-  const auto [pb, pe] = pipeline_bounds(e);
-  const size_t p_stages = pe > pb ? (pe - pb) : 1;
+  const double win_us = now_us - gs->t0.load(std::memory_order_relaxed);
+  const auto pipe = pipeline_snapshot(e);
+  const size_t p_stages = pipe.empty() ? 1 : pipe.size();
   if (s7_opt_env() && p_stages > 1) {
     auto shares_cpu_cores = [](const State* a, const State* b) {
       if (!a || !b) return false;
@@ -3380,12 +3588,13 @@ void end_window(Engine::Impl& e, const WindowIn& w, StepOut&) {
     const bool handoff_s7 = !e.s7_wavefront && !(l1_pw_on && w.kind == WindowKind::Tree);
     gs->stage->close_cpu_window();
     bool found_self = false;
-    for (size_t i = pb; i < pe; ++i) {
-      if (g_states[i].first == &e) {
+    for (size_t i = 0; i < pipe.size(); ++i) {
+      if (pipe[i].first == &e) {
         found_self = true;
-        if (i + 1 < pe && g_states[i + 1].second) g_states[i + 1].second->t0 = now_us;
+        if (i + 1 < pipe.size() && pipe[i + 1].second)
+          pipe[i + 1].second->t0.store(now_us, std::memory_order_relaxed);
       } else if (found_self && handoff_s7) {
-        State* ngs = g_states[i].second;
+        State* ngs = pipe[i].second;
         if (ngs && ngs->stage && !ngs->stage->all_vram_static() && shares_cpu_cores(gs, ngs)) {
           ngs->stage->open_cpu_window();
           break;
@@ -3413,79 +3622,109 @@ namespace vx::offload {
 // Legacy helpers for serialized PP. The last-begun stage and broadcast controls are not a lane/window API.
 MoeStage* stage_for_engine(uint64_t engine_id) {
   if (engine_id == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(vx::gpu::s3track::g_states_mu);
   for (const auto& entry : vx::gpu::s3track::g_states)
     if (entry.first->engine_id == engine_id && entry.second->materialized) return entry.second->stage.get();
   return nullptr;
 }
 void set_tier_window_for_engine(uint64_t engine_id, const std::vector<std::pair<int, double>>& rows) {
   using namespace vx::gpu::s3track;
-  for (const auto& entry : g_states) {
-    if (entry.first->engine_id != engine_id) continue;
-    State& s = *entry.second;
-    if (!s.stage || !s.materialized || !s.tier || rows.empty())
-      fail("s3: direct tier window needs its materialized owner and actual request rows");
-    s.stage->set_conv_rows(rows);  // owned copy, never the S2 host-input pointer
-    s.stage->set_window_mode(static_cast<int>(rows.size()), static_cast<int>(g_states.size()));
-    return;
+  State* found = nullptr;
+  size_t n_states = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    n_states = g_states.size();
+    for (const auto& entry : g_states) {
+      if (entry.first->engine_id == engine_id) { found = entry.second; break; }
+    }
   }
-  fail("s3: direct tier window has no stage for engine {}", engine_id);
+  if (!found) fail("s3: direct tier window has no stage for engine {}", engine_id);
+  State& s = *found;
+  if (!s.stage || !s.materialized || !s.tier || rows.empty())
+    fail("s3: direct tier window needs its materialized owner and actual request rows");
+  s.stage->set_conv_rows(rows);  // owned copy, never the S2 host-input pointer
+  s.stage->set_window_mode(static_cast<int>(rows.size()), static_cast<int>(n_states));
 }
 void end_tier_conversation_for_engine(uint64_t engine_id, int conv) {
   using namespace vx::gpu::s3track;
-  for (const auto& entry : g_states) {
-    if (entry.first->engine_id != engine_id) continue;
-    State& s = *entry.second;
-    if (!s.stage || !s.materialized || !s.tier)
-      fail("s3: direct tier close needs its materialized owner");
-    s.tier->end_conversation(conv);  // after the standalone main window and its after_sync have ended
-    return;
+  State* found = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    for (const auto& entry : g_states) {
+      if (entry.first->engine_id == engine_id) { found = entry.second; break; }
+    }
   }
-  fail("s3: direct tier close has no stage for engine {}", engine_id);
+  if (!found) fail("s3: direct tier close has no stage for engine {}", engine_id);
+  State& s = *found;
+  if (!s.stage || !s.materialized || !s.tier)
+    fail("s3: direct tier close needs its materialized owner");
+  s.tier->end_conversation(conv);  // after the standalone main window and its after_sync have ended
 }
 void demand_gate_for_engine(uint64_t engine_id, int local_layer, cudaStream_t st, const DeviceView& view) {
   using namespace vx::gpu::s3track;
-  for (const auto& entry : g_states) {
-    if (entry.first->engine_id != engine_id) continue;
-    State& s = *entry.second;
-    if (!s.stage || !s.materialized ||
-        local_layer < 0 || local_layer >= s.cfg.n_layers || !view.hdr || !view.rows || !view.chosen)
-      fail("s3: direct demand gate requires actual layer/window/row/routing bindings");
-    if (!s.tier) return;
-    // Only the actual SSD gate needs the fixed-mask certificate. Request/window
-    // tail is valid without a tier and intentionally cannot certify a fixed mask.
-    if (!s.stage->fixed_loss_binding().ready)
-      fail("s3: direct SSD demand gate requires actual fixed-loss bindings");
-    auto gate = s.gate;  // immutable owner and table bindings; never retain the caller row pointer
-    gate.rows = static_cast<const exec::Row*>(view.rows);
-    gate.rows_cap = std::min(gate.rows_cap, s.cfg.max_rows);
-    if (s.stage->async_gate_active() && view.cell_ptr_pull)
-      tier::ssd_gate_post(gate, static_cast<const exec::WindowHeader*>(view.hdr), local_layer, view.chosen,
-                          s.stage->ssd_pend_device(), st);
-    else
-      tier::ssd_gate(gate, static_cast<const exec::WindowHeader*>(view.hdr), local_layer, view.chosen, st);
-    VX_CK(cudaGetLastError());
-    return;
+  State* found = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_states_mu);
+    for (const auto& entry : g_states) {
+      if (entry.first->engine_id == engine_id) { found = entry.second; break; }
+    }
   }
-  fail("s3: direct demand gate has no stage for engine {}", engine_id);
+  if (!found) fail("s3: direct demand gate has no stage for engine {}", engine_id);
+  State& s = *found;
+  if (!s.stage || !s.materialized ||
+      local_layer < 0 || local_layer >= s.cfg.n_layers || !view.hdr || !view.rows || !view.chosen)
+    fail("s3: direct demand gate requires actual layer/window/row/routing bindings");
+  if (!s.tier) return;
+  if (!s.stage->fixed_loss_binding().ready)
+    fail("s3: direct SSD demand gate requires actual fixed-loss bindings");
+  auto gate = s.gate;  // immutable owner and table bindings; never retain the caller row pointer
+  gate.rows = static_cast<const exec::Row*>(view.rows);
+  gate.rows_cap = std::min(gate.rows_cap, s.cfg.max_rows);
+  if (s.stage->async_gate_active() && view.cell_ptr_pull)
+    tier::ssd_gate_post(gate, static_cast<const exec::WindowHeader*>(view.hdr), local_layer, view.chosen,
+                        s.stage->ssd_pend_device(), st);
+  else
+    tier::ssd_gate(gate, static_cast<const exec::WindowHeader*>(view.hdr), local_layer, view.chosen, st);
+  VX_CK(cudaGetLastError());
 }
 
 MoeStage* current_stage() {
   using namespace vx::gpu::s3track;
-  if (g_last) return g_last->stage.get();
+  std::lock_guard<std::mutex> lk(g_states_mu);
+  if (g_last) {
+    bool alive = false;
+    for (const auto& entry : g_states) {
+      if (entry.second == g_last) {
+        alive = entry.second->materialized;
+        break;
+      }
+    }
+    if (alive) return g_last->stage.get();
+    g_last = nullptr;
+  }
   for (const auto& entry : g_states)
     if (entry.second->materialized) return entry.second->stage.get();
   return nullptr;
 }
 void set_tree_prune(const TreePrune& p) {
+  std::lock_guard<std::mutex> lk(vx::gpu::s3track::g_states_mu);
   for (const auto& entry : vx::gpu::s3track::g_states) entry.second->prune = p;
 }
 void hold_placement(bool on) {
-  for (const auto& entry : vx::gpu::s3track::g_states)
-    if (entry.second->materialized) entry.second->stage->hold(on);
+  std::vector<vx::gpu::s3track::State*> snap;
+  {
+    std::lock_guard<std::mutex> lk(vx::gpu::s3track::g_states_mu);
+    for (const auto& entry : vx::gpu::s3track::g_states)
+      if (entry.second->materialized) snap.push_back(entry.second);
+  }
+  for (auto* s : snap) s->stage->hold(on);
 }
 void note_pinned(uint64_t bytes, const std::string& what) { vx::gpu::s3track::ext_pinned().push_back({bytes, what}); }
 void reset_process_state() {
-  if (!vx::gpu::s3track::g_states.empty()) fail("s3: reset_process_state with a loaded engine");
+  {
+    std::lock_guard<std::mutex> lk(vx::gpu::s3track::g_states_mu);
+    if (!vx::gpu::s3track::g_states.empty()) fail("s3: reset_process_state with a loaded engine");
+  }
   vx::gpu::s3track::ext_pinned().clear();
   offload::cpu::set_down_sparsity(0.f);
   offload::cpu::set_prefetch(0, 32);
@@ -3494,9 +3733,14 @@ void reset_process_state() {
 }
 SsdRegime ssd_regime() {
   SsdRegime r;
-  for (const auto& entry : vx::gpu::s3track::g_states) {
-    if (!entry.second->materialized || !entry.second->stage) continue;
-    const SsdRegime x = entry.second->stage->regime();
+  std::vector<vx::gpu::s3track::State*> snap;
+  {
+    std::lock_guard<std::mutex> lk(vx::gpu::s3track::g_states_mu);
+    for (const auto& entry : vx::gpu::s3track::g_states)
+      if (entry.second->materialized && entry.second->stage) snap.push_back(entry.second);
+  }
+  for (auto* s : snap) {
+    const SsdRegime x = s->stage->regime();
     if (!r.stage || x.ssd_only > r.ssd_only) r = x;
   }
   return r;

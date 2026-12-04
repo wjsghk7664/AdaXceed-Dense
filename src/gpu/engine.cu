@@ -5,23 +5,34 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <format>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
+#include <string>
 #include <thread>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #if defined(__linux__)
+#include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
 #endif
@@ -135,12 +146,12 @@ void launch_gemv(int type, const GemvArgs& a, cudaStream_t s) {
   return gemv_supported(type);
 }
 void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                           const Dims& d, float* h, int cells, cudaStream_t s) {
+                           const Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr) {
   if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
-    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s);
+    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
   // Convert a lane-layout tensor (L4 layout-marked type) back to canonical GGUF rows in lane scratch for row decoding
   if (vx::kern::lane::is_lane(type)) {
-    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s);
+    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
     type = vx::kern::lane::base(type);
   }
   if (d.H / 32 % 16) {
@@ -291,7 +302,17 @@ void Engine::stage_run(const WindowIn& w, bool timed) { impl_->stage_run(w, time
 void Engine::launch_staged_run() { impl_->launch_staged_run(); }
 bool Engine::s1_logits_deferred(int R) const { return impl_->s1_dist_argmax_on(R); }
 void Engine::materialize_s1_logits(int R) {
-  if (!impl_->tp_dense_active) return;
+  if (!impl_ || !impl_->tp_dense_active) return;
+  int prev = -1;
+  const bool restore = (cudaGetDevice(&prev) == cudaSuccess && prev != impl_->cfg.device);
+  struct DevGuard {
+    int dev;
+    bool restore;
+    ~DevGuard() {
+      if (restore) (void)cudaSetDevice(dev);
+    }
+  } guard{prev, restore};
+  VX_CK(cudaSetDevice(impl_->cfg.device));
   s7track::tp_push_gather_logits(*impl_, impl_->d_hdr, impl_->tp_sync_logits() + 10, R, impl_->logits_local,
                                  impl_->tp_head_off, impl_->head.nrows, impl_->D.vocab,
                                  impl_->last_stage ? impl_->logits : nullptr, 0, impl_->st);

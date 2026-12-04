@@ -12,8 +12,10 @@
 //     integer (kvalues + 128 as a byte, 1024 + 128 bias); the scale d (ls - 32) is exact in fp32.
 // Column map (all three, as Q6_K): in half n (128 columns) quadpair qp, sub-step hs, k-step m: columns
 // 128 n + 64 hs + 16 qp + 4 m + 0..3; that 16-column group lies inside the 32-column sub-block 4 n + 2 hs + (qp >> 1).
+#include <atomic>
 #include <cstdlib>
 #include <type_traits>
+#include <utility>
 
 #include "kern/dense_tc2_v3.cuh"
 

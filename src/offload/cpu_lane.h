@@ -10,6 +10,7 @@
 //  - Idle workers spin on the progress word, back off with pause, then park (sleep flag / no windows).
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <memory>
 #include <mutex>

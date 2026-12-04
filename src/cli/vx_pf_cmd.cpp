@@ -13,6 +13,7 @@
 // each alone; --decode-check N prefills all but the last N tokens and teacher-forces those N through the decode path
 // (Engine::step) to check the state hand-off. --bench measures TTFT (tokens in -> first token out) per prompt.
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -54,27 +55,119 @@ std::vector<std::string> split(const std::string& s, char c) {
   }
   return out;
 }
-std::vector<int> int_list(const std::string& s) {
+int parse_strict_int(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  int v = 0;
+  try {
+    v = std::stoi(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return v;
+}
+
+int64_t parse_strict_i64(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  long long v = 0;
+  try {
+    v = std::stoll(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected 64-bit integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return static_cast<int64_t>(v);
+}
+
+uint64_t parse_strict_u64(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty() || s[0] == '-') fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
+  size_t end_pos = 0;
+  unsigned long long v = 0;
+  try {
+    v = std::stoull(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected non-negative 64-bit integer, got '{}'", label, raw);
+  }
+  if (end_pos != s.size()) fail("{}: trailing characters in integer '{}'", label, raw);
+  return static_cast<uint64_t>(v);
+}
+
+double parse_strict_double(const std::string& raw, const char* label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  const std::string s = raw.substr(b, e - b);
+  if (s.empty()) fail("{}: expected finite number, got '{}'", label, raw);
+  size_t end_pos = 0;
+  double v = 0.0;
+  try {
+    v = std::stod(s, &end_pos);
+  } catch (const std::exception&) {
+    fail("{}: expected finite number, got '{}'", label, raw);
+  }
+  if (end_pos != s.size() || !std::isfinite(v)) fail("{}: expected finite number, got '{}'", label, raw);
+  return v;
+}
+
+std::vector<int> int_list(const std::string& s, const char* flag = "list") {
+  constexpr int kMaxId = 65535;
+  constexpr size_t kMaxExpanded = 4096;
   std::vector<int> out;
   for (const auto& part : split(s, ',')) {
     const size_t d = part.find('-');
-    if (d == std::string::npos) out.push_back(std::stoi(part));
-    else
-      for (int i = std::stoi(part.substr(0, d)); i <= std::stoi(part.substr(d + 1)); ++i) out.push_back(i);
+    if (d == std::string::npos) {
+      const int id = parse_strict_int(part, flag);
+      if (id < 0 || id > kMaxId) fail("{} {}: index out of range [0, {}]", flag, id, kMaxId);
+      if (out.size() >= kMaxExpanded) fail("{}: exceeds maximum of {} entries", flag, kMaxExpanded);
+      out.push_back(id);
+    } else {
+      if (part.find('-', d + 1) != std::string::npos) fail("{}: invalid range '{}'", flag, part);
+      const int lo = parse_strict_int(part.substr(0, d), flag);
+      const int hi = parse_strict_int(part.substr(d + 1), flag);
+      if (lo < 0 || hi < lo || hi > kMaxId) {
+        fail("{}: invalid range '{}' (expected 0 <= lo <= hi <= {})", flag, part, kMaxId);
+      }
+      const size_t span = static_cast<size_t>(hi - lo) + 1;
+      if (span > kMaxExpanded || out.size() + span > kMaxExpanded) {
+        fail("{}: range '{}' exceeds maximum of {} entries", flag, part, kMaxExpanded);
+      }
+      for (int i = lo; i <= hi; ++i) out.push_back(i);
+    }
   }
   return out;
 }
 std::vector<int32_t> read_ids(const std::string& path) {
-  std::ifstream f(path);
+  std::ifstream f(platform::utf8_path(path));
   if (!f) fail("cannot read {}", path);
   std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
   std::vector<int32_t> ids;
+  auto push_id = [&](const std::string& tok) {
+    const int64_t v = parse_strict_i64(tok, path.c_str());
+    if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+      fail("{}: token id {} out of int32 range", path, v);
+    }
+    ids.push_back(static_cast<int32_t>(v));
+  };
   std::string cur;
   for (char ch : s) {
     if ((ch >= '0' && ch <= '9') || ch == '-') cur += ch;
-    else if (!cur.empty()) ids.push_back(std::stoi(cur)), cur.clear();
+    else if (!cur.empty()) push_id(cur), cur.clear();
   }
-  if (!cur.empty()) ids.push_back(std::stoi(cur));
+  if (!cur.empty()) push_id(cur);
   return ids;
 }
 double now() { return static_cast<double>(platform::now_ns()) * 1e-9; }
@@ -86,6 +179,7 @@ struct Kl {
   double lr = 0, lt = 0;  // log-sum-exp of the reference / tested logits
 };
 Kl kl_ref(const float* ref, const float* lg, size_t V) {
+  if (V == 0) return {};
   auto lse = [&](const float* v, size_t& am) {
     double m = v[0];
     am = 0;
@@ -139,22 +233,31 @@ bool s3_repro_requested(const gpu::Config& c) {
 
 gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   gpu::Config c;
-  c.device = std::stoi(get(o, "device", "0"));
-  c.max_requests = std::stoi(get(o, "max-requests", std::to_string(std::max<size_t>(2, n_prompts))));
-  c.max_context = std::stoi(get(o, "max-context", std::to_string(longest + 64)));
-  c.max_rows = std::stoi(get(o, "max-rows", "8"));
-  c.expert_vram_gb = std::stod(get(o, "expert-vram-gb", "-1"));
-  c.expert_ram_gb = std::stod(get(o, "expert-ram-gb", "-1"));
-  c.vram_margin_gb = std::stod(get(o, "vram-margin-gb", "0.5"));
+  c.device = parse_strict_int(get(o, "device", "0"), "--device");
+  if (c.device < 0) fail("--device {}: expected >= 0", c.device);
+  c.max_requests = parse_strict_int(get(o, "max-requests", std::to_string(std::max<size_t>(2, n_prompts))), "--max-requests");
+  if (c.max_requests < 1 || c.max_requests > 4096) fail("--max-requests {}: expected in [1, 4096]", c.max_requests);
+  c.max_context = parse_strict_int(get(o, "max-context", std::to_string(longest + 64)), "--max-context");
+  if (c.max_context < 2) fail("--max-context {}: expected >= 2", c.max_context);
+  c.max_rows = parse_strict_int(get(o, "max-rows", "8"), "--max-rows");
+  if (c.max_rows < 1 || c.max_rows > 65536) fail("--max-rows {}: expected in [1, 65536]", c.max_rows);
+  c.expert_vram_gb = parse_strict_double(get(o, "expert-vram-gb", "-1"), "--expert-vram-gb");
+  if (c.expert_vram_gb > 1e6) fail("--expert-vram-gb {}: expected <= 1000000", c.expert_vram_gb);
+  c.expert_ram_gb = parse_strict_double(get(o, "expert-ram-gb", "-1"), "--expert-ram-gb");
+  if (c.expert_ram_gb > 1e6) fail("--expert-ram-gb {}: expected <= 1000000", c.expert_ram_gb);
+  c.vram_margin_gb = parse_strict_double(get(o, "vram-margin-gb", "0.5"), "--vram-margin-gb");
+  if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
+    fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
   c.popularity = get(o, "popularity");
-  c.load_threads = std::stoi(get(o, "load-threads", "16"));
-  if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"));
+  c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
+  if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
+  if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
   const std::string m = get(o, "mode", "default");
   if (m == "exact") c.sel.mode = kern::Mode::Exact;
   else if (m == "reproducible") c.sel.mode = kern::Mode::Reproducible;
   else if (m == "default") c.sel.mode = kern::Mode::Default;
   else fail("--mode {}: exact, reproducible or default", m);
-  c.sel.verify = has(o, "verify");
+  c.sel.verify = has(o, "verify") && get(o, "verify", "1") != "0";
   const std::string dis = get(o, "disable", "");
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), dis, has(o, "disable"));
   if (has(o, "disable") && dis != "none") c.sel.disable = kern::split_selection_csv(dis, "--disable");
@@ -205,17 +308,23 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
 
 gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   gpu::PfConfig p;
-  p.chunk = std::stoi(get(o, "chunk", "16384"));
-  p.sub = std::stoi(get(o, "sub", "4096"));
-  p.bufs = std::stoi(get(o, "bufs", "2"));
+  p.chunk = parse_strict_int(get(o, "chunk", "16384"), "--chunk");
+  if (p.chunk < 1) fail("--chunk {}: expected >= 1", p.chunk);
+  p.sub = parse_strict_int(get(o, "sub", "4096"), "--sub");
+  if (p.sub < 1) fail("--sub {}: expected >= 1", p.sub);
+  p.bufs = parse_strict_int(get(o, "bufs", "2"), "--bufs");
+  if (p.bufs != 1 && p.bufs != 2) fail("--bufs {}: expected 1 or 2", p.bufs);
   const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
   const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
                           !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
   p.hilo = !has(o, "single") && !opt_pf_hi;
   p.timing = has(o, "timing");
-  p.logit_rows = std::stoi(get(o, "logit-rows", "64"));
-  p.sel_rows = std::stoi(get(o, "sel-rows", "256"));
-  p.workspace_gb = std::stod(get(o, "workspace-gb", "-1"));
+  p.logit_rows = parse_strict_int(get(o, "logit-rows", "64"), "--logit-rows");
+  if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
+  p.sel_rows = parse_strict_int(get(o, "sel-rows", "256"), "--sel-rows");
+  if (p.sel_rows < 1) fail("--sel-rows {}: expected >= 1", p.sel_rows);
+  p.workspace_gb = parse_strict_double(get(o, "workspace-gb", "-1"), "--workspace-gb");
+  if (p.workspace_gb > 1e6) fail("--workspace-gb {}: expected <= 1000000", p.workspace_gb);
   const std::string idx = get(o, "idx", "tc");
   if (idx != "tc" && idx != "exact") fail("--idx {}: tc or exact", idx);
   p.idx_tc = idx == "tc";
@@ -250,14 +359,15 @@ void print_times(const char* what, size_t n, const gpu::PfTimes& t) {
       (l % 4 == 3 ? nq : ng) += 1;
       mx = std::max(mx, t.layer_s[l]);
     }
-    std::printf("  layers (GPU, per pass): GDN mean %.1f ms, QSA mean %.1f ms, max %.1f ms\n", ng ? gdn / ng / t.passes * 1e3 : 0.0,
-                nq ? qsa / nq / t.passes * 1e3 : 0.0, mx / t.passes * 1e3);
+    const double passes = t.passes > 0 ? static_cast<double>(t.passes) : 1.0;
+    std::printf("  layers (GPU, per pass): GDN mean %.1f ms, QSA mean %.1f ms, max %.1f ms\n", ng ? gdn / ng / passes * 1e3 : 0.0,
+                nq ? qsa / nq / passes * 1e3 : 0.0, mx / passes * 1e3);
   }
 }
 
 int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty()) fail("usage: vx pf-kcheck <model.gguf> [--rows N] [--timing]");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  if (pos.empty()) fail("usage: vx-prefill pf-kcheck <model.gguf> [--rows N] [--timing]");
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   gpu::Config c = engine_config(o, 256, 1);
   gpu::PfConfig pc = pf_config(o, c.sel);
@@ -270,7 +380,9 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   std::fflush(stdout);
   int f = 0;
   try {
-    f = pf.kernel_check(std::stoi(get(o, "rows", "64")), has(o, "timing"));
+    const int krows = parse_strict_int(get(o, "rows", "64"), "--rows");
+    if (krows < 1 || krows > 65536) fail("--rows {}: expected in [1, 65536]", krows);
+    f = pf.kernel_check(krows, has(o, "timing"));
   } catch (const std::exception& e) {
     std::fflush(stdout);
     std::fprintf(stderr, "prefill primary error: %s\n", e.what());
@@ -283,8 +395,8 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 }
 
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty() || !has(o, "prompts")) fail("usage: vx prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   struct P {
     std::string name;
@@ -298,6 +410,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, p.ids.size());
     ps.push_back(std::move(p));
   }
+  if (ps.empty()) fail("prefill: no prompt files specified");
   gpu::Config c = engine_config(o, longest, ps.size());
   gpu::PfConfig pc = pf_config(o, c.sel);
   if (!has(o, "bufs")) {
@@ -322,7 +435,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   std::printf("load %.1f s\n%s", now() - tl, eng.load_report().c_str());
   if (auto_size) {
     const gpu::PfStream st = gpu::pf_stream(eng);
-    const double t_row = std::stod(get(o, "t-row-us", "1000"));
+    const double t_row = parse_strict_double(get(o, "t-row-us", "1000"), "--t-row-us");
+    if (t_row <= 0.0) fail("--t-row-us {}: expected > 0", t_row);
     // the budget, but never more than the card has free after the load (minus 0.3 GB, the Prefiller's own rule): at
     // 256K the KV and the dense weights leave less than the bound even with no expert cached
     const double room = std::min(budget, st.free_bytes - 0.3e9);
@@ -346,8 +460,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   int fails = 0;
   try {
   if (has(o, "debug-layers")) {  // first N tokens of the first prompt
-    const int nd = std::stoi(get(o, "debug-layers"));
-    std::vector<int32_t> t(ps[0].ids.begin(), ps[0].ids.begin() + std::min<size_t>(nd, ps[0].ids.size()));
+    const int nd = parse_strict_int(get(o, "debug-layers"), "--debug-layers");
+    if (nd < 1) fail("--debug-layers {}: expected >= 1", nd);
+    std::vector<int32_t> t(ps[0].ids.begin(), ps[0].ids.begin() + std::min<size_t>(static_cast<size_t>(nd), ps[0].ids.size()));
     pf.debug_layers(t);
     return 0;
   }
@@ -376,8 +491,11 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     }
   if (has(o, "logits-out"))
     for (size_t i = 0; i < ps.size(); ++i) {
-      std::ofstream f(std::format("{}.{}.f32", get(o, "logits-out"), i), std::ios::binary);
+      const std::string out_p = std::format("{}.{}.f32", get(o, "logits-out"), i);
+      std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
+      if (!f) fail("cannot write {}", out_p);
       for (const auto& r : base[i].logits) f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
+      if (!f) fail("write failed for {}", out_p);
     }
   // 1. reference comparison (TF KL + argmax agreement per position)
   if (has(o, "kl-ref")) {
@@ -387,12 +505,12 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     // token, NLL of that token, argmax, KL(ref || prefill), and the reference's argmax and NLL.
     std::ofstream dump;
     if (has(o, "kl-dump")) {
-      dump.open(get(o, "kl-dump"));
+      dump.open(platform::utf8_path(get(o, "kl-dump")));
       if (!dump) fail("cannot write {}", get(o, "kl-dump"));
       dump << "seg\tpos\tnll\targmax\tkl\tref_argmax\tref_nll\n";
     }
     for (size_t i = 0; i < ps.size(); ++i) {
-      std::ifstream f(refs[i], std::ios::binary);
+      std::ifstream f(platform::utf8_path(refs[i]), std::ios::binary);
       if (!f) fail("cannot read {}", refs[i]);
       const auto& lg = base[i].logits;
       const size_t V = lg.empty() ? 0 : lg[0].size();
@@ -401,10 +519,12 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       size_t n = 0, agree = 0, first_dis = SIZE_MAX;
       std::vector<double> kls;
       for (size_t p = 0; p < lg.size(); ++p) {
-        if (!f.read(reinterpret_cast<char*>(rb.data()), static_cast<std::streamsize>(V * 4))) break;
+        if (V == 0 || !f.read(reinterpret_cast<char*>(rb.data()), static_cast<std::streamsize>(V * 4))) break;
         const Kl k = kl_ref(rb.data(), lg[p].data(), V);
         if (dump && p + 1 < ps[i].ids.size()) {
           const int32_t nx = ps[i].ids[p + 1];
+          if (nx < 0 || static_cast<size_t>(nx) >= V)
+            fail("kl-ref: prompt token {} at pos {} out of vocabulary bounds (0..{})", nx, p + 1, V);
           dump << std::format("{}\t{}\t{:.7f}\t{}\t{:.9g}\t{}\t{:.7f}\n", i, p, k.lt - lg[p][static_cast<size_t>(nx)], k.am, k.kl, k.ar,
                               k.lr - rb[static_cast<size_t>(nx)]);
         }
@@ -444,7 +564,10 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (has(o, "check-chunks")) {
     for (const auto& cs : split(get(o, "check-chunks"), ',')) {
       const auto parts = split(cs, ':');
-      const int ch = std::stoi(parts.at(0)), sb = parts.size() > 1 ? std::stoi(parts[1]) : 0;
+      if (parts.empty()) fail("--check-chunks: empty entry in '{}'", get(o, "check-chunks"));
+      const int ch = parse_strict_int(parts.at(0), "--check-chunks");
+      const int sb = parts.size() > 1 ? parse_strict_int(parts[1], "--check-chunks") : 0;
+      if (ch < 1 || sb < 0) fail("--check-chunks: invalid chunk:sub '{}'", cs);
       for (size_t i = 0; i < ps.size(); ++i) {
         const auto r = read_one(ps[i], ch, sb, nullptr);
         size_t diff, first;
@@ -478,6 +601,11 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       eng.close_request(r.req);
     }
   }
+  auto open_req = [&]() -> int {
+    const int rq = eng.open_request();
+    if (rq < 0) fail("prefill: no free request slot (--max-requests)");
+    return rq;
+  };
   // 3b. mixed window: prompt 0 read by the prefill while prompt 1's last token rides on the same pass as a decode row;
   // the decode row must give Engine::step's bits, the prefill rows those of prompt 0 alone
   if (has(o, "check-mixed") && ps.size() > 1 && keep) {
@@ -485,7 +613,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     std::vector<int32_t> head_b(B.begin(), B.end() - 1);
     auto prefill_b = [&]() {
       gpu::PfRequest r;
-      r.req = eng.open_request();
+      r.req = open_req();
       r.tokens = head_b;
       std::vector<gpu::PfRequest> v{r};
       pf.run(v);
@@ -499,7 +627,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     eng.close_request(rb);
     const int rb2 = prefill_b();
     std::vector<gpu::PfRequest> va(1);
-    va[0].req = eng.open_request();
+    va[0].req = open_req();
     va[0].tokens = ps[0].ids;
     va[0].all_logits = true;
     std::vector<gpu::PfDecodeRow> dr(1);
@@ -531,7 +659,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
     };
     for (size_t i = 0; i < ps.size(); ++i) {
-      const int rq = eng.open_request();
+      const int rq = open_req();
       gpu::WindowIn w;
       w.kind = gpu::WindowKind::Prefill;
       window_rows(w, rq, ps[i].ids);
@@ -550,7 +678,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       std::vector<int32_t> head_b(B.begin(), B.end() - 1);
       auto open_b = [&]() {
         gpu::PfRequest r;
-        r.req = eng.open_request();
+        r.req = open_req();
         r.tokens = head_b;
         std::vector<gpu::PfRequest> v{r};
         pf.run(v);
@@ -562,7 +690,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       eng.step({{rb, B.back(), true}}, next, &lref);
       eng.close_request(rb);
       const int rb2 = open_b();
-      const int ra = eng.open_request();
+      const int ra = open_req();
       gpu::WindowIn w;
       w.kind = gpu::WindowKind::Mixed;
       window_rows(w, ra, ps[0].ids);
@@ -585,13 +713,14 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   }
   // 4. hand-off to the decode path: prefill all but the last N tokens, teacher-force those N with Engine::step
   if (has(o, "decode-check")) {
-    const int nd = std::stoi(get(o, "decode-check"));
+    const int nd = parse_strict_int(get(o, "decode-check"), "--decode-check");
+    if (nd <= 0) fail("--decode-check must be > 0, got {}", nd);
     const auto refs = has(o, "kl-ref") ? split(get(o, "kl-ref"), ',') : std::vector<std::string>{};
     for (size_t i = 0; i < ps.size(); ++i) {
       const auto& ids = ps[i].ids;
       if (static_cast<int>(ids.size()) <= nd) continue;
       gpu::PfRequest r;
-      r.req = eng.open_request();
+      r.req = open_req();
       r.tokens.assign(ids.begin(), ids.end() - nd);
       std::vector<gpu::PfRequest> v{r};
       pf.run(v);
@@ -604,7 +733,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       }
       eng.close_request(v[0].req);
       if (refs.empty()) continue;
-      std::ifstream f(refs[i], std::ios::binary);
+      std::ifstream f(platform::utf8_path(refs[i]), std::ios::binary);
+      if (!f) fail("cannot read {}", refs[i]);
       const size_t V = lg[0].size();
       f.seekg(static_cast<std::streamoff>((ids.size() - nd) * V * 4));
       std::vector<float> rb(V);
@@ -625,18 +755,19 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // through Engine::step (the S1 path, which matches src/ref to fp32 rounding) against the prefill's logits of the last K
   // positions; with fp16 KV both paths round the same KV, so the difference is the prefill's own arithmetic
   if (has(o, "oracle-decode")) {
-    const int K = std::stoi(get(o, "oracle-decode"));
+    const int K = parse_strict_int(get(o, "oracle-decode"), "--oracle-decode");
+    if (K <= 0) fail("--oracle-decode must be > 0, got {}", K);
     for (size_t i = 0; i < ps.size(); ++i) {
       const auto& ids = ps[i].ids;
       const size_t n = ids.size(), k0 = n > static_cast<size_t>(K) ? n - K : 0;
       gpu::PfRequest r;
-      r.req = eng.open_request();
+      r.req = open_req();
       r.tokens = ids;
       r.all_logits = true;
       std::vector<gpu::PfRequest> v{r};
       pf.run(v);
       eng.close_request(v[0].req);
-      const int rd = eng.open_request();
+      const int rd = open_req();
       const double t0 = now();
       double sum = 0, mx = 0;
       size_t agree = 0, cnt = 0;
@@ -658,11 +789,12 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   }
   // 5. TTFT benchmark: tokens in -> first token out, last row only
   if (has(o, "bench")) {
-    const int rep = std::max(1, std::stoi(get(o, "bench", "2")));  // --bench N: N runs per prompt
+    const int rep = parse_strict_int(get(o, "bench", "2"), "--bench");
+    if (rep < 1) fail("--bench {}: expected >= 1", rep);
     for (size_t i = 0; i < ps.size(); ++i)
       for (int k = 0; k < rep; ++k) {
         gpu::PfRequest r;
-        r.req = eng.open_request();
+        r.req = open_req();
         r.tokens = ps[i].ids;
         std::vector<gpu::PfRequest> v{r};
         const gpu::PfTimes t = pf.run(v);
@@ -679,7 +811,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // the decode token gaps while the prefill runs (p50 / p95 / p99 / max), decode tokens, total tok/s.
   if (has(o, "mix")) {
     const auto spec = split(get(o, "mix"), ':');
-    const int nd = std::max(1, std::stoi(spec[0]));
+    if (spec.empty()) fail("--mix: expected D[:MODES], got empty string");
+    const int nd = parse_strict_int(spec[0], "--mix");
+    if (nd < 1 || nd > 4096) fail("--mix: decode request count {} out of range [1, 4096]", nd);
     const auto modes = split(spec.size() > 1 ? spec[1] : std::string("sep,k1"), ',');
     const auto& longp = ps[0].ids;
     const auto& shp = ps.size() > 1 ? ps[1].ids : ps[0].ids;
@@ -688,7 +822,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
     std::vector<int32_t> dtok(nd);
     for (int i = 0; i < nd; ++i) {  // the decode requests: a short prefill each
       gpu::PfRequest r;
-      r.req = eng.open_request();
+      r.req = open_req();
       r.tokens.assign(shp.begin(), shp.begin() + static_cast<std::ptrdiff_t>(sh));
       std::vector<gpu::PfRequest> v{r};
       pf.run(v);
@@ -720,12 +854,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
         const double t1 = now();
         g.push_back(t1 - t), t = t1;
       }
-      dec_us = pct(g, 0.5) * 1e6;
-      std::printf("mix decode alone: %d request(s), %s, %.1f tok/s per request\n", nd, gaps_line(g).c_str(), 1.0 / pct(g, 0.5));
+      const double p50 = pct(g, 0.5);
+      dec_us = p50 * 1e6;
+      std::printf("mix decode alone: %d request(s), %s, %.1f tok/s per request\n", nd, gaps_line(g).c_str(), p50 > 0.0 ? 1.0 / p50 : 0.0);
     }
     for (const auto& m : modes) {
       gpu::PfRequest r;
-      r.req = eng.open_request();
+      r.req = open_req();
       r.tokens = longp;
       std::vector<gpu::PfRequest> v{r};
       std::vector<double> g;
@@ -747,19 +882,27 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
         double layer_started = now();
         bool more = true;
         if (m[0] == 'k') {
-          k = std::max(1, std::stoi(m.substr(1)));
+          k = parse_strict_int(m.substr(1), "--mix");
+          if (k < 1) fail("--mix: kN requires N >= 1, got {}", m);
         } else {  // the second layer alone gives the layer time of this chunk (the first one also prepares the pass)
           more = pf.advance(1, true);
           layer_started = now();
           if (more) more = pf.advance(1, true);
-          const double layer_us = (now() - layer_started) * 1e6;
+          const double layer_us = std::max(1e-3, (now() - layer_started) * 1e6);
           if (m[0] == 'b') {
             gpu::MixPolicy mp;
-            mp.decode_gap_budget_us = std::stod(m.substr(1));
+            mp.decode_gap_budget_us = parse_strict_double(m.substr(1), "--mix");
+            if (!std::isfinite(mp.decode_gap_budget_us) || mp.decode_gap_budget_us <= 0.0 || mp.decode_gap_budget_us > 86400e6)
+              fail("--mix: bUS requires 0 < US <= 86400e6, got {}", m);
             k = gpu::pick_layers_per_yield(mp, layer_us, dec_us);
           } else {
-            const double phi = std::stod(m.substr(1));
-            k = std::max(1, static_cast<int>(std::lround(dec_us * (1 - phi) / (phi * layer_us))));
+            const double phi = parse_strict_double(m.substr(1), "--mix");
+            if (!std::isfinite(phi) || phi <= 0.0 || phi >= 1.0)
+              fail("--mix: fPHI requires 0 < PHI < 1, got {}", m);
+            const double raw_k = dec_us * (1.0 - phi) / (phi * layer_us);
+            const double max_k = static_cast<double>(std::max(1, mb.hp.n_layer));
+            const double clamped_k = std::isfinite(raw_k) ? std::clamp(raw_k, 1.0, max_k) : max_k;
+            k = std::max(1, static_cast<int>(std::lround(clamped_k)));
           }
           what = std::format("{} (layer {:.0f} us, decode window {:.0f} us -> k {})", m, layer_us, dec_us, k);
         }
@@ -777,13 +920,13 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       const double wall = now() - t0;
       eng.close_request(v[0].req);
       std::printf("mix %s: prefill %zu tokens TTFT %.3f s = %.1f tok/s | decode %d x %d tokens, %s | total %.1f tok/s\n", what.c_str(),
-                  longp.size(), tt.total_s, static_cast<double>(longp.size()) / tt.total_s, nd, dsteps, gaps_line(g).c_str(),
-                  static_cast<double>(longp.size() + static_cast<size_t>(nd) * dsteps) / wall);
+                  longp.size(), tt.total_s, tt.total_s > 0.0 ? static_cast<double>(longp.size()) / tt.total_s : 0.0, nd, dsteps, gaps_line(g).c_str(),
+                  wall > 0.0 ? static_cast<double>(longp.size() + static_cast<size_t>(nd) * dsteps) / wall : 0.0);
     }
     for (int i = 0; i < nd; ++i) eng.close_request(dreq[i]);
   }
   if (has(o, "warm-out")) {
-    std::ofstream f(get(o, "warm-out"));
+    std::ofstream f(platform::utf8_path(get(o, "warm-out")));
     f << "# layer expert rows value_us (prefill routing since load, by value)\n";
     for (const auto& h : pf.warm_hints()) f << h.layer << " " << h.expert << " " << h.rows << " " << h.value_us << "\n";
   }
@@ -809,8 +952,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
 // --bits-ref compares each prompt's logits byte for byte with an earlier run's --logits-out, and gives the KL if they
 // differ. Exit 0 when every request ran and matched.
 int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
-  if (pos.empty() || !has(o, "prompts")) fail("usage: vx pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail] ...");
-  const auto mf = gguf::ModelFiles::open(pos[0]);
+  if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail] ...");
+  const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_qwen4exp(mf);
   std::vector<std::string> names;
   std::vector<std::vector<int32_t>> ids;
@@ -827,7 +970,9 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;
   if (has(o, "hold-free-gb")) {
-    hold = gpu::pf_test_hold_vram(eng, std::stod(get(o, "hold-free-gb")));
+    const double hold_gb = parse_strict_double(get(o, "hold-free-gb"), "--hold-free-gb");
+    if (hold_gb < 0.0 || hold_gb > 1e6) fail("--hold-free-gb {}: expected in [0, 1000000]", hold_gb);
+    hold = gpu::pf_test_hold_vram(eng, hold_gb);
     std::printf("vram hold %.3f GB, leaving %s GB free\n", hold.bytes / 1e9, get(o, "hold-free-gb").c_str());
   }
   int failed = 0, mismatched = 0;
@@ -837,10 +982,14 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
       if (rq < 0) fail("pf-oomtest: no free request slot");
       gpu::WindowIn w;
       w.kind = gpu::WindowKind::Prefill;
-      const size_t tail = has(o, "logit-tail") ? std::stoul(get(o, "logit-tail")) : ids[i].size();  // rows that keep logits
+      const size_t tail = has(o, "logit-tail")
+                              ? static_cast<size_t>(std::min<uint64_t>(parse_strict_u64(get(o, "logit-tail"), "--logit-tail"),
+                                                                       static_cast<uint64_t>(ids[i].size())))
+                              : ids[i].size();  // rows that keep logits
+      const size_t logit_begin = ids[i].size() - tail;
       for (size_t p = 0; p < ids[i].size(); ++p)
         w.rows.push_back({rq, static_cast<int32_t>(p), 0, p ? static_cast<int32_t>(w.rows.size()) - 1 : -1, ids[i][p],
-                          exec::kRowCommit | (p + tail >= ids[i].size() ? exec::kRowLogits : 0u)});
+                          exec::kRowCommit | (p >= logit_begin ? exec::kRowLogits : 0u)});
       gpu::StepOut out;
       const double t0 = now();
       try {
@@ -860,12 +1009,16 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
       eng.close_request(rq);
       std::printf("request %s: %zu tokens in %.3f s, next %d\n", names[i].c_str(), ids[i].size(), dt, out.next.back());
       if (has(o, "logits-out")) {
-        std::ofstream f(std::format("{}.{}.f32", get(o, "logits-out"), i), std::ios::binary);
+        const std::string out_p = std::format("{}.{}.f32", get(o, "logits-out"), i);
+        std::ofstream f(platform::utf8_path(out_p), std::ios::binary);
+        if (!f) fail("cannot write {}", out_p);
         for (const auto& r : out.logits) f.write(reinterpret_cast<const char*>(r.data()), static_cast<std::streamsize>(r.size() * 4));
+        if (!f) fail("write failed for {}", out_p);
       }
       if (has(o, "bits-ref")) {
-        std::ifstream f(std::format("{}.{}.f32", get(o, "bits-ref"), i), std::ios::binary);
-        if (!f) fail("cannot read {}.{}.f32", get(o, "bits-ref"), i);
+        const std::string ref_p = std::format("{}.{}.f32", get(o, "bits-ref"), i);
+        std::ifstream f(platform::utf8_path(ref_p), std::ios::binary);
+        if (!f) fail("cannot read {}", ref_p);
         size_t diff = 0, n = 0;
         double kl_sum = 0, kl_max = 0;
         for (const auto& r : out.logits) {

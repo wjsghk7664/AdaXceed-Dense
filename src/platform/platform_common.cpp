@@ -83,9 +83,11 @@ IsaFlags isa_flags() {
     f.avx512bw = f.avx512f && (l7.b & (1u << 30));
     f.avx512vl = f.avx512f && (l7.b & (1u << 31));
     f.avx512vnni = f.avx512f && (l7.c & (1u << 11));
-    const Regs l71 = cpuid(7, 1);
-    f.avxvnni = f.avx2 && (l71.a & (1u << 4));
-    f.avx512bf16 = f.avx512f && (l71.a & (1u << 5));
+    if (l7.a >= 1) {
+      const Regs l71 = cpuid(7, 1);
+      f.avxvnni = f.avx2 && (l71.a & (1u << 4));
+      f.avx512bf16 = f.avx512f && (l71.a & (1u << 5));
+    }
   }
 #elif defined(VX_PLAT_ARM64)
   f.neon = true;  // Mandatory in ARMv8-A AArch64

@@ -1,6 +1,7 @@
 #pragma once
 // Candidate host protocol, NOT a substitute for S1/S5's real CPU/GPU/IO completion callbacks.
 // Single scheduler owner. Worker threads must post ACKs to that owner.
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <vector>

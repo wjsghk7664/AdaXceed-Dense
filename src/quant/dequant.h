@@ -19,7 +19,7 @@ bool dequant_l4_supported(uint32_t type);
 
 // Row r (ncols = 2560 values) of a lane-laid gate / up matrix whose first group is at mat; same values as the GGUF row
 // (48-50: dequant_row of the canonical row; 51-53: the NL3 reconstruction bit for bit).
-void dequant_row_l4(uint32_t type, const uint8_t* mat, int64_t r, float* dst, int64_t ncols);
+void dequant_row_l4(uint32_t type, const uint8_t* mat, int64_t r, float* dst, int64_t ncols, int64_t nrows = -1);
 
 float f16_to_f32(uint16_t h);
 float bf16_to_f32(uint16_t h);
