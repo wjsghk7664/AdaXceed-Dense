@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cuda_runtime.h>
 #include "kern/fitq_smem_dec.cuh"
+#include "kern/fitq_sp.cuh"
 #include "kern/pf_gemm.cuh"
 
 namespace vx::gpu {
