@@ -481,7 +481,6 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
       }
 
       auto run_hetero_dp = [&](bool require_full_vram) -> std::vector<int> {
-        const double inf = std::numeric_limits<double>::infinity();
         struct DpSt { double obj = std::numeric_limits<double>::infinity(); double sum_ms = 0.0; double max_ms = 0.0; int prev = -1; };
         std::vector<std::vector<DpSt>> dp(ng + 1, std::vector<DpSt>(static_cast<size_t>(NL + 1)));
         dp[0][0] = {0.0, 0.0, 0.0, -1};
