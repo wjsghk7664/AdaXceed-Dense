@@ -76,6 +76,7 @@ uint32_t parse_type_name(std::string_view s) {
   vx::fail("Unknown quantization type '{}' (expected FITQ_T2..T5, VTQ_T2..T5, NVFP4, MXFP4, MXFP8, Q8_0, F16, BF16)", s);
 }
 
+#if defined(AXD_HAVE_CUDA)
 struct LoadedPrompt {
   std::string label;
   std::string text;
@@ -163,6 +164,7 @@ std::vector<LoadedPrompt> load_prompt_items(const std::string& path) {
   }
   return out;
 }
+#endif  // AXD_HAVE_CUDA
 
 std::vector<int> parse_int_csv(std::string_view csv) {
   std::vector<int> out;
@@ -177,6 +179,7 @@ std::vector<int> parse_int_csv(std::string_view csv) {
   return out;
 }
 
+#if defined(AXD_HAVE_CUDA)
 std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::string>& specs,
                                                      const axd::model::DenseModelSpec& model_spec) {
   std::vector<axd::model::LoraAdapter> out;
@@ -190,6 +193,7 @@ std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::stri
   }
   return out;
 }
+#endif  // AXD_HAVE_CUDA
 
 void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
   const auto m = vx::parse_kv_mode(mode_str);
@@ -205,13 +209,13 @@ void apply_kv_mode_str(std::string_view mode_str, bool& kv_q8, bool& kv_fp4) {
   }
 }
 
+#if defined(AXD_HAVE_CUDA)
 const char* getenv_axd_vxd(const char* axd_name, const char* vxd_name) {
   if (const char* v = std::getenv(axd_name); v && *v) return v;
   if (const char* v = std::getenv(vxd_name); v && *v) return v;
   return nullptr;
 }
 
-#if defined(AXD_HAVE_CUDA)
 axd::plan::SplitPlan build_companion_drafter_plan(const axd::model::DenseModelSpec& draft_spec,
                                                   const axd::plan::HardwareEnvelope& hw,
                                                   const axd::plan::SplitPlan& target_plan,
