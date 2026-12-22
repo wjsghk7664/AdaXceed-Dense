@@ -3,6 +3,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <format>
 #include <map>
 #include <mutex>
 #include <new>
@@ -44,11 +47,22 @@ class MockBackend final : public Backend {
     std::vector<int32_t> ctx;
     std::vector<int> pages;
     int generated = 0;
+    bool on_host = false;
   };
 
  public:
   explicit MockBackend(const MockConfig& c) : c_(c) {
     if (c_.n_vocab <= 0) fail("mock backend: vocabulary size not set");
+    {
+      std::vector<int32_t> filtered_eos;
+      filtered_eos.reserve(c_.eos.size());
+      for (int32_t e : c_.eos) {
+        if (e >= 0 && e < c_.n_vocab &&
+            std::find(filtered_eos.begin(), filtered_eos.end(), e) == filtered_eos.end())
+          filtered_eos.push_back(e);
+      }
+      c_.eos = std::move(filtered_eos);
+    }
     info_.name = "mock";
     info_.n_vocab = c_.n_vocab;
     info_.eos = c_.eos;
@@ -56,17 +70,21 @@ class MockBackend final : public Backend {
     info_.max_context = c_.max_context;
     info_.max_rows = c_.max_rows;
     info_.snapshots = true;
+    info_.snapshots_survive_sleep = !c_.clear_snapshots_on_sleep;
     info_.snapshot_bytes = 0;
+    info_.kv_bytes_per_token = c_.kv_bytes_per_token;
     info_.drafter = c_.drafter;
     info_.mode = c_.mode.empty() ? "mock" : c_.mode;
     info_.page_tokens = std::max(1, c_.page_tokens);
     info_.radix_cache = (c_.kv_pool_pages >= 0);
+    info_.exact_prompt_reuse_only = c_.exact_prompt_reuse_only;
     slots_.resize(static_cast<size_t>(c_.max_slots));
     if (c_.kv_pool_pages >= 0) {
       page_ref_.assign(static_cast<size_t>(c_.kv_pool_pages), 0);
       free_pages_.reserve(static_cast<size_t>(c_.kv_pool_pages));
       for (int p = c_.kv_pool_pages - 1; p >= 0; --p) free_pages_.push_back(p);
     }
+    lora_adapters_ = c_.lora_adapters;
   }
   const BackendInfo& info() const override { return info_; }
 
@@ -116,6 +134,11 @@ class MockBackend final : public Backend {
     size_t n = 0;
     for (auto& it : items) {
       Slot& s = at(it.slot);
+      for (size_t ti = 0; ti < it.tokens.size(); ++ti) {
+        const int32_t tk = it.tokens[ti];
+        if (tk < 0 || tk >= c_.n_vocab)
+          fail_request(it.slot, "mock: prefill token {} at index {} outside vocabulary ({})", tk, ti, c_.n_vocab);
+      }
       if (s.ctx.size() + it.tokens.size() > static_cast<size_t>(c_.max_context))
         fail_request(it.slot, "mock: context full");
       ensure_kv_capacity(it.slot, s.ctx.size(), s.ctx.size() + it.tokens.size());
@@ -156,6 +179,7 @@ class MockBackend final : public Backend {
   void decode_wait(int lane) override {
     auto& th = lanes_.at(static_cast<size_t>(lane));
     if (th.joinable()) th.join();
+    if (c_.decode_wait_hook) c_.decode_wait_hook(lane);
   }
   ~MockBackend() override {
     for (auto& th : lanes_)
@@ -241,10 +265,25 @@ class MockBackend final : public Backend {
     if (f == prefixes_.end()) return false;
     Slot& s = at(slot);
     release_slot_pages(s);
+    if (f->second.on_host) {
+      const int need = pages_for(f->second.ctx.size());
+      std::vector<int> fresh;
+      fresh.reserve(static_cast<size_t>(need));
+      for (int p = 0; p < need; ++p) {
+        const int phys = alloc_page();
+        if (phys < 0) {
+          for (int fp : fresh) unref_page(fp);
+          return false;
+        }
+        fresh.push_back(phys);
+      }
+      s.pages = std::move(fresh);
+    } else {
+      s.pages = f->second.pages;
+      for (int phys : s.pages) ++page_ref_[static_cast<size_t>(phys)];
+    }
     s.ctx = f->second.ctx;
     s.generated = f->second.generated;
-    s.pages = f->second.pages;
-    for (int phys : s.pages) ++page_ref_[static_cast<size_t>(phys)];
     s.has_pending_root = true;
     {
       std::lock_guard lk(stat_mu_);
@@ -255,7 +294,9 @@ class MockBackend final : public Backend {
   void drop_prefix(PrefixId id) override {
     auto f = prefixes_.find(id);
     if (f == prefixes_.end()) return;
-    for (int phys : f->second.pages) unref_page(phys);
+    if (!f->second.on_host) {
+      for (int phys : f->second.pages) unref_page(phys);
+    }
     prefixes_.erase(f);
   }
   int prefix_position(PrefixId id) const override {
@@ -263,12 +304,73 @@ class MockBackend final : public Backend {
     return f == prefixes_.end() ? -1 : static_cast<int>(f->second.ctx.size());
   }
   uint64_t prefix_host_bytes(PrefixId id) const override {
-    if (id < 0) return static_cast<uint64_t>(prefixes_.size()) * 64ull;
-    return prefixes_.count(id) ? 64ull : 0ull;
+    auto bytes_of = [](const Prefix& pf) -> uint64_t {
+      return pf.on_host ? (64ull + static_cast<uint64_t>(pf.ctx.size()) * 16ull) : 64ull;
+    };
+    if (id < 0) {
+      uint64_t sum = 0;
+      for (const auto& [k, pf] : prefixes_) sum += bytes_of(pf);
+      return sum;
+    }
+    auto f = prefixes_.find(id);
+    return f == prefixes_.end() ? 0ull : bytes_of(f->second);
+  }
+  uint64_t prefix_demoted_bytes(PrefixId id) const override {
+    auto f = prefixes_.find(id);
+    return f == prefixes_.end() ? 0ull : (64ull + static_cast<uint64_t>(f->second.ctx.size()) * 16ull);
+  }
+  bool demote_prefix_to_ram(PrefixId id) override {
+    auto f = prefixes_.find(id);
+    if (f == prefixes_.end() || f->second.on_host) return false;
+    for (int phys : f->second.pages) unref_page(phys);
+    f->second.pages.clear();
+    f->second.on_host = true;
+    return true;
+  }
+  bool prefix_in_ram(PrefixId id) const override {
+    auto f = prefixes_.find(id);
+    return f != prefixes_.end() && f->second.on_host;
+  }
+  uint64_t prefix_compat_hash() const override {
+    uint64_t h = 0x4d4f434b50465831ULL ^ mix64(static_cast<uint64_t>(c_.n_vocab)) ^
+                 mix64(c_.salt + 0x9e3779b97f4a7c15ULL) ^ mix64(static_cast<uint64_t>(info_.page_tokens));
+    return h ? h : 1ULL;
+  }
+  std::vector<uint8_t> export_prefix_blob(PrefixId id) override {
+    auto f = prefixes_.find(id);
+    if (f == prefixes_.end()) return {};
+    const auto& pf = f->second;
+    std::vector<uint8_t> out(8 + pf.ctx.size() * sizeof(int32_t));
+    const uint32_t n = static_cast<uint32_t>(pf.ctx.size());
+    const int32_t gen = pf.generated;
+    std::memcpy(out.data(), &n, 4);
+    std::memcpy(out.data() + 4, &gen, 4);
+    if (!pf.ctx.empty()) std::memcpy(out.data() + 8, pf.ctx.data(), pf.ctx.size() * sizeof(int32_t));
+    return out;
+  }
+  PrefixId import_prefix_blob(const uint8_t* data, size_t n) override {
+    if (!data || n < 8) return -1;
+    uint32_t len = 0;
+    int32_t gen = 0;
+    std::memcpy(&len, data, 4);
+    std::memcpy(&gen, data + 4, 4);
+    if (8u + static_cast<size_t>(len) * sizeof(int32_t) != n) return -1;
+    Prefix pf;
+    pf.on_host = true;
+    pf.generated = gen;
+    pf.ctx.resize(len);
+    if (len > 0) std::memcpy(pf.ctx.data(), data + 8, static_cast<size_t>(len) * sizeof(int32_t));
+    const PrefixId id = next_prefix_++;
+    prefixes_[id] = std::move(pf);
+    return id;
   }
 
   bool sleep() override {
     sleeping_.store(true, std::memory_order_release);
+    if (c_.clear_snapshots_on_sleep) {
+      snaps_.clear();
+      next_snap_ = 1;
+    }
     return true;
   }
   bool wake() override {
@@ -276,6 +378,117 @@ class MockBackend final : public Backend {
     return true;
   }
   bool sleeping() const override { return sleeping_.load(std::memory_order_acquire); }
+  std::vector<LoraAdapterState> lora_adapters_state() const override {
+    std::lock_guard lk(lora_mu_);
+    return lora_adapters_;
+  }
+  std::string lora_json() const override {
+    std::lock_guard lk(lora_mu_);
+    std::string out = "{\"adapters\":[";
+    for (size_t i = 0; i < lora_adapters_.size(); ++i) {
+      if (i > 0) out += ",";
+      out += std::format("{{\"index\":{},\"name\":\"{}\",\"scale\":{:.6g},\"alpha\":{:.6g},\"tensors\":{}}}",
+                         i, lora_adapters_[i].name, lora_adapters_[i].scale, lora_adapters_[i].alpha,
+                         lora_adapters_[i].n_pairs);
+    }
+    out += "]}";
+    return out;
+  }
+  bool set_lora_scale(const std::string& name_or_idx, float scale) override {
+    if (!std::isfinite(scale)) return false;
+    if (c_.lora_scale_hook && !c_.lora_scale_hook(name_or_idx, scale)) return false;
+    std::lock_guard lk(lora_mu_);
+    if (lora_adapters_.empty()) return false;
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_adapters_.size()) {
+      lora_adapters_[static_cast<size_t>(idx)].scale = scale;
+      return true;
+    }
+    for (auto& ad : lora_adapters_) {
+      if (ad.name == name_or_idx || (!ad.path.empty() && ad.path == name_or_idx)) {
+        ad.scale = scale;
+        return true;
+      }
+    }
+    return false;
+  }
+  bool embed(const std::vector<int32_t>& tokens, std::vector<float>& out) override {
+    if (tokens.empty()) return false;
+    if (static_cast<int>(tokens.size()) > c_.max_context) {
+      fail_request(-1, "mock: embed input of {} tokens exceeds context ({})", tokens.size(), c_.max_context);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      if (tokens[i] < 0 || tokens[i] >= c_.n_vocab) {
+        fail_request(-1, "mock: embed token {} at index {} outside vocabulary ({})", tokens[i], i, c_.n_vocab);
+      }
+    }
+    constexpr size_t kMockEmbedDim = 64;
+    uint64_t h = mix64(c_.salt ^ 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(tokens.size()));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      h = mix64(h ^ (static_cast<uint64_t>(static_cast<uint32_t>(tokens[i])) * 0xBF58476D1CE4E5B9ULL + i));
+    }
+    out.resize(kMockEmbedDim);
+    double n2 = 0.0;
+    for (size_t d = 0; d < kMockEmbedDim; ++d) {
+      const uint64_t v = mix64(h + static_cast<uint64_t>(d) * 0x94D049BB133111EBULL);
+      const float x = static_cast<float>(static_cast<int32_t>(v >> 40) - (1 << 23)) / static_cast<float>(1 << 23);
+      out[d] = x;
+      n2 += static_cast<double>(x) * static_cast<double>(x);
+    }
+    const float inv = (n2 > 0.0) ? static_cast<float>(1.0 / std::sqrt(n2)) : 1.0f;
+    for (float& x : out) x *= inv;
+    return true;
+  }
+
+  bool load_lora_adapter(const std::string& path, float scale, std::string& err) override {
+    if (c_.lora_load_hook && !c_.lora_load_hook(path, scale, err)) return false;
+    if (path.empty() || !std::isfinite(scale) || scale < -16.0f || scale > 16.0f) {
+      err = "invalid LoRA path or scale";
+      return false;
+    }
+    std::lock_guard lk(lora_mu_);
+    // Derive adapter name from filename stem.
+    size_t slash = path.find_last_of("/\\");
+    std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+    const size_t dot = base.rfind('.');
+    if (dot != std::string::npos && dot > 0) base.resize(dot);
+    if (base.empty()) base = std::format("lora_{}", lora_adapters_.size());
+    for (const auto& ad : lora_adapters_) {
+      if (ad.name == base || (!ad.path.empty() && ad.path == path)) {
+        err = std::format("LoRA adapter '{}' is already loaded", base);
+        return false;
+      }
+    }
+    lora_adapters_.push_back(LoraAdapterState{base, path, scale, 16.0f, 1});
+    return true;
+  }
+  bool unload_lora_adapter(const std::string& name_or_idx, std::string& err) override {
+    if (c_.lora_unload_hook && !c_.lora_unload_hook(name_or_idx, err)) return false;
+    std::lock_guard lk(lora_mu_);
+    if (lora_adapters_.empty()) {
+      err = "not_found";
+      return false;
+    }
+    char* end = nullptr;
+    const long idx = std::strtol(name_or_idx.c_str(), &end, 10);
+    if (end && end != name_or_idx.c_str() && *end == '\0' && idx >= 0 &&
+        static_cast<size_t>(idx) < lora_adapters_.size()) {
+      lora_adapters_.erase(lora_adapters_.begin() + idx);
+      return true;
+    }
+    for (size_t i = 0; i < lora_adapters_.size(); ++i) {
+      if (lora_adapters_[i].name == name_or_idx ||
+          (!lora_adapters_[i].path.empty() && lora_adapters_[i].path == name_or_idx)) {
+        lora_adapters_.erase(lora_adapters_.begin() + static_cast<std::ptrdiff_t>(i));
+        return true;
+      }
+    }
+    err = "not_found";
+    return false;
+  }
+
   BackendStats stats() const override {
     std::lock_guard lk(stat_mu_);
     return st_;
@@ -329,6 +542,10 @@ class MockBackend final : public Backend {
         }
         s.generated++;
         it.out.assign(1, tok);
+        it.logprobs.clear();
+        if (it.want_top_logprobs >= 0) {
+          it.logprobs.push_back(compute_token_logprob(z.data(), z.size(), tok, it.want_top_logprobs));
+        }
         it.flags = 0;
         *it.st = after.committed();
       } catch (const ResourceExhaustedError& re) {
@@ -492,6 +709,8 @@ class MockBackend final : public Backend {
   bool injected_decode_err_ = false;
   BackendStats st_;
   mutable std::mutex stat_mu_;
+  mutable std::mutex lora_mu_;
+  std::vector<LoraAdapterState> lora_adapters_;
   std::mutex link_mu_, gpu_mu_;
   std::vector<std::thread> lanes_ = std::vector<std::thread>(8);
 };

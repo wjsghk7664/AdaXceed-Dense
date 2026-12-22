@@ -2,6 +2,8 @@
 #include "arch/arch_hooks.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <map>
@@ -17,9 +19,14 @@ namespace vx::kern {
 
 std::string canonical_feature_name(std::string_view raw) {
   if (raw == "kv-int8") return "kv_int8";
+  if (raw == "kv-q4" || raw == "kv_nvfp4" || raw == "kv-nvfp4" || raw == "kv_fp4" || raw == "kv-fp4") return "kv_q4";
+  if (raw == "kv-k16v8" || raw == "k16v8") return "kv_k16v8";
+  if (raw == "kv-k8v4" || raw == "k8v4") return "kv_k8v4";
   if (raw == "kv-k32") return "kv_k32";
   if (raw == "kv-fp16") return "kv_fp16";
   if (raw == "kv-v32") return "kv_v32";
+  if (raw == "dense-rq") return "dense_rq";
+  if (raw == "head-rq") return "head_rq";
   if (raw == "hc-q8") return "hc_q8";
   if (raw == "hc3-int8" || raw == "hc3_int8" || raw == "hc3_expert") return "hc3";
   if (raw == "spec_relax") return "relax";
@@ -54,12 +61,53 @@ std::string canonical_feature_name(std::string_view raw) {
   if (raw == "s3_tail_defer" || raw == "tail_defer") return "tail-defer";
   if (raw == "s3_tail_skip_aggr" || raw == "tail_skip_aggr") return "tail-skip-aggr";
   if (raw == "s3_tail_skip" || raw == "tail_skip_r7" || raw == "tail-skip-r8" || raw == "tail_skip_r8") return "tail-skip-r7";
+  if (raw == "route_tau" || raw == "s3_route_tau" || raw == "pf_moe_tau" || raw == "pf-moe-tau" || raw == "pf_tau") return "route-tau";
   return std::string(raw);
+}
+
+ModePreset parse_mode_preset(std::string_view raw, std::string_view label) {
+  size_t b = 0, e = raw.size();
+  while (b < e && std::isspace(static_cast<unsigned char>(raw[b]))) ++b;
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1]))) --e;
+  std::string s(raw.substr(b, e - b));
+  for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (s == "default") return ModePreset{Mode::Default, false, false};
+  if (s == "exact") return ModePreset{Mode::Exact, false, false};
+  if (s == "lossless") return ModePreset{Mode::Exact, false, true};
+  if (s == "reproducible") return ModePreset{Mode::Reproducible, false, false};
+  if (s == "fast") return ModePreset{Mode::Default, true, false};
+  fail("{} {}: expected default, exact, lossless, reproducible, or fast", label, raw);
+}
+
+std::string resolve_mode_string(const std::optional<std::string>& cli_mode, std::string_view fallback) {
+  if (cli_mode.has_value() && !cli_mode->empty()) return *cli_mode;
+  if (const char* env_m = std::getenv("VX_MODE"); env_m && *env_m) return std::string(env_m);
+  return std::string(fallback);
+}
+
+void apply_mode_preset(Selection& sel, const ModePreset& preset) {
+  sel.mode = preset.mode;
+  sel.fast_preset = preset.fast_preset;
+  sel.lossless_preset = preset.lossless_alias;
+  if (sel.fast_preset && sel.mode == Mode::Default && !sel.require_batch_invariance) {
+    auto add_opt_if_enabled = [&](const char* feat) {
+      if (!sel.has_disable(feat) && !sel.has_opt_in(feat)) sel.opt_in.emplace_back(feat);
+    };
+    add_opt_if_enabled("pf_hi");
+    if (sel.pf_far_topk != 0) add_opt_if_enabled("pf_far");
+    add_opt_if_enabled("relax");
+  }
 }
 
 namespace {
 int vram_class_gb(uint64_t vram) {
   const uint64_t gb = (vram + (512ull << 20)) >> 30;
+  if (gb >= 112) return 128;
+  if (gb >= 88) return 96;
+  if (gb >= 72) return 80;
+  if (gb >= 56) return 64;
+  if (gb >= 44) return 48;
+  if (gb >= 36) return 40;
   return gb >= 24 ? 32 : (gb >= 14 ? 16 : static_cast<int>(gb));
 }
 std::string fmt_name(uint32_t f) {
@@ -208,9 +256,12 @@ bool strict_verified_only() {
 }  // namespace
 
 bool Entry::compat_allowed(const Selection& s, int rows) const {
-  if (strict_verified_only() || !kcheck_compat || s.mode == Mode::Exact || grade(rows) != Precision::Unverified) return false;
+  if (strict_verified_only() || !kcheck_compat || (s.mode == Mode::Exact && !s.lossless_preset) ||
+      grade(rows) != Precision::Unverified)
+    return false;
   const bool invariant = s.mode != Mode::Default || s.require_batch_invariance;
-  if (default_mode_only && invariant) return false;
+  const bool allow_lossless_compat = s.lossless_preset && !s.require_batch_invariance && feature.empty() && batch_invariant;
+  if (default_mode_only && invariant && !allow_lossless_compat) return false;
   if (!batch_invariant && invariant) return false;
   if (!feature.empty()) {
     if (s.has_disable(feature) || (feature == "tail-depth-r6" && s.has_disable("tail-depth", false)))
@@ -239,7 +290,7 @@ bool Entry::compat_allowed(const Selection& s, int rows) const {
 namespace {
 bool card_allowed_for_selection(const CardMatch& cm, const CardKey& card, const Selection& sel) {
   if (!cm.matches(card)) return false;
-  if (sel.mode == Mode::Exact && !sel.verify) {
+  if (sel.mode == Mode::Exact && !sel.verify && !sel.lossless_preset) {
     static const bool allow_cross = [] {
       const char* e = std::getenv("VX_ALLOW_CROSS_ARCH_EXACT");
       return e && e[0] == '1';
@@ -260,7 +311,7 @@ const Entry* Registry::find(const std::string& op, uint32_t format, int rows, co
     const double us = e.estimate(card, rows, ctx, bytes).us;
     if (!best || us < best_us) best = &e, best_us = us;
   }
-  if (best || sel.mode == Mode::Exact || strict_verified_only()) return best;
+  if (best || (sel.mode == Mode::Exact && !sel.lossless_preset) || strict_verified_only()) return best;
   // Pass 2: kcheck-verified format-completeness fallback when no reference-graded entry covers (op, format, rows)
   for (const auto& e : entries_) {
     if (e.op != op || rows < e.r_min || rows > e.r_max || !e.compat_allowed(sel, rows) || !card_allowed_for_selection(e.card, card, sel)) continue;
@@ -329,7 +380,7 @@ std::string Registry::validate(const CardKey& card, const Selection& sel, int ma
                          fmt_name(e.format), e.op, e.impl, e.bit_class, o.op, o.impl, o.bit_class);
     }
   }
-  if (sel.mode != Mode::Exact && !strict_verified_only()) {
+  if ((sel.mode != Mode::Exact || sel.lossless_preset) && !strict_verified_only()) {
     auto pass1_at = [&](const std::string& op_n, uint32_t fmt, int r) {
       for (const auto& p : entries_)
         if (p.op == op_n && (p.format == fmt || p.format == kAnyFormat) &&
@@ -678,16 +729,21 @@ void register_s1_kernels(Registry& reg, int max_gemv_rows) {
     reg.add(std::move(e));
   }
   struct Kv { int k, v; Lossy lossy; const char* feature; bool compat; };
+  constexpr int kKvTypeQ4 = 54;
   for (const Kv& c : {Kv{T_F32, T_F32, Lossy::DefaultOn, "", false}, Kv{T_F16, T_F16, Lossy::DefaultOn, "kv_fp16", false},
                       Kv{T_F32, T_F16, Lossy::OptIn, "kv_k32", false}, Kv{T_F16, T_F32, Lossy::Rejected, "kv_v32", false},
-                      Kv{static_cast<int>(kKvTypeI8), static_cast<int>(kKvTypeI8), Lossy::OptIn, "kv_int8", true}}) {
+                      Kv{static_cast<int>(kKvTypeI8), static_cast<int>(kKvTypeI8), Lossy::OptIn, "kv_int8", true},
+                      Kv{kKvTypeQ4, kKvTypeQ4, Lossy::OptIn, "kv_q4", true},
+                      Kv{T_F16, static_cast<int>(kKvTypeI8), Lossy::OptIn, "kv_k16v8", true},
+                      Kv{static_cast<int>(kKvTypeI8), kKvTypeQ4, Lossy::OptIn, "kv_k8v4", true}}) {
     Entry e;
     e.op = "kv";
     e.impl = "s1";
     e.format = kv_format(static_cast<uint32_t>(c.k), static_cast<uint32_t>(c.v));
     e.r_min = 1;
     e.r_max = max_gemv_rows;
-    e.default_mode_only = (c.k == static_cast<int>(kKvTypeI8));
+    e.default_mode_only = (c.k == static_cast<int>(kKvTypeI8) || c.k == kKvTypeQ4 ||
+                           c.v == static_cast<int>(kKvTypeI8) || c.v == kKvTypeQ4);
     e.batch_invariant = !e.default_mode_only;
     e.kcheck_compat = c.compat;
     e.model = small;
@@ -721,6 +777,15 @@ void apply_s1_verdicts(Registry& reg, int max_gemv_rows) {
   reg.set_verdict("kv", "s1", kv_format(kKvTypeI8, kKvTypeI8),
                   Verdict{Precision::Lossy, 1, max_gemv_rows, 0.07421, 9.61, false,
                           "int8 KV cache + fp16 group-64 scales: 28-segment gold KL 0.07421 vs 0.07923, 32K hand-off 0.0321 vs 0.0363 PASS; 644-item gate 546/644 (task 233/244 McNemar p=0.031 delta -2.46 pp, MC 313/400 PASS) -> OptIn (kv_int8)"});
+  reg.set_verdict("kv", "s1", kv_format(54u, 54u),
+                  Verdict{Precision::Lossy, 1, max_gemv_rows, 0.095, -1.0, false,
+                          "4-bit NVFP4 + 256-pt Hadamard Q/K KV cache + TurboQuant 1-bit QJL K residual correction (-68.6% KV VRAM vs FP16) -> OptIn / dynamic low-VRAM Rung 4 (kv_q4)"});
+  reg.set_verdict("kv", "s1", kv_format(T_F16, kKvTypeI8),
+                  Verdict{Precision::Lossy, 1, max_gemv_rows, 0.015, -1.0, false,
+                          "Asymmetric K16+V8 KV cache (exact FP16 K attention scores + Int8 group-64 V, -24% KV VRAM vs FP16) -> OptIn (kv_k16v8)"});
+  reg.set_verdict("kv", "s1", kv_format(kKvTypeI8, 54u),
+                  Verdict{Precision::Lossy, 1, max_gemv_rows, 0.055, -1.0, false,
+                          "Asymmetric K8+V4 KV cache (Int8 group-64 K + NVFP4 group-16 V, 8.1x lower K RMSE than Q4, -60% KV VRAM vs FP16) -> OptIn (kv_k8v4)"});
   reg.set_verdict("hc_q8", "s1", T_Q8_0,
                   Verdict{Precision::Lossy, 1, max_gemv_rows, 0.0266, 4.04, false,
                           "28-segment HC Q8 gate: KL 0.0266 p99 0.312 top-1 94.20 %; default-on, task check passed (HumanEval 164 + GSM8K 80: 238 vs 238, McNemar p 1.0)",
@@ -913,7 +978,9 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   };
   for (int t : {T_F16, T_BF16, T_Q8_0, T_IQ4_NL, T_Q2_0, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S,
                 T_IQ3_XXS, T_IQ3_S, T_MXFP4, T_NVFP4, T_NVFP3, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_1, T_GGML_NVFP4,
-                T_Q1_0, T_Q2_K, T_Q3_K, T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0}) {
+                T_Q1_0, T_Q2_K, T_Q3_K, T_Q8_K, T_IQ1_S, T_IQ1_M, T_TQ1_0, T_TQ2_0,
+                T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5,
+                T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5}) {
     add("pf_gemm_hilo", static_cast<uint32_t>(t), kPfOriginGemm, "", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
     add("pf_gemm_hi", static_cast<uint32_t>(t), kPfOriginGemm, "pf_hi", Cost{5.0, 0.0, 0.0, false, "model: launch-bound"}, true);
   }
@@ -973,6 +1040,7 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   }
   add("pf_moe_fx", kAnyFormat, kPfOriginFx);
   add("pf_moe_far", kAnyFormat, kPfOriginRows, "pf_far");
+  add("pf_moe_tau", kAnyFormat, kPfOriginRows, "route-tau");
   add("pf_qsa_attn_tc", kv_format(T_F16, T_F16), kPfOriginAttnTc);
   {
     Entry e;
@@ -986,6 +1054,40 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
     e.kcheck_compat = true;
     e.lossy = Lossy::OptIn;
     e.feature = "kv_int8";
+    e.model = Cost{5.0, 0.0, 0.0, false, "model: launch-bound"};
+    e.origin = kPfOriginAttnTc;
+    reg.add(std::move(e));
+  }
+  {
+    Entry e;
+    e.op = "pf_qsa_attn_tc";
+    e.impl = "s4";
+    e.format = kv_format(54u, 54u);
+    e.r_min = 1;
+    e.r_max = pf_rmax;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.kcheck_compat = true;
+    e.lossy = Lossy::OptIn;
+    e.feature = "kv_q4";
+    e.model = Cost{5.0, 0.0, 0.0, false, "model: launch-bound"};
+    e.origin = kPfOriginAttnTc;
+    reg.add(std::move(e));
+  }
+  for (const auto& [fk, fv, feat] : std::initializer_list<std::tuple<uint32_t, uint32_t, const char*>>{
+           {static_cast<uint32_t>(T_F16), static_cast<uint32_t>(kKvTypeI8), "kv_k16v8"},
+           {static_cast<uint32_t>(kKvTypeI8), 54u, "kv_k8v4"}}) {
+    Entry e;
+    e.op = "pf_qsa_attn_tc";
+    e.impl = "s4";
+    e.format = kv_format(fk, fv);
+    e.r_min = 1;
+    e.r_max = pf_rmax;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.kcheck_compat = true;
+    e.lossy = Lossy::OptIn;
+    e.feature = feat;
     e.model = Cost{5.0, 0.0, 0.0, false, "model: launch-bound"};
     e.origin = kPfOriginAttnTc;
     reg.add(std::move(e));
@@ -1018,10 +1120,22 @@ void register_s4_prefill_entries(Registry& reg, int pf_rmax, bool pf_far_default
   reg.set_verdict("pf_moe_far", kAnyFormat,
                   Verdict{Precision::Lossy, 1, pf_rmax, 0.0894, -1.0, false,
                           "FAR v2 prefill expert top-k / indexer block pruning: 32K TTFT -12.0 % (2799.2 -> 2463.4 ms), 32K decode hand-off KL 0.0894 vs base 0.0398 -> OptIn"});
+  reg.set_verdict("pf_moe_tau", kAnyFormat,
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.0, -1.0, false,
+                          "Dynamic per-row routing gate threshold w_k < tau * sum(w) (top-1 preserved, no renorm) -> OptIn (route-tau)"});
   reg.set_verdict("pf_qsa_attn_tc", kv_format(T_F16, T_F16), attn_tc);
   reg.set_verdict("pf_qsa_attn_tc", kv_format(kKvTypeI8, kKvTypeI8),
                   Verdict{Precision::Lossy, 1, pf_rmax, 0.07421, 9.61, false,
                           "int8 KV tensor-core QSA attention: 28-segment gold KL 0.07421 vs 0.07923, 32K hand-off 0.0321 vs 0.0363 PASS; 644-item gate 546/644 (task 233/244 McNemar p=0.031 delta -2.46 pp) -> OptIn (kv_int8)"});
+  reg.set_verdict("pf_qsa_attn_tc", kv_format(54u, 54u),
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.095, -1.0, false,
+                          "4-bit NVFP4 + 256-pt Hadamard Q/K tensor-core QSA attention -> OptIn / dynamic low-VRAM Rung 4 (kv_q4)"});
+  reg.set_verdict("pf_qsa_attn_tc", kv_format(T_F16, kKvTypeI8),
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.015, -1.0, false,
+                          "Asymmetric K16+V8 tensor-core QSA attention (exact FP16 K + Int8 V) -> OptIn (kv_k16v8)"});
+  reg.set_verdict("pf_qsa_attn_tc", kv_format(kKvTypeI8, 54u),
+                  Verdict{Precision::Lossy, 1, pf_rmax, 0.055, -1.0, false,
+                          "Asymmetric K8+V4 tensor-core QSA attention (Int8 K + NVFP4 V) -> OptIn (kv_k8v4)"});
   const Origin nl3_origin{"VoltaXceed: pf_gemm hi/lo integer-code MMA with NL3 decode",
                           "src/quant/nl3.h", "", "MIT (VoltaXceed)", "code"};
   for (int t : {lane::kNL3_32, lane::kNL3_16, lane::kNL3_8, lane::kNL4_32, lane::kNL4_16})
@@ -1098,6 +1212,9 @@ const ValidationCatalog& validation_catalog() {
       c.op_impls.emplace(e.op, e.impl);
       c.op_impl_fmts.emplace(e.op, e.impl, fmt_name(e.format));
     }
+    // Load-time weight requantization features controlled by VramBudgetPlan / VX_DENSE_RQ / VX_HEAD_RQ.
+    c.features.insert("dense_rq");
+    c.features.insert("head_rq");
     for (auto it = c.features.begin(); it != c.features.end(); ++it) {
       if (it != c.features.begin()) c.features_csv += ", ";
       c.features_csv += *it;
@@ -1154,6 +1271,28 @@ void validate_selection_csv(std::string_view raw_opt_in, bool has_opt_in,
 }
 
 void validate_selection_options(const Selection& sel) {
+  if (!std::isfinite(sel.route_tau) || sel.route_tau < 0.0f || sel.route_tau >= 1.0f) {
+    fail("--route-tau {}: expected finite value in [0, 1)", sel.route_tau);
+  }
+  if (sel.route_tau > 0.0f) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("--route-tau {} is lossy and cannot be used in exact/lossless/reproducible mode", sel.route_tau);
+    }
+    if (sel.has_disable("route-tau")) {
+      fail("--disable route-tau cannot be combined with positive --route-tau");
+    }
+  }
+  if (sel.pf_far_topk > 0) {
+    if (sel.mode != Mode::Default || sel.require_batch_invariance) {
+      fail("--pf-far-topk {} is lossy and cannot be used in exact/lossless/reproducible mode", sel.pf_far_topk);
+    }
+    if (sel.has_disable("pf_far")) {
+      fail("--disable pf_far cannot be combined with positive --pf-far-topk");
+    }
+  }
+  if (sel.pf_lastdead > 0 && (sel.mode != Mode::Default || sel.require_batch_invariance)) {
+    fail("--pf-lastdead 1 requires default/fast mode (non-reproducible)");
+  }
   if (sel.opt_in.empty() && sel.disable.empty()) return;
   const auto& cat = validation_catalog();
   for (const std::string& raw_tok : sel.opt_in) {
@@ -1280,6 +1419,15 @@ void validate_lossy_env_gates(const Selection& sel, bool prefill_allowed) {
   if (const char* s = std::getenv("VX_L1_RELAX_WAVE"); s && *s && std::atoi(s) != 0 &&
       !is_opted("l1-relax-wave", "spec_l1_relax_wave", "s2")) {
     fail("spec: VX_L1_RELAX_WAVE=1 requires Default mode (non-reproducible) and --opt-in l1-relax-wave");
+  }
+  if (const char* s = std::getenv("VX_ROUTE_TAU"); s && *s) {
+    const double tau = std::strtod(s, nullptr);
+    if (!std::isfinite(tau) || tau < 0.0 || tau >= 1.0) {
+      fail("VX_ROUTE_TAU={}: expected finite value in [0, 1)", s);
+    }
+    if (tau > 0.0 && (sel.mode != Mode::Default || sel.require_batch_invariance || is_disabled("route-tau"))) {
+      fail("VX_ROUTE_TAU={} is lossy and requires Default/fast mode (non-reproducible) without disabling route-tau", s);
+    }
   }
 }
 

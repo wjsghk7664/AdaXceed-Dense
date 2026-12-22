@@ -73,8 +73,37 @@
     int epi;
   };
   // GEMV over R rows in chunks of kGemvRows (sub-headers give each chunk its active rows); `sub` = d_sub or d_sub4
-  void gemv(const std::vector<Seg>& segs, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
+  void gemv(const std::vector<Seg>& segs_in, const float* x, int ldx, int R, const exec::WindowHeader* sub, bool allow_l1x = true) {
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
+    bool defer_epi = false;
+    if (E && !E->lora_slots.empty()) {
+      for (const Seg& sg : segs_in) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) { defer_epi = true; break; }
+      }
+    }
+    std::vector<Seg> segs_buf;
+    const std::vector<Seg>& segs = [&]() -> const std::vector<Seg>& {
+      if (!defer_epi) return segs_in;
+      segs_buf = segs_in;
+      for (Seg& sg : segs_buf) {
+        if (sg.w && sg.w->lora_slot >= 0 && sg.epi != EPI_NONE) sg.epi = EPI_NONE;
+      }
+      return segs_buf;
+    }();
+    auto apply_lora = [&] {
+      if (E && !E->lora_slots.empty()) {
+        for (const Seg& sg : segs_in) {
+          if (sg.w && sg.w->lora_slot >= 0) {
+            E->apply_lora_on_stream(sg.w->lora_slot, x, ldx, sg.y, sg.ldy, R, st);
+            if (sg.epi != EPI_NONE) {
+              E->apply_deferred_epi_on_stream(d_hdr, sg.y, sg.w->nrows, sg.ldy, R, sg.epi, st);
+            }
+          }
+        }
+      }
+    };
     const std::vector<Seg>* active_segs = &segs;
     std::vector<Seg> rem_segs;
     if (R >= gpu::Engine::Impl::pf_r_min_rows() && sub == d_sub && sc.diag_s1 == 0 && E && E->pf_r_gemm_on) {
@@ -90,15 +119,18 @@
         }
       }
       if (any_pf) {
-        if (rem_segs.empty()) return;
+        if (rem_segs.empty()) {
+          apply_lora();
+          return;
+        }
         active_segs = &rem_segs;
       } else {
         rem_segs.clear();
       }
     }
-    // Patch 10f: Single-weight-read Volta Tensor Core (tc2x NP=4) for S2 R=16 target verify windows
+    // Single-weight-read Tensor Core (Ampere 1-pass R=9..16 tc2_16816 / BF16-F16-Q8 TC, or Volta tc2x NP=4)
     std::vector<Seg> tc2_r16_rem;
-    if (R == 16 && sub == d_sub && sc.diag_s1 == 0 &&
+    if (R >= 9 && R <= 16 && sub == d_sub && sc.diag_s1 == 0 &&
         E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
       const auto& svec = *active_segs;
       size_t i = 0;
@@ -123,10 +155,11 @@
         a.x = x;
         a.ldx = ldx;
         a.hdr = d_hdr;
-        a.rows = 16;
-        if (dense::hc_tc::try_launch_router_bf16_tc(static_cast<int>(t), a, 16, st) ||
-            (allow_l1x && dense::p15::l1x_try_launch(static_cast<int>(t), a, 16, st)) ||
-            dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st)) {
+        a.rows = R;
+        if (dense::hc_tc::try_launch_f16_or_q8_tc(static_cast<int>(t), a, R, st) ||
+            dense::tc2_16816::try_launch_r16(static_cast<int>(t), a, R, dense::EpStore{}, st) ||
+            (allow_l1x && dense::p15::l1x_try_launch(static_cast<int>(t), a, R, st)) ||
+            (R == 16 && dense::tc2x::tx_dispatch(static_cast<int>(t), a, 16, dense::EpStore{}, st))) {
           (void)E->need("gemv", t, kGemvRows);
           ck();
           any_tc16 = true;
@@ -135,7 +168,10 @@
         }
       }
       if (any_tc16) {
-        if (tc2_r16_rem.empty()) return;
+        if (tc2_r16_rem.empty()) {
+          apply_lora();
+          return;
+        }
         active_segs = &tc2_r16_rem;
       }
     }
@@ -181,7 +217,10 @@
         }
       }
       if (any_t16) {
-        if (t16_rem.empty()) return;
+        if (t16_rem.empty()) {
+          apply_lora();
+          return;
+        }
         active_segs = &t16_rem;
       }
     }
@@ -226,12 +265,15 @@
         else launch_gemv(static_cast<int>(t), a, st);
       }
     }
+    apply_lora();
   }
   // merge only the original main-QSA Q6 K/V gemv2 calls, preserving their per-segment shape and registry choice.
   // Every false path is launch-free and falls through to the original gemv() calls below.
   bool try_h7_q6_kv(const gpu::W& k, const gpu::W& v, int R) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
-    if (!h7_q6_kv || (!floor_capture && !(attached_steps && vx_s7_opt_on())) ||
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
+    if (!h7_q6_kv || k.lora_slot >= 0 || v.lora_slot >= 0 || (!floor_capture && !(attached_steps && vx_s7_opt_on())) ||
         ((attached_steps || pipeline) && !vx_s7_opt_on()) || attn_mtp || sc.diag_s1 != 0 ||
         R < 1 || R > 4 || D.H != 2560 || D.kv_heads * D.hd != 512 ||
         k.type != T_Q6_K || v.type != T_Q6_K || k.ncols != 2560 || v.ncols != 2560 ||
@@ -263,13 +305,32 @@
   }
   // the dense track's GEMV with a fused epilogue (Engine::Impl::gemv with Fuse::Inject / Fuse::Combine) on S2's buffers
   void gemv_ep(const gpu::W& w, float* y, const float* x, int ldx, int R, bool combine, float* hyp = nullptr) {
-    dense::ScopedSm61Dp4aDisable sm61_guard(E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance));
+    const bool disable_dp4a = E && (E->cfg.sel.mode != kern::Mode::Default || E->cfg.sel.require_batch_invariance);
+    dense::ScopedSm61Dp4aDisable sm61_guard(disable_dp4a);
+    kern::fitq_k::ScopedDenseDp4aDisable fitq_dp4a_guard(disable_dp4a);
     float* dst_hyp = hyp ? hyp : hyper;
     static const bool s2_gemv_t16_ep_on = [] {
       const char* env = std::getenv("VX_GEMV_T16");
       return env && *env && std::atoi(env) != 0;
     }();
     const bool sm61_dp4a_active = E && E->cfg.card.cc_major == 6 && (dense::gemv2_sm61_dp4a_flag() != 0);
+    if (!combine && R >= 9 && R <= 16 && sc.diag_s1 == 0 &&
+        E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      GemvArgs a{};
+      a.nseg = 1;
+      a.ncols = w.ncols;
+      a.seg[0] = {w.d, w.row_bytes, w.nrows, y, D.H, EPI_NONE};
+      a.total_rows = w.nrows;
+      a.x = x;
+      a.ldx = ldx;
+      a.hdr = d_hdr;
+      a.rows = R;
+      if (dense::tc2_16816::try_launch_r16(static_cast<int>(w.type), a, R,
+                                           dense::EpInject{dst_hyp, inj, D.H, D.HCH, D.HC}, st)) {
+        ck();
+        return;
+      }
+    }
     if (s2_gemv_t16_ep_on && !sm61_dp4a_active && R == 16 && dense::gemv2_t16_supported(static_cast<int>(w.type), w.ncols)) {
       GemvArgs a{};
       a.nseg = 1;
@@ -379,8 +440,8 @@
   void on_stream(cudaStream_t s, F&& f) {
     struct Back { cudaStream_t& st; cudaStream_t keep; ~Back() { st = keep; } } back{st, st};
     // floor-dense R2-6 prototype (VX_SIDE_TC2_CAP=k): TC2 launches on the side stream keep <= k resident blocks per SM
-    struct Cap { int keep; ~Cap() { dense::g_tc2_bps_cap = keep; } } cap{dense::g_tc2_bps_cap};
-    if (s == sh_st && cap_bucket <= 4) dense::g_tc2_bps_cap = side_tc2_cap();  // v2: T 8 loses (z NP 2 slows)
+    struct Cap { int keep; ~Cap() { dense::tc2_bps_cap_tls() = keep; } } cap{dense::tc2_bps_cap_tls()};
+    if (s == sh_st && cap_bucket <= 4) dense::tc2_bps_cap_tls() = side_tc2_cap();  // v2: T 8 loses (z NP 2 slows)
     st = s;
     f();
   }
@@ -434,6 +495,7 @@
   bool s2_hc_prenormed = false;
   bool s2_hc_q8s_will_run(const gpu::HcW& h) const {
     if (!E || (E->tp_dense_active && E->tp_shard_hc)) return false;
+    if (h.down.lora_slot >= 0 || h.up.lora_slot >= 0 || (h.has_inject && h.inject.lora_slot >= 0)) return false;
     return h.down.hc_q8s && h.up.hc_q8s && h.norm &&
            dense::p15::hc_q8s_supported(h.down.ncols, h.down.nrows, h.up.ncols, h.up.nrows, D.H, D.HC,
                                         h.has_inject, static_cast<int>(h.inject.type), h.inject.ncols, h.inject.nrows);
@@ -453,11 +515,41 @@
     s2_hc_prenormed = false;
     if (s2_hc_q8s_will_run(h)) {
       h6_offer = nullptr;
+#if defined(CX_ARCH_PACK_AMPERE)
+      const bool all_vram = (s3 && s3->all_vram_static()) || (E && E->n_ram == 0);
+      const bool r5_coop = all_vram && E && !E->tp_dense_active &&
+                           E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+                           sc.diag_s1 == 0;
+      if (R == 1 && r5_coop) {
+        const int slot = dense::tc2_slot(st);
+        vx::arch::ampere::r5::R5HcDesc desc{};
+        desc.wdn_q8s = h.down.d;
+        desc.wup_q8s = h.up.d;
+        desc.winj = h.has_inject ? h.inject.d : nullptr;
+        desc.norm = h.norm;
+        desc.inj_rb = h.has_inject ? h.inject.row_bytes : 0;
+        desc.inj_type = h.has_inject ? static_cast<int>(h.inject.type) : T_F16;
+        desc.has_inject = h.has_inject ? 1 : 0;
+        const float* leg_ss4 = pre_normed ? dense::p15::hc_q8s_ss4_ptr(slot) : nullptr;
+        if (vx::arch::ampere::r5::try_launch_hc_q8s_r1_mega(
+                d_hdr, D.H, slot, D.eps, pre_normed, leg_ss4,
+                desc, hyp, normed, t320, inj, mixed, st, true, 75)) {
+          ck();
+          return;
+        }
+      }
       dense::p15::launch_hc_q8s(
           d_hdr, R, h.down.d, h.up.d,
           h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
           h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
-          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st);
+          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
+#else
+      dense::p15::launch_hc_q8s(
+          d_hdr, R, h.down.d, h.up.d,
+          h.has_inject ? h.inject.d : nullptr, h.has_inject ? static_cast<int>(h.inject.type) : T_F16,
+          h.has_inject ? h.inject.row_bytes : 0, h.has_inject,
+          h.norm, D.eps, hyp, D.HCH, normed, t320, h.down.nrows, inj, mixed, pre_normed, st, D.H);
+#endif
       ck();
       return;
     }
@@ -517,12 +609,19 @@
         int n2s_t = 0;
         if (h6_use) {  // eligibility is R<=kGemvRows, hence exactly one chunk with q==0
           const int blocks = (a.total_rows + 1) / 2;
-          if (rc == 1) {
-            dense::h6u::down_u<1, 2, false><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          } else if (rc == 2) dense::h6u::down_u<2, 2, true><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else if (rc == 3) dense::h6u::down_u<3><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else if (rc == 4) dense::h6u::down_u<4><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
-          else dense::h6u::down_u<8><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          if (D.H == 2048) {
+            if (rc == 1) dense::h6u::down_u<1, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 2) dense::h6u::down_u<2, 2, true, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 3) dense::h6u::down_u<3, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 4) dense::h6u::down_u<4, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else dense::h6u::down_u<8, 2, false, 2048><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          } else {
+            if (rc == 1) dense::h6u::down_u<1, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 2) dense::h6u::down_u<2, 2, true, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 3) dense::h6u::down_u<3, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else if (rc == 4) dense::h6u::down_u<4, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+            else dense::h6u::down_u<8, 2, false, 2560><<<blocks, 256, 0, st>>>(a, normed, h6_sums, kH6Capacity, D.eps, D.H, rr);
+          }
           ck();
           if (floor_capture) ++floor_capture->h6_u_pairs[std::min(rc, 4) - 1];
         } else {
@@ -633,15 +732,26 @@
     return v & 0xff;
   }
 
+  // Late PLE defers direct-SSD PLE gather past cudaGraphLaunch so layers 0..ple_layer-1 overlap I/O.
+  // Disabled on Windows WDDM (cudaGraphLaunch may block synchronously inside WDDM under memory pressure,
+  // deadlocking s7_ple_wait_copy_kernel before the calling thread reaches ple_finish()) and when PLE is
+  // already RAM-resident (E->ple_reader == nullptr, <5 us memcpy).
   bool s7_late_ple_on() const {
-    return vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && h_in_dev != nullptr;
+    return !wddm_driver && vx_s7_opt_on() && !s3_tier && E && E->ple_layer > 0 && E->ple_reader != nullptr && E->d_ple_tab == nullptr && h_in_dev != nullptr;
   }
 
   void main_input(int R) {
     h6_offer = nullptr; s2_hc_prenormed = false; ++h6_capture_epoch;
     if (s3 && !attached_steps) s3->window_begin(st);  // first node: the stage's table patches, victims and window tables (S3 Input step)
     if (attached_steps) VX_CK(cudaMemcpyAsync(E->d_in, E->h_in, vx_s7_opt_on() ? E->embd_off : E->in_bytes, cudaMemcpyHostToDevice, st));
-    else VX_CK(cudaMemcpyAsync(d_in, h_in, s7_late_ple_on() ? lay.ple : lay.total, cudaMemcpyHostToDevice, st));
+    else {
+      const size_t copy_b = s7_late_ple_on()
+          ? lay.ple
+          : ((E && E->ple_layer >= 0 && E->d_ple_tab != nullptr)
+                 ? std::min(lay.total, lay.ple + E->ple_id_stride * static_cast<size_t>(R))
+                 : lay.total);
+      VX_CK(cudaMemcpyAsync(d_in, h_in, copy_b, cudaMemcpyHostToDevice, st));
+    }
     const bool fuse_pruned = (fuse_chain_mask() & 8) != 0;
     if (!fuse_pruned) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * R, st));
     embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->embd_type), d_in + lay.embd, static_cast<int64_t>(lay.embd_stride), D, hyper,
@@ -656,8 +766,13 @@
           d_hdr, ple_ready_dev, h_in_dev + lay.ple, d_in + lay.ple, lay.ple_stride, ple_timeout_dev);
       ck();
     }
-    ple_embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), d_in + lay.ple, static_cast<int64_t>(lay.ple_stride),
-                                        E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    if (E->d_ple_tab != nullptr) {
+      ple_embed_vram_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), E->d_ple_tab, d_in + lay.ple,
+                                               static_cast<int64_t>(E->ple_id_stride), E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    } else {
+      ple_embed_kernel<<<R, 128, 0, st>>>(d_hdr, static_cast<int>(E->ple_type), d_in + lay.ple, static_cast<int64_t>(lay.ple_stride),
+                                          E->ple_rows, E->ple_row_bytes, E->ple_dim, emb);
+    }
     ck();
     gemv({{&E->ple_key, keyb, D.HCH, EPI_NONE}, {&E->ple_value, valb, D.H, EPI_NONE}}, emb, D.H, R, d_sub);
     if (sc.diag_s1 & 8) {
@@ -743,10 +858,25 @@
       gemv({{&w.qkv, qkvb, D.conv_dim, EPI_NONE}}, mixed, D.H, R, d_sub);
       l2s(13);
     } else {
-    gemv({{&w.qkv, qkvb, D.conv_dim, EPI_NONE}}, mixed, D.H, R, d_sub);
-    l2s(13);
-    gemv({{&w.z, zb, D.v_heads * D.vd, EPI_NONE}}, mixed, D.H, R, d_sub);
-    gemv({{&w.alpha, ab_a, D.v_heads, EPI_NONE}, {&w.beta, ab_b, D.v_heads, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (E && E->cfg.sel.mode != kern::Mode::Exact && w.qkv.type == w.z.type && w.qkv.ncols == D.H && w.z.ncols == D.H) {
+        if (w.alpha.type == w.qkv.type && w.beta.type == w.qkv.type && w.alpha.ncols == D.H && w.beta.ncols == D.H) {
+          gemv({{&w.qkv, qkvb, D.conv_dim, EPI_NONE},
+                {&w.z, zb, D.v_heads * D.vd, EPI_NONE},
+                {&w.alpha, ab_a, D.v_heads, EPI_NONE},
+                {&w.beta, ab_b, D.v_heads, EPI_NONE}},
+               mixed, D.H, R, d_sub);
+          l2s(13);
+        } else {
+          gemv({{&w.qkv, qkvb, D.conv_dim, EPI_NONE}, {&w.z, zb, D.v_heads * D.vd, EPI_NONE}}, mixed, D.H, R, d_sub);
+          l2s(13);
+          gemv({{&w.alpha, ab_a, D.v_heads, EPI_NONE}, {&w.beta, ab_b, D.v_heads, EPI_NONE}}, mixed, D.H, R, d_sub);
+        }
+      } else {
+        gemv({{&w.qkv, qkvb, D.conv_dim, EPI_NONE}}, mixed, D.H, R, d_sub);
+        l2s(13);
+        gemv({{&w.z, zb, D.v_heads * D.vd, EPI_NONE}}, mixed, D.H, R, d_sub);
+        gemv({{&w.alpha, ab_a, D.v_heads, EPI_NONE}, {&w.beta, ab_b, D.v_heads, EPI_NONE}}, mixed, D.H, R, d_sub);
+      }
     }
     l2s(3);
     sd::Scratch sc_conv = scr;
@@ -780,7 +910,7 @@
         ck();
       }
     } else if ([] { static const bool on = [] { const char* ev = std::getenv("VX_P14A_CONV16"); return ev && *ev && std::atoi(ev) != 0; }(); return on; }() &&
-               (fuse_chain_mask() & 1) != 0 && R == 16) {
+               (fuse_chain_mask() & 1) != 0 && R >= 9 && R <= 16) {
       const int gx = D.conv_dim / 128;
       sd::tree_gdn_conv_hist_16_kernel<<<gx, 1024, 0, st>>>(d_hdr, d_thdr, d_treq, d_rows, E->d_slots, d_trow, d_anc, E->P, w.gl, qkvb, w.conv_w, D, conv_out, sc_conv);
       ck();
@@ -869,21 +999,35 @@
         VX_CK(cudaEventRecord(ev_sh1, sh_st));
       };
       if (sh_ovl && tp_sh_at == 0) fork_sh();
-      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+      const int ep_n = E->tp_ep_hi - E->tp_ep_lo;
+      const int rp_gum =
+          (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+           sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (ep_n > 0 && ep_n <= 512) && R >= 1 && R <= 16 &&
+           hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
+           (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
+            E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
+           E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
+           dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row))
+              ? kern::hc3::fused_rp_gum(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)
+              : 0;
+      const bool will_fused_rp = rp_gum > 0;
+      const bool inline_shg =
+          will_fused_rp && w.shg.lora_slot < 0 && w.shg.nrows == 1 && w.shg.ncols == D.H &&
+          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
+      if (inline_shg) {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
+      } else {
+        gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+      }
       l2s(9);
       if (sh_ovl && tp_sh_at == 1) fork_sh();
       bool fused_rp = false;
-      if (dense::p15::fused_rp_on() && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
-          sc.diag_s1 == 0 && !w.exp_tp && E->n_ram == 0 && (E->tp_ep_hi - E->tp_ep_lo == 128) && R >= 1 && R <= 16 &&
-          hc3_sc[0].groups && E->pick("hc3_expert", kAnyFormat, std::min(R, kGemvRows)) &&
-          (kern::lane::is_nl3(static_cast<int>(w.t_gu)) || kern::lane::is_nl4(static_cast<int>(w.t_gu)) ||
-           E->need("expert_gate_up", static_cast<uint32_t>(kern::lane::base(static_cast<int>(w.t_gu))), std::min(R, kGemvRows))->impl == "dense2") &&
-          E->need("expert_down", w.t_down, std::min(R, kGemvRows))->impl == "dense2" &&
-          dense::expert_down2_supported(static_cast<int>(w.t_down), D, w.down_row) &&
-          kern::hc3::can_fused_route_prep_ep4(static_cast<int>(w.t_gu), static_cast<int>(w.t_down), D, C, E->lb + l, true)) {
+      if (will_fused_rp) {
         kern::hc3::launch_fused_route_prep_ep4(
-            R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, 128,
-            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st);
+            R, d_hdr, rlog, shl, l, E->d_vram_ptr, E->tp_ep_lo, ep_n,
+            chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
+            vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)),
+            inline_shg ? w.shg.d : nullptr, inline_shg ? static_cast<int>(w.shg.type) : T_F32, rp_gum == 2);
         ck();
         fused_rp = true;
       } else if (E->cfg.sel.mode != kern::Mode::Exact) {
@@ -964,9 +1108,16 @@
         dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
       l2s(1);
       gemv({{&E->head, logits_local, E->head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (lang_guard_in_pass()) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits_local, E->head.nrows, E->tp_head_off, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
       const bool use_dist_am = attached_steps && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_main_argmax_supported(*E);
+          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E);
       if (use_dist_am) {
         gpu::s7track::tp_push_main_argmax(*E, d_hdr, E->tp_sync_logits(), R, logits_local, E->tp_head_off, E->head.nrows,
                                           am_v, am_i, non_terminal_stage ? nullptr : d_out,
@@ -993,12 +1144,49 @@
     if (dflash2_tap_buf && E->last_stage && dflash2::tap_dump_enabled())
       dflash2::enqueue_tap_final_mixed(d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
     l2s(1);
-    gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
-    l2s(2);
-    argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
-    ck();
-    argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
-    ck();
+    static const bool fused_head_am_on = [] {
+      const char* ev = std::getenv("VX_FUSED_HEAD_ARGMAX");
+      return !ev || !*ev || std::atoi(ev) != 0;
+    }();
+    int fused_am_parts = 0;
+    if (fused_head_am_on && !lang_guard_in_pass() && E->head.lora_slot < 0 && R >= 2 && R <= 16 && sc.diag_s1 == 0 && E &&
+        E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance) {
+      GemvArgs ha{};
+      ha.nseg = 1;
+      ha.ncols = E->head.ncols;
+      ha.seg[0] = {E->head.d, E->head.row_bytes, E->head.nrows, logits, D.vocab, EPI_NONE};
+      ha.total_rows = E->head.nrows;
+      ha.x = mixed;
+      ha.ldx = D.H;
+      ha.hdr = d_hdr;
+      ha.rows = R;
+      if (dense::tc2_16816::try_launch_head_argmax(static_cast<int>(E->head.type), ha, R, am_v, am_i,
+                                                   kArgmaxParts, &fused_am_parts, st)) {
+        (void)E->need("gemv", E->head.type, std::min(R, kGemvRows));
+        ck();
+      } else {
+        fused_am_parts = 0;
+      }
+    }
+    if (fused_am_parts > 0) {
+      l2s(2);
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, fused_am_parts, d_out);
+      ck();
+    } else {
+      gemv({{&E->head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (lang_guard_in_pass()) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
+      l2s(2);
+      argmax_partial_kernel<<<dim3(kArgmaxParts, R), 256, 0, st>>>(d_hdr, logits, D.vocab, am_v, am_i);
+      ck();
+      argmax_final_kernel<<<R, 32, 0, st>>>(d_hdr, am_v, am_i, kArgmaxParts, d_out);
+      ck();
+    }
     if (l3_in_graph_on() && R > 1 && l3_dtests && l3_dout && !attached_steps) {
       const int l3_grid = std::min<int>(l3::kMaxTests, R);
       l3::relax_tests_graph_kernel<<<l3_grid, l3::kBlock, 0, st>>>(logits, d_out, d_pruned, l3_dtests, l3_dout);
@@ -1032,6 +1220,14 @@
       sts(4 * layer);
       l2s(1);
       main_hc_attn(layer, w, R);
+      if (dflash2_tap_buf && E->last_stage && dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_mixed(tap_slot, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
+      }
       sts(4 * layer + 1);
       l2s(2);
       const bool fused = w.kind == model::LayerKind::GDN ? main_gdn(w, R) : main_qsa(w, R);
@@ -1042,8 +1238,14 @@
       sts(4 * layer + 3);
       l2s(8);
       main_moe(layer, w, R);
-      if (dflash2_tap_buf && E->last_stage)
-        dflash2::enqueue_tap_hc4_mean(layer, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+      if (dflash2_tap_buf && E->last_stage && !dflash2_tap_cfg.attn_mix) {
+        const int tap_slot = dflash2_tap_cfg.slot_for_layer(layer);
+        if (tap_slot >= 0) {
+          dflash2::enqueue_tap_hc4_mean(tap_slot, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+          if (dflash2_tap_cfg.is_last_tap_layer(layer) && dflash2_sess)
+            dflash2::enqueue_l45_signal(dflash2_sess, st);
+        }
+      }
     }
     l2_layer = static_cast<int>(E->L.size()), l2s(0);
     sts(4 * static_cast<int>(E->L.size()));
@@ -1072,8 +1274,9 @@
     // the router GEMV, 2 after the route + plan. Same kernels, same inputs (mixed is not rewritten before the shared
     // down): bits unchanged.
     const int sh_at = (s3->shared_async() && sh_st) ? s3->shared_at() : -1;
+    const bool use_ss4 = (s2_ss4_combine_target(l, R) != nullptr);
     auto fork_shared = [&] {
-      down_done = shared_fork_on(R) && !fuse_combine(w.down_sh, R);
+      down_done = shared_fork_on(R) && (use_ss4 || !fuse_combine(w.down_sh, R));
       VX_CK(cudaEventRecord(ev_sh0, st));
       VX_CK(cudaStreamWaitEvent(sh_st, ev_sh0, 0));
       on_stream(sh_st, [&] {
@@ -1085,17 +1288,40 @@
     };
     if (sh_at == 0) fork_shared();
     s3->ffn_mixed(l, R, st, v);
-    gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+    if (s3->pull_async()) v.cell_ptr_pull = cell_ptr_pull;
+    // Single-GPU All-VRAM fast path for Tree windows (0 misses -> 0 pruned rows):
+    // 1-launch fused route + plan + Groups prep + xq (+ optional F32 shg dot product), matching offload/engine_track.cuh.
+    const uint64_t* svp = (!v.cell_ptr_pull && sc.diag_s1 == 0 && s3->all_vram_static() &&
+                           (w.exp_ff <= 0 || w.exp_ff == D.ff) && hc3_sc[0].groups != nullptr)
+                              ? s3->static_vram_ptr_fast()
+                              : nullptr;
+    const int rp_gum = (svp != nullptr && E) ? E->fused_route_prep_gum(w, l, R, svp) : 0;
+    const bool fuse_shg = (rp_gum > 0) && w.shg.lora_slot < 0 && w.shg.ncols == D.H && w.shg.nrows == 1 &&
+                          kern::hc3::can_inline_shg(w.shg.d, static_cast<int>(w.shg.type), D.H);
+    if (fuse_shg) {
+      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}}, mixed, D.H, R, d_sub);
+    } else {
+      gemv({{&w.router, rlog, D.n_expert, EPI_NONE}, {&w.shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
+    }
     if (sh_at == 1) fork_shared();
     l2s(9);
-    if (s3->pull_async()) v.cell_ptr_pull = cell_ptr_pull;
+    bool fused_rp = false;
+    if (rp_gum > 0) {
+      kern::hc3::launch_fused_route_prep(
+          R, d_hdr, rlog, shl, l, svp, 0, D.n_expert,
+          chosen, wts, sg, cell_ptr, E->stats, hc3_sc[0], mixed, D, st,
+          vx::quant::fitq::is_fitq(static_cast<int>(w.t_gu)), true, rp_gum == 2,
+          fuse_shg ? w.shg.d : nullptr, fuse_shg ? static_cast<int>(w.shg.type) : T_F32);
+      ck();
+      fused_rp = true;
+    }
     // bit 1: the route and the plan in one launch (the stage refuses it with an S5 tier, whose gate runs between)
-    const bool routed_planned = s3->route_plan(l, R, st, v, {rlog, shl, chosen, wts, sg, &D});
+    const bool routed_planned = fused_rp || s3->route_plan(l, R, st, v, {rlog, shl, chosen, wts, sg, &D});
     if (!routed_planned) {
       moe_route_kernel<<<R, 512, 0, st>>>(d_hdr, rlog, shl, D, chosen, wts, sg, E ? E->fast_fp32_math_flag() : 0);
       ck();
     }
-    offload::demand_gate_for_engine(E->engine_id, l, st, v);  // no tier when routed_planned: its binding checks only
+    if (!fused_rp) offload::demand_gate_for_engine(E->engine_id, l, st, v);  // no tier when routed_planned: its binding checks only
     if (!routed_planned) s3->plan(l, R, st, v);
     if (sh_at == 2) fork_shared();
     l2s(10);
@@ -1108,7 +1334,7 @@
     }
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 3);
     l2s(11);
-    experts(w, R, C);
+    experts(w, R, C, nullptr, fused_rp);
     l2s(12);
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 4);
     s3->shared_begin(l, st);
@@ -1117,9 +1343,56 @@
     if (attached_steps) E->stamp(step_timed, E->stamp_base(l) + 5);
   }
 
+  const gpu::HcW* s2_ss4_combine_target(int l, int R) const {
+#if defined(CX_ARCH_PACK_AMPERE)
+    if (!E || l < 0 || E->tp_dense_active || !E->hc_ss4_fuse_on() || R < 1 || R > 16 || D.HC != 4 ||
+        (D.H != 2048 && D.H != 2560) || D.n_used > 16 || sc.diag_s1 != 0 ||
+        E->cfg.sel.mode == kern::Mode::Exact || E->cfg.sel.require_batch_invariance ||
+        dense::p15::hc_q8s_r1_dp4a_on())
+      return nullptr;
+    const gpu::HcW* nh = nullptr;
+    if (l + 1 < static_cast<int>(E->L.size())) {
+      if (l + 1 != E->ple_layer) nh = &E->L[static_cast<size_t>(l + 1)].hc_attn;
+    } else if (E->last_stage) {
+      nh = &E->hc_out;
+    }
+    return (nh && s2_hc_q8s_will_run(*nh) && nh->norm) ? nh : nullptr;
+#else
+    (void)l; (void)R;
+    return nullptr;
+#endif
+  }
+
+  void s2_combine_or_ss4(int l, int R) {
+#if defined(CX_ARCH_PACK_AMPERE)
+    if (const gpu::HcW* nh = s2_ss4_combine_target(l, R)) {
+      dense::p15::launch_moe_combine_ss4(
+          d_hdr, R, D.H, dbuf, wts, sg, ds, inj, D.n_used, hyper, nh->norm, normed, st);
+      ck();
+      s2_hc_prenormed = true;
+      return;
+    }
+#endif
+    (void)l;
+    moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
+    ck();
+  }
+
   void shared_gate_up(const gpu::LayerW& w, int R) {
     const int fs = w.gate_sh.nrows;
     if (fs > 640 * 4) fail("spec: shared expert width {} exceeds the buffer", fs);
+#if defined(CX_ARCH_PACK_AMPERE)
+    if (R >= 1 && R <= 16 && E && w.gate_sh.lora_slot < 0 && w.up_sh.lora_slot < 0 &&
+        E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+        dense::try_launch_shared_gu_silu_q8_r1(
+            d_hdr, static_cast<int>(w.gate_sh.type), static_cast<int>(w.up_sh.type),
+            w.gate_sh.d, w.up_sh.d, w.gate_sh.row_bytes, w.up_sh.row_bytes,
+            D.H, fs, R, mixed, hs, st)) {
+      (void)E->need("gemv", w.gate_sh.type, R);
+      ck();
+      return;
+    }
+#endif
     gemv({{&w.gate_sh, gs, fs, EPI_NONE}, {&w.up_sh, us, fs, EPI_NONE}}, mixed, D.H, R, d_sub);
     silu_mul_kernel<<<dim3((fs + 255) / 256, R), 256, 0, st>>>(d_hdr, gs, us, fs, hs);
     ck();
@@ -1138,20 +1411,19 @@
     if (gate_up_done) VX_CK(cudaStreamWaitEvent(st, gate_up_done, 0));
     if (down_done) {
       if (!try_h6_combine(l, R)) {
-        moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
-        ck();
+        s2_combine_or_ss4(l, R);
       }
       return;
     }
-    if (fuse_combine(w.down_sh, R)) {
+    const bool use_ss4 = (s2_ss4_combine_target(l, R) != nullptr);
+    if (!use_ss4 && fuse_combine(w.down_sh, R)) {
       h6_offer = nullptr;  // fused epilogue is an unsupported producer
       gemv_ep(w.down_sh, ds, hs, fs, R, true);
       return;
     }
     gemv({{&w.down_sh, ds, D.H, EPI_NONE}}, hs, fs, R, d_sub);
     if (!try_h6_combine(l, R)) {
-      moe_combine_kernel<<<grid_h(R), 256, 0, st>>>(d_hdr, dbuf, wts, sg, ds, inj, D, hyper);
-      ck();
+      s2_combine_or_ss4(l, R);
     }
   }
 
@@ -1387,7 +1659,8 @@
     }
     gemv({{&m_router, rlog, D.n_expert, EPI_NONE}, {&m_shg, shl, 1, EPI_NONE}}, mixed, D.H, R, d_sub);
     const bool mtp_fused_ep_cells = (E && E->cfg.sel.mode != kern::Mode::Exact && !m_K && m_exp_ep &&
-        kern::dense::moe_route_1bar_on() && D.n_expert == 512 && (D.n_used == 8 || D.n_used == 10));
+        kern::dense::moe_route_1bar_on() && D.n_expert > 0 && D.n_expert <= 512 && (D.n_expert % 4) == 0 &&
+        (D.n_used == 8 || D.n_used == 10));
     if (mtp_fused_ep_cells) {
       kern::dense::launch_moe_route2(
           R, d_hdr, rlog, shl, D, chosen, wts, sg, E->fast_fp32_math_flag(), st,
@@ -1495,6 +1768,13 @@
       const int Kp = std::max(1, sc.draft_topk);
       gemv({{&m_pph_P, pph_g, pph_r, EPI_NONE}}, mixed, D.H, R, d_sub);
       gemv({{&m_pph_A, pph_z, pph_V, EPI_NONE}}, pph_g, pph_r, R, d_sub);
+      if (lang_guard_in_pass() && m_vocab_ids) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, pph_z, pph_V, 0, m_vocab_ids,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
       sd::pph_slice_kernel<<<dim3(sd::kPphSlices, R), 256, 0, st>>>(d_hdr, pph_z, pph_V, pph_smax, pph_ssum, pph_cval, pph_cidx);
       ck();
       sd::pph_final_kernel<<<R, sd::kPphFinalThreads, 0, st>>>(d_hdr, pph_smax, pph_ssum, pph_cval, pph_cidx, E->head.d, E->head.row_bytes, m_vocab_ids,
@@ -1511,10 +1791,18 @@
     }
     if (m_tp_active && m_head_tp) {
       gemv({{&m_head, m_vocab_logits_local, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (lang_guard_in_pass() && (!m_use_compact_vocab || m_vocab_ids)) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, m_vocab_logits_local, m_head.nrows, m_head_off,
+            m_use_compact_vocab ? m_vocab_ids : nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
       const int K_tp = std::max(1, sc.draft_topk);
       const bool use_tp_top1 = m_use_compact_vocab && K_tp == 1 && m_vocab_sorted &&
           E && E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_mtp_top1_supported(*E);
+          R <= 128 && gpu::s7track::tp_mtp_top1_supported(*E);
       if (use_tp_top1) {
         int32_t* tk_tok_tp = h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok;
         float* tk_p_tp = h_topk_p_dev ? h_topk_p_dev : d_topk_p;
@@ -1551,12 +1839,28 @@
       return;
     } else if (m_vocab_logits) {
       gemv({{&m_head, m_vocab_logits, m_head.nrows, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (lang_guard_in_pass() && m_vocab_ids) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, m_vocab_logits, m_head.nrows, 0, m_vocab_ids,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
       if (!m_tf.idx || !mtp_lazy_scatter_on()) {
         // 64 CTAs a row (was 16: 4.6 + 10.0 us a call); every element is written once, so the grid changes no value
         sd::draft_vocab_clear_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, logits, D.vocab); ck();
         sd::draft_vocab_scatter_kernel<<<dim3(64, R), 256, 0, st>>>(d_hdr, m_vocab_logits, m_vocab_ids, m_head.nrows, D.vocab, logits); ck();
       }
-    } else gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+    } else {
+      gemv({{&m_head, logits, D.vocab, EPI_NONE}}, mixed, D.H, R, d_sub);
+      if (lang_guard_in_pass()) {
+        apply_lang_guard_logits_kernel<<<dim3(64, R), 256, 0, st>>>(
+            d_hdr, d_rows, logits, D.vocab, 0, nullptr,
+            d_lang_ban_bits, lang_ban_words, d_lang_soft_bits, lang_soft_words,
+            d_lang_slot_on, max_req_slots);
+        ck();
+      }
+    }
     const int K = std::max(1, sc.draft_topk);
     int32_t* tk_tok = h_topk_tok_dev ? h_topk_tok_dev : d_topk_tok;  // mapped pinned memory, read after the pass's sync
     float* tk_p = h_topk_p_dev ? h_topk_p_dev : d_topk_p;
@@ -1578,6 +1882,35 @@
     }
     if (hide_store) VX_CK(cudaStreamWaitEvent(st, ev_mm1, 0));
     if (miss_skip) VX_CK(cudaStreamWaitEvent(st, ev_mp1, 0));  // the pulls join before the pass ends
+  }
+
+  // Exception-safe CUDA graph capture helper: always terminates stream capture on unwind so a fallback path
+  // never inherits a stream stuck in capture mode ("capturing stream has unjoined work").
+  template <class Fn>
+  cudaGraphExec_t capture_spec_graph_exec(Fn&& fn, bool keep_for_s3) {
+    cudaGraph_t g = nullptr;
+    cudaGraphExec_t ge = nullptr;
+    VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    try {
+      fn();
+      VX_CK(cudaStreamEndCapture(st, &g));
+      VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
+      if (keep_for_s3) E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
+      else VX_CK(cudaGraphDestroy(g));
+      g = nullptr;
+      return ge;
+    } catch (...) {
+      cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+      if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
+        cudaGraph_t abandoned = nullptr;
+        (void)cudaStreamEndCapture(st, &abandoned);
+        if (abandoned) cudaGraphDestroy(abandoned);
+      }
+      (void)cudaGetLastError();
+      if (g) cudaGraphDestroy(g);
+      if (ge) cudaGraphExecDestroy(ge);
+      throw;
+    }
   }
 
   void capture() {
@@ -1648,6 +1981,19 @@
             if (const kern::Entry* e = E->pick("gemv_inject", w->type, b); e && e->impl == dense::kTc2Impl)
               dense::prepare_tc2_dispatch<dense::EpInject>(static_cast<int>(w->type), a, b, st);
           }
+          if (dense::tc2_16816::r16_enabled()) {
+            GemvArgs a16{};
+            a16.ncols = w->ncols;
+            a16.total_rows = w->nrows;
+            a16.rows = 16;
+            a16.nseg = 1;
+            a16.seg[0].rows = w->nrows;
+            a16.seg[0].row_bytes = w->row_bytes;
+            if (dense::tc2_16816::supported(static_cast<int>(w->type), a16, 16)) {
+              dense::tc2_16816::prepare_ep<dense::EpStore>(static_cast<int>(w->type), a16, 16, st);
+              dense::tc2_16816::prepare_ep<dense::EpInject>(static_cast<int>(w->type), a16, 16, st);
+            }
+          }
         }
       }
     }
@@ -1674,41 +2020,33 @@
         std::fprintf(stderr, "qsa long: VX_QSA_LONG_FROM=%s overrides the measured first positions\n", f);
       }
     }
-    // Exception-safe CUDA graph capture helper: always terminates stream capture on unwind so a fallback path
-    // never inherits a stream stuck in capture mode ("capturing stream has unjoined work").
     auto capture_spec_graph = [&](auto&& fn, bool keep_for_s3) -> cudaGraphExec_t {
-      cudaGraph_t g = nullptr;
-      cudaGraphExec_t ge = nullptr;
-      VX_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-      try {
-        fn();
-        VX_CK(cudaStreamEndCapture(st, &g));
-        VX_CK(cudaGraphInstantiateWithFlags(&ge, g, ::vx_fd::graph_inst_flags()));
-        if (keep_for_s3) E->keep_or_destroy(g, ge);  // S3 may keep it for its run-time static path
-        else VX_CK(cudaGraphDestroy(g));
-        g = nullptr;
-        return ge;
-      } catch (...) {
-        cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
-        if (cudaStreamIsCapturing(st, &status) == cudaSuccess && status != cudaStreamCaptureStatusNone) {
-          cudaGraph_t abandoned = nullptr;
-          (void)cudaStreamEndCapture(st, &abandoned);
-          if (abandoned) cudaGraphDestroy(abandoned);
-        }
-        (void)cudaGetLastError();
-        if (g) cudaGraphDestroy(g);
-        if (ge) cudaGraphExecDestroy(ge);
-        throw;
-      }
+      return capture_spec_graph_exec(fn, keep_for_s3);
     };
-    struct ResetCap { bool& s; bool& l; ~ResetCap() { s = false; l = false; } } reset_cap{cap_short, cap_long};
+    struct ResetCap { bool& s; bool& l; bool& lg; ~ResetCap() { s = false; l = false; lg = false; } } reset_cap{cap_short, cap_long, cap_lang_guard};
+    // In attached_steps mode, Engine::capture_graphs() runs AFTER spec::capture() for mandatory sv=0 Tree graphs;
+    // keep 512 MiB headroom so optional short/long variants never starve mandatory base graph instantiation.
+    const size_t kOptGraphMinFreeBytes = attached_steps ? (512ULL << 20) : (192ULL << 20);
+    auto opt_vram_ok = [&]() -> bool {
+      size_t fb = 0, tb = 0;
+      return cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb >= kOptGraphMinFreeBytes;
+    };
+    bool opt_graph_trimmed = false;
     for (int sv = 0; sv < 3; ++sv) {
       if ((sv == 1 && !short_graphs) || (sv == 2 && long_from.empty())) continue;
+      if (sv >= 1 && !opt_vram_ok()) {
+        opt_graph_trimmed = true;
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+        continue;
+      }
       cap_short = sv == 1;
       cap_long = sv == 2;
       const int key = sv == 1 ? kShortKey : sv == 2 ? kLongKey : 0;
+      bool sv_trimmed = false;
       if (!attached_steps) for (int R : buckets) {
         if (sv == 2 && !long_from.count(R)) continue;
+        if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
         FloorGraphUse floor_use;
         cudaGraphExec_t ge = capture_spec_graph([&] {
           struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
@@ -1720,6 +2058,7 @@
       } else if (vx_s7_opt_on() && (sv == 1 || (sv == 2 && n_qsa > 0)) && E) {
         for (int R : buckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (!opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           for (int timed = 0; timed < (E->cfg.timing ? 2 : 1); ++timed) {
             (timed ? E->tgraphs : E->graphs)[{static_cast<int>(gpu::WindowKind::Tree), R + key}] = E->capture_exec([&] {
               E->enqueue_window(gpu::WindowKind::Tree, R, timed != 0);
@@ -1730,6 +2069,7 @@
       if (mtp)
         for (int R : mbuckets) {
           if (sv == 2 && !long_from.count(R)) continue;
+          if (sv >= 1 && !opt_vram_ok()) { opt_graph_trimmed = sv_trimmed = true; break; }
           g_mtp[R + key] = capture_spec_graph([&] { enqueue_mtp(R); }, false);
           if (mtp_prefix_supported()) {
             // Keep every Full graph for continuation/root/draft and unsupported modes.
@@ -1740,6 +2080,14 @@
             g_mtp_nohead[R + key] = capture_spec_graph([&] { enqueue_mtp(R, MtpStepKind::NoHead); }, false);
           }
         }
+      if (sv_trimmed) {
+        if (sv == 1) short_graphs = false;
+        if (sv == 2) long_from.clear();
+      }
+    }
+    if (opt_graph_trimmed) {
+      std::fprintf(stderr, "spec: skipped optional short/long graph variants due to tight free VRAM (< %zu MiB); base graphs active\n",
+                   kOptGraphMinFreeBytes >> 20);
     }
   }
   void upload_graphs() {

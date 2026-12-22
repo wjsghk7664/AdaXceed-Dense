@@ -44,6 +44,8 @@
 #include "exec/window.h"
 #include "exec/work.h"
 #include "gpu/track.h"
+#include "gpu/engine_s1_gemv.h"
+#include "gpu/engine_tu_tables.cuh"
 #include "gpu/weight_cache.h"  // bench --arms: weights the next engine of this process takes over
 #include "kern/ops.cuh"
 #include "kern/dense_register.h"
@@ -68,16 +70,17 @@ void pf_init_gemm_tables();
 void pf_prepare_smem_for_capture();
 void pf_launch(uint32_t type, const kern::PfGemmArgs& a, dim3 grid, cudaStream_t s);
 void kcheck_init_device_tables();
+void engine_set_fast_fp32_math(bool enable) { vx::kern::set_fast_fp32_math_device(enable); }
 void engine_init_device_tables() {
-  using namespace vx::kern;
-  VX_CK(cudaMemcpyToSymbol(d_iq1s_grid_gpu, quant::iq1s_grid_gpu, sizeof quant::iq1s_grid_gpu));
-  VX_CK(cudaMemcpyToSymbol(d_iq2xxs_grid, quant::iq2xxs_grid, sizeof quant::iq2xxs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq2xs_grid, quant::iq2xs_grid, sizeof quant::iq2xs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq2s_grid, quant::iq2s_grid, sizeof quant::iq2s_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq3xxs_grid, quant::iq3xxs_grid, sizeof quant::iq3xxs_grid));
-  VX_CK(cudaMemcpyToSymbol(d_iq3s_grid, quant::iq3s_grid, sizeof quant::iq3s_grid));
-  VX_CK(cudaMemcpyToSymbol(d_ksigns_iq2xs, quant::ksigns_iq2xs, sizeof quant::ksigns_iq2xs));
-  VX_CK(cudaMemcpyToSymbol(d_kvalues_iq4nl, quant::kvalues_iq4nl, sizeof quant::kvalues_iq4nl));
+  copy_deq_device_tables_tu();
+  s1_gemv_init_device_tables();
+  dense_gemv_store_init_device_tables();
+  dense_gemv_inject_init_device_tables();
+  dense_gemv_combine_init_device_tables();
+  dense_gdn_input_init_device_tables();
+  dense_expert_init_device_tables();
+  dense_tc2_init_device_tables();
+  hc3_expert_init_device_tables();
 }
 }  // namespace vx::gpu
 
@@ -88,104 +91,6 @@ void init_device_tables() {
   vx::gpu::engine_init_device_tables();
   vx::gpu::pf_init_gemm_tables();
   vx::gpu::kcheck_init_device_tables();
-}
-
-// Lanes per output row: the largest power of two <= 32 that divides the number of 32-element groups.
-int gemv_lpr(int ncols) {
-  const int g = ncols / 32;
-  for (int l : {32, 16, 8, 4, 2})
-    if (g % l == 0) return l;
-  return 1;
-}
-
-#define VX_FORMATS(X) VX_ALL_FORMAT_IDS(X)
-
-[[maybe_unused]] bool gemv_supported(int type) {
-  switch (type) {
-#define X(T) case T:
-    VX_FORMATS(X)
-#undef X
-    return true;
-    default:
-      return false;
-  }
-}
-
-template <int T>
-void gemv_t(int lpr, const GemvArgs& a, int blocks, cudaStream_t s) {
-  switch (lpr) {
-    case 32: gemv_kernel<T, 32><<<blocks, 128, 0, s>>>(a); break;
-    case 16: gemv_kernel<T, 16><<<blocks, 128, 0, s>>>(a); break;
-    case 8: gemv_kernel<T, 8><<<blocks, 128, 0, s>>>(a); break;
-    case 4: gemv_kernel<T, 4><<<blocks, 128, 0, s>>>(a); break;
-    case 2: gemv_kernel<T, 2><<<blocks, 128, 0, s>>>(a); break;
-    default: gemv_kernel<T, 1><<<blocks, 128, 0, s>>>(a); break;
-  }
-}
-
-void launch_gemv(int type, const GemvArgs& a, cudaStream_t s) {
-  if (a.total_rows <= 0 || a.ncols <= 0 || !a.seg[0].w) fail("gemv: empty matrix ({} rows x {} cols)", a.total_rows, a.ncols);
-  const int lpr = gemv_lpr(a.ncols);
-  const int rows_per_block = 4 * (32 / lpr);
-  const int blocks = (a.total_rows + rows_per_block - 1) / rows_per_block;
-  switch (type) {
-#define X(T) case T: gemv_t<T>(lpr, a, blocks, s); break;
-    VX_FORMATS(X)
-#undef X
-    default:
-      fail("gemv: weight format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
-}
-
-// Formats accepted by the fallback expert gate/up path (L4 types 48-50 as their base formats; NL3 51-53 via dense2),
-// kept for load-time format validation (maybe_unused until invoked directly).
-[[maybe_unused]] bool expert_gate_up_accepts(int type) {
-  if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type)) return true;
-  type = vx::kern::lane::base(type);
-  return gemv_supported(type);
-}
-void launch_expert_gate_up(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t slab, const float* x,
-                           const Dims& d, float* h, int cells, cudaStream_t s, const vx::kern::lane::CanonBuf* canon = nullptr) {
-  if (vx::kern::lane::is_nl3(type) || vx::kern::lane::is_nl4(type))
-    return dense::launch_expert_gate_up2(type, hdr, cell_ptr, slab, x, d, h, cells, s, canon);
-  // Convert a lane-layout tensor (L4 layout-marked type) back to canonical GGUF rows in lane scratch for row decoding
-  if (vx::kern::lane::is_lane(type)) {
-    cell_ptr = vx::kern::lane::canon_cells(type, cell_ptr, cells, slab, s, canon);
-    type = vx::kern::lane::base(type);
-  }
-  if (d.H / 32 % 16) {
-    launch_expert_gate_up_rt(type, hdr, cell_ptr, slab, x, d, h, cells, s);
-    VX_CK(cudaGetLastError());
-    return;
-  }
-  const dim3 grid(static_cast<unsigned>((d.ff + 7) / 8), static_cast<unsigned>(cells));
-  switch (type) {
-#define X(T) case T: expert_gate_up_kernel<T, 16><<<grid, 128, 0, s>>>(hdr, cell_ptr, slab, x, d, h); break;
-    VX_FORMATS(X)
-#undef X
-    default:
-      fail("expert gate/up: format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
-}
-
-void launch_expert_down(int type, const exec::WindowHeader* hdr, const uint64_t* cell_ptr, int64_t gu_slab, int64_t down_row,
-                        const float* h, const Dims& d, float* out, int cells, cudaStream_t s) {
-  if (d.ff / 32 % 4) {
-    launch_expert_down_rt(type, hdr, cell_ptr, gu_slab, down_row, h, d, out, cells, s);
-    VX_CK(cudaGetLastError());
-    return;
-  }
-  const dim3 grid(static_cast<unsigned>((d.H + 31) / 32), static_cast<unsigned>(cells));
-  switch (type) {
-#define X(T) case T: expert_down_kernel<T, 4><<<grid, 128, 0, s>>>(hdr, cell_ptr, gu_slab, down_row, h, d, out); break;
-    VX_FORMATS(X)
-#undef X
-    default:
-      fail("expert down: format {} not supported", ggml_type_name(static_cast<uint32_t>(type)));
-  }
-  VX_CK(cudaGetLastError());
 }
 
 void register_kernels(Registry& reg) { register_s1_kernels(reg, kGemvRows); }
@@ -858,6 +763,169 @@ void selftest_engine_repairs(int device) {
       pipe.close();
     }
   }
+}
+
+bool engine_try_launch_router_bf16_tc(int type, const kern::GemvArgs& a, int rc, cudaStream_t st) {
+  return kern::dense::hc_tc::try_launch_router_bf16_tc(type, a, rc, st);
+}
+
+int engine_kcheck_q8s_up_row_bytes(int K) {
+  return kern::dense::p15::q8s_up_row_bytes(K);
+}
+
+void engine_kcheck_pack_hc_q8s(const uint8_t* dn_q8, uint8_t* dn_q8s, const uint8_t* up_q8, uint8_t* up_q8s, int H) {
+  const int K = 4 * H;
+  const int M = H / 8;
+  kern::dense::p15::pack_q8_to_q8s_down(dn_q8, dn_q8s, M, K);
+  kern::dense::p15::pack_q8_to_q8s_up(up_q8, up_q8s, K, M);
+}
+
+bool engine_kcheck_launch_hc_q8s(
+    const exec::WindowHeader* hdr, int R, int H,
+    const uint8_t* wdn_q8s, const uint8_t* wup_q8s,
+    const uint8_t* winj, int inj_type, int64_t inj_rb, bool has_inject,
+    const float* norm, float eps, const float* hyper,
+    float* hyp4s, float* t320, float* inj, float* mixed, cudaStream_t st) {
+  const int K = 4 * H;
+  const int M = H / 8;
+  if (!kern::dense::p15::hc_q8s_supported(K, M, M, K, H, 4, has_inject, inj_type, K, 4)) return false;
+  kern::dense::p15::launch_hc_q8s(hdr, R, wdn_q8s, wup_q8s, winj, inj_type, inj_rb, has_inject,
+                                  norm, eps, hyper, K, hyp4s, t320, M, inj, mixed, false, st, H);
+  return true;
+}
+
+bool engine_kcheck_r5_hc_mega(
+    const exec::WindowHeader* hdr, int H,
+    const uint8_t* wdn_q8s, const uint8_t* wup_q8s,
+    const uint8_t* winj, int inj_type, int64_t inj_rb, bool has_inject,
+    const float* norm, float eps, const float* hyper,
+    float* hyp4s, float* t320, float* inj, float* mixed, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5HcDesc hc{};
+  hc.wdn_q8s = wdn_q8s;
+  hc.wup_q8s = wup_q8s;
+  hc.winj = winj;
+  hc.norm = norm;
+  hc.inj_rb = inj_rb;
+  hc.inj_type = inj_type;
+  hc.has_inject = has_inject ? 1 : 0;
+  return vx::arch::ampere::r5::try_launch_hc_q8s_r1_mega(
+      hdr, H, 0, eps, false, nullptr, hc, hyper, hyp4s, t320, inj, mixed, st);
+#else
+  (void)hdr; (void)H; (void)wdn_q8s; (void)wup_q8s; (void)winj; (void)inj_type; (void)inj_rb;
+  (void)has_inject; (void)norm; (void)eps; (void)hyper; (void)hyp4s; (void)t320; (void)inj; (void)mixed; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_gdn_mega(
+    const exec::WindowHeader* hdr, const exec::Row* rows, const exec::RequestSlot* slots,
+    kern::Pools P, kern::Dims D, int ab_type,
+    const float* mixed,
+    const uint8_t* w_qkv, int64_t rb_qkv, const uint8_t* w_z, int64_t rb_z,
+    const uint8_t* w_alpha, int64_t rb_alpha, const uint8_t* w_beta, int64_t rb_beta,
+    const float* conv_w, const float* A, const float* dt_bias, const float* ssm_norm,
+    const uint8_t* w_out, int64_t rb_out,
+    float* qkvb, float* zb, float* ab_a, float* ab_b, float* conv_out, float* ob, float* ob2,
+    const float* inj, float* hyper, const float* ffn_nw, float* hyp4s, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5GdnParams gp{};
+  gp.hdr = hdr; gp.rows = rows; gp.slots = slots; gp.P = P; gp.D = D; gp.gl = 0; gp.slot = 0;
+  gp.mixed = mixed;
+  gp.w_qkv = w_qkv; gp.rb_qkv = rb_qkv; gp.w_z = w_z; gp.rb_z = rb_z;
+  gp.w_alpha = w_alpha; gp.rb_alpha = rb_alpha; gp.w_beta = w_beta; gp.rb_beta = rb_beta;
+  gp.conv_w = conv_w; gp.A = A; gp.dt_bias = dt_bias; gp.ssm_norm = ssm_norm;
+  gp.w_out = w_out; gp.rb_out = rb_out;
+  gp.qkvb = qkvb; gp.zb = zb; gp.ab_a = ab_a; gp.ab_b = ab_b;
+  gp.conv_out = conv_out; gp.ob = ob; gp.ob2 = ob2;
+  gp.inj = inj; gp.hyper = hyper; gp.ffn_nw = ffn_nw; gp.hyp4s = hyp4s;
+  return vx::arch::ampere::r5::try_launch_gdn_r1_mega(ab_type, gp, st);
+#else
+  (void)hdr; (void)rows; (void)slots; (void)P; (void)D; (void)ab_type; (void)mixed;
+  (void)w_qkv; (void)rb_qkv; (void)w_z; (void)rb_z; (void)w_alpha; (void)rb_alpha; (void)w_beta; (void)rb_beta;
+  (void)conv_w; (void)A; (void)dt_bias; (void)ssm_norm; (void)w_out; (void)rb_out;
+  (void)qkvb; (void)zb; (void)ab_a; (void)ab_b; (void)conv_out; (void)ob; (void)ob2;
+  (void)inj; (void)hyper; (void)ffn_nw; (void)hyp4s; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_qsa_mega(
+    const exec::WindowHeader* hdr, const exec::Row* rows, const exec::RequestSlot* slots,
+    kern::Pools P, kern::Dims D, int sel_stride, int max_chunks, int iq_type, int ik_type,
+    const float* mixed,
+    const uint8_t* w_q, int64_t rb_q, const uint8_t* w_k, int64_t rb_k, const uint8_t* w_v, int64_t rb_v,
+    const uint8_t* w_iq, int64_t rb_iq, const uint8_t* w_ik, int64_t rb_ik,
+    const float* q_norm, const float* k_norm, const float* iq_norm, const float* ik_norm,
+    const float* inv_freq, const uint8_t* w_o, int64_t rb_o,
+    float* qg, float* kb, float* vb, float* iqb, float* rkb, float* q_out, float* iq_out,
+    float* scores, int32_t* sel, int32_t* n_sel, float* part_o, float* part_ml, float* att,
+    const float* inj, float* hyper, const float* ffn_nw, float* hyp4s, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5QsaParams qp{};
+  qp.hdr = hdr; qp.rows = rows; qp.slots = slots; qp.P = P; qp.D = D; qp.ql = 0; qp.slot = 0;
+  qp.fast_fp32 = 0; qp.sel_stride = sel_stride; qp.max_chunks = max_chunks;
+  qp.iq_type = iq_type; qp.ik_type = ik_type;
+  qp.mixed = mixed;
+  qp.w_q = w_q; qp.rb_q = rb_q; qp.w_k = w_k; qp.rb_k = rb_k; qp.w_v = w_v; qp.rb_v = rb_v;
+  qp.w_iq = w_iq; qp.rb_iq = rb_iq; qp.w_ik = w_ik; qp.rb_ik = rb_ik;
+  qp.q_norm = q_norm; qp.k_norm = k_norm; qp.iq_norm = iq_norm; qp.ik_norm = ik_norm;
+  qp.inv_freq = inv_freq; qp.w_o = w_o; qp.rb_o = rb_o;
+  qp.qg = qg; qp.kb = kb; qp.vb = vb; qp.iqb = iqb; qp.rkb = rkb;
+  qp.q_out = q_out; qp.iq_out = iq_out; qp.scores = scores; qp.sel = sel; qp.n_sel = n_sel;
+  qp.part_o = part_o; qp.part_ml = part_ml; qp.att = att;
+  qp.inj = inj; qp.hyper = hyper; qp.ffn_nw = ffn_nw; qp.hyp4s = hyp4s;
+  return vx::arch::ampere::r5::try_launch_qsa_r1_mega(qp, st);
+#else
+  (void)hdr; (void)rows; (void)slots; (void)P; (void)D; (void)sel_stride; (void)max_chunks;
+  (void)iq_type; (void)ik_type; (void)mixed; (void)w_q; (void)rb_q; (void)w_k; (void)rb_k;
+  (void)w_v; (void)rb_v; (void)w_iq; (void)rb_iq; (void)w_ik; (void)rb_ik; (void)q_norm; (void)k_norm;
+  (void)iq_norm; (void)ik_norm; (void)inv_freq; (void)w_o; (void)rb_o; (void)qg; (void)kb; (void)vb;
+  (void)iqb; (void)rkb; (void)q_out; (void)iq_out; (void)scores; (void)sel; (void)n_sel;
+  (void)part_o; (void)part_ml; (void)att; (void)inj; (void)hyper; (void)ffn_nw; (void)hyp4s; (void)st;
+  return false;
+#endif
+}
+
+bool engine_kcheck_r5_moe_mega(
+    const exec::WindowHeader* hdr, kern::Dims D, int gu_type, int dn_type, int fs,
+    const uint8_t* ffn_dn, const uint8_t* ffn_up, const uint8_t* ffn_inj, int inj_type, int64_t inj_rb, const float* ffn_norm,
+    const uint8_t* nxt_dn, const uint8_t* nxt_up, const uint8_t* nxt_inj, const float* nxt_norm,
+    const uint8_t* w_router, int64_t rb_router, const float* w_shg,
+    const uint8_t* w_gsh, const uint8_t* w_ush, int64_t rb_sh_gu,
+    const uint8_t* w_dsh, int64_t rb_sh_dn,
+    const uint64_t* d_vram_ptr, int64_t up_off, int64_t down_off, int64_t gu_row, int64_t down_row,
+    float* hyper, float* hyp4s, float* t320, float* inj, float* mixed,
+    float* rlog, float* shl, int32_t* chosen, float* wts, float* sg, uint64_t* cell_ptr,
+    void* xq, float* hbuf_entries, void* hq, float* dbuf, float* hs, float* ds, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  vx::arch::ampere::r5::R5MoeMegaParams mp{};
+  mp.hdr = hdr; mp.D = D; mp.layer = 0; mp.slot = 0;
+  mp.pre_ss = 0; mp.run_next_hc = 1; mp.has_next_nw = 1; mp.bump_windows = 0;
+  mp.hc_ffn = {ffn_dn, ffn_up, ffn_inj, ffn_norm, inj_rb, inj_type, 1};
+  mp.hc_next = {nxt_dn, nxt_up, nxt_inj, nxt_norm, inj_rb, inj_type, 1};
+  mp.w_router = w_router; mp.rb_router = rb_router; mp.w_shg = w_shg;
+  mp.w_gate_sh = w_gsh; mp.w_up_sh = w_ush; mp.rb_sh_gu = rb_sh_gu;
+  mp.w_down_sh = w_dsh; mp.rb_sh_dn = rb_sh_dn; mp.fs = fs;
+  mp.d_vram_ptr = d_vram_ptr; mp.up_off = up_off; mp.down_off = down_off; mp.gu_row = gu_row; mp.down_row = down_row;
+  mp.hyper = hyper; mp.hyp4s = hyp4s; mp.t320 = t320; mp.inj = inj; mp.mixed = mixed;
+  mp.rlog = rlog; mp.shl = shl; mp.chosen = chosen; mp.wts = wts; mp.sg = sg; mp.cell_ptr = cell_ptr;
+  mp.xq = reinterpret_cast<kern::fitq_k::FitqAct128*>(xq);
+  mp.hbuf_entries = hbuf_entries;
+  mp.hq = reinterpret_cast<kern::fitq_k::FitqAct128*>(hq);
+  mp.dbuf = dbuf; mp.hs = hs; mp.ds = ds;
+  return vx::arch::ampere::r5::try_launch_moe_nexthc_r1_mega(gu_type, dn_type, mp, st);
+#else
+  (void)hdr; (void)D; (void)gu_type; (void)dn_type; (void)fs;
+  (void)ffn_dn; (void)ffn_up; (void)ffn_inj; (void)inj_type; (void)inj_rb; (void)ffn_norm;
+  (void)nxt_dn; (void)nxt_up; (void)nxt_inj; (void)nxt_norm;
+  (void)w_router; (void)rb_router; (void)w_shg; (void)w_gsh; (void)w_ush; (void)rb_sh_gu;
+  (void)w_dsh; (void)rb_sh_dn; (void)d_vram_ptr; (void)up_off; (void)down_off; (void)gu_row; (void)down_row;
+  (void)hyper; (void)hyp4s; (void)t320; (void)inj; (void)mixed; (void)rlog; (void)shl;
+  (void)chosen; (void)wts; (void)sg; (void)cell_ptr; (void)xq; (void)hbuf_entries; (void)hq;
+  (void)dbuf; (void)hs; (void)ds; (void)st;
+  return false;
+#endif
 }
 
 }  // namespace vx::gpu

@@ -855,19 +855,104 @@ ConvertReport convert_drafter(const fs::path& dir, const gguf::ModelFiles& main,
   return rep;
 }
 
+int find_gguf_mtp_layer(const gguf::ModelFiles& mf, int preferred_layer) {
+  auto has_eh = [&](int l) {
+    if (l < 0) return false;
+    const std::string p = "blk." + std::to_string(l) + ".nextn.eh_proj";
+    return mf.tensor(p + ".weight") != nullptr || mf.tensor(p) != nullptr;
+  };
+  if (has_eh(preferred_layer)) return preferred_layer;
+  for (const auto* t : mf.tensors()) {
+    if (!t || t->name.rfind("blk.", 0) != 0) continue;
+    const size_t dot = t->name.find('.', 4);
+    if (dot == std::string::npos) continue;
+    const std::string_view rest(t->name.data() + dot + 1, t->name.size() - dot - 1);
+    if (rest == "nextn.eh_proj.weight" || rest == "nextn.eh_proj") {
+      try {
+        const int idx = std::stoi(t->name.substr(4, dot - 4));
+        if (idx >= 0) return idx;
+      } catch (...) {
+      }
+    }
+  }
+  return -1;
+}
+
+std::string gguf_drafter_content_fingerprint(const gguf::ModelFiles& src, int mtp_layer, bool is_embedded,
+                                             const gguf::ModelFiles* main_head_src) {
+  uint64_t h = 0xCBF29CE484222325ull;
+  auto mix_tensor = [&](const gguf::ModelFiles& mf, const gguf::TensorInfo* ti) {
+    if (!ti) return;
+    h = hash64(h, ti->name.data(), ti->name.size());
+    h = hash64(h, &ti->type, sizeof(ti->type));
+    h = hash64(h, &ti->nbytes, sizeof(ti->nbytes));
+    for (uint64_t d : ti->shape) h = hash64(h, &d, sizeof(d));
+    const uint8_t* p = mf.tensor_data(*ti);
+    if (!p || ti->nbytes == 0) return;
+    constexpr uint64_t kFullCap = 262144ull;  // hash every byte <= 256 KiB
+    if (ti->nbytes <= kFullCap) {
+      h = hash64(h, p, static_cast<size_t>(ti->nbytes));
+    } else {
+      constexpr int kWins = 32;
+      constexpr uint64_t kWin = 4096ull;
+      const uint64_t span = ti->nbytes - kWin;
+      for (int i = 0; i < kWins; ++i) {
+        const uint64_t off = (span * static_cast<uint64_t>(i)) / static_cast<uint64_t>(kWins - 1);
+        h = hash64(h, p + off, static_cast<size_t>(kWin));
+      }
+    }
+  };
+  const std::string gpref = "blk." + std::to_string(mtp_layer) + ".";
+  std::vector<const gguf::TensorInfo*> sorted_ts;
+  sorted_ts.reserve(src.tensors().size());
+  for (const auto* ti : src.tensors()) {
+    if (!ti) continue;
+    if (is_embedded && ti->name.rfind(gpref, 0) != 0) continue;
+    sorted_ts.push_back(ti);
+  }
+  std::sort(sorted_ts.begin(), sorted_ts.end(),
+            [](const gguf::TensorInfo* a, const gguf::TensorInfo* b) { return a->name < b->name; });
+  for (const auto* ti : sorted_ts) mix_tensor(src, ti);
+  if (main_head_src) {
+    const auto* mh = main_head_src->tensor("output.weight");
+    if (!mh) mh = main_head_src->tensor("output");
+    if (!mh) mh = main_head_src->tensor("token_embd.weight");
+    if (!mh) mh = main_head_src->tensor("token_embd");
+    mix_tensor(*main_head_src, mh);
+  }
+  return std::format("{}:{:016x}", is_embedded ? "emb" : "gguf", h);
+}
+
 gguf::ModelFiles open_drafter(const fs::path& path, const std::string& expect) {
   auto m = gguf::ModelFiles::open(path);
   const auto* fmt = m.kv("vx.drafter.format");
-  if (!fmt || fmt->as_int() != kDrafterFormat) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
-  const auto* fp = m.kv("vx.drafter.fingerprint");
-  if (!expect.empty() && (!fp || fp->as_string() != expect))
-    fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp ? fp->as_string() : "none", expect);
+  const bool is_vxd = (fmt != nullptr);
+  if (is_vxd) {
+    if (fmt->as_int() != kDrafterFormat) fail("drafter: {} is not a format-{} drafter file", path.string(), kDrafterFormat);
+    const auto* fp = m.kv("vx.drafter.fingerprint");
+    if (!expect.empty() && (!fp || fp->as_string() != expect))
+      fail("drafter: {} has fingerprint {}, the inputs give {} (rebuild it)", path.string(), fp ? fp->as_string() : "none", expect);
+  } else {
+    const int mtp_l = find_gguf_mtp_layer(m);
+    if (mtp_l < 0)
+      fail("drafter: {} is neither a format-{} drafter (.vxd) nor a GGUF MTP file (missing blk.<L>.nextn.eh_proj)", path.string(), kDrafterFormat);
+    if (!expect.empty()) {
+      const auto* fp = m.kv("vx.drafter.fingerprint");
+      const std::string actual =
+          (fp && fp->type == gguf::ValueType::STRING && !fp->s.empty())
+              ? fp->s
+              : gguf_drafter_content_fingerprint(m, mtp_l, false, nullptr);
+      if (actual != expect)
+        fail("drafter: {} has fingerprint {}, expected {}", path.string(), actual, expect);
+    }
+  }
   const auto problems = m.validate();
   if (!problems.empty()) fail("drafter: {}: {}", path.string(), problems.front());
   return m;
 }
 
 void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelFiles& main, const std::string& drafter_path) {
+  if (&dmf == &main) return;
   const auto* mh = main.tensor("output.weight");
   if (!mh) mh = main.tensor("output");
   if (!mh) mh = main.tensor("token_embd.weight");
@@ -885,15 +970,19 @@ void check_drafter_matches_model(const gguf::ModelFiles& dmf, const gguf::ModelF
     if (!mtag.empty() && dt->s != mtag)
       fail("drafter: {} tokenizer tag {} mismatches target model tokenizer tag {}", drafter_path, dt->s, mtag);
   }
-  if (const auto* da = dmf.kv("vx.drafter.model_arch"); da && da->type == gguf::ValueType::STRING && !da->s.empty()) {
+  const auto* da = dmf.kv("vx.drafter.model_arch");
+  if (!da || da->type != gguf::ValueType::STRING || da->s.empty()) da = dmf.kv("general.architecture");
+  if (da && da->type == gguf::ValueType::STRING && !da->s.empty()) {
     if (const auto* ma = main.kv("general.architecture"); ma && ma->type == gguf::ValueType::STRING && !ma->s.empty() && da->s != ma->s)
       fail("drafter: {} architecture '{}' mismatches target model architecture '{}'", drafter_path, da->s, ma->s);
   }
-  // Quantization-invariant weight identity check: compare deterministic sampled rows of draft_head vs. main LM head
-  // so a corrupted or wrong-model .vxd is rejected even without an explicit VX_DRAFTER_FINGERPRINT.
+  // Quantization-invariant weight identity check: compare deterministic sampled rows of draft_head (or GGUF MTP output head) vs. main LM head
+  // so a corrupted or wrong-model drafter is rejected even without an explicit VX_DRAFTER_FINGERPRINT.
   const char* skip_hc = std::getenv("VX_SKIP_DRAFTER_HEAD_CHECK");
   if (!(skip_hc && *skip_hc && std::atoi(skip_hc) != 0)) {
     const auto* dh_t = dmf.tensor("draft_head");
+    if (!dh_t) dh_t = dmf.tensor("output.weight");
+    if (!dh_t) dh_t = dmf.tensor("output");
     if (dh_t && mh && !dh_t->shape.empty() && !mh->shape.empty() && dh_t->shape[0] == mh->shape[0] && dh_t->n_elems == mh->n_elems) {
       const uint64_t cols = dh_t->shape[0];
       const uint64_t rows = dh_t->n_elems / cols;

@@ -336,6 +336,10 @@ inline bool tc2_supported(int type, const GemvArgs& a, int R = 4) {
 // per shape must come before graph capture) and the resident blocks per SM at that size
 template <int F, int NP, class EP, int PROBE = 0>
 inline int tc2_prepare(size_t smem) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  (void)smem;
+  return 1;
+#else
   struct Rec { size_t smem; int bps; };
   static std::mutex mu;
   static std::vector<std::pair<int, Rec>> recs;  // (device, last size, its blocks per SM)
@@ -355,9 +359,13 @@ inline int tc2_prepare(size_t smem) {
   bps = std::max(bps, 1);
   recs.push_back({dev, {smem, bps}});
   return bps;
+#endif
 }
 template <int F, class EP = EpStore, int PROBE = 0>
 inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep = EP{}) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  (void)a; (void)T; (void)st; (void)ep;
+#else
   if constexpr (Tc2Ok<F>::value) {
     using D = Tc2<F>;
     const int S = tc2_splits<F>(a.ncols, a.total_rows);
@@ -368,12 +376,13 @@ inline void tc2_launch_f(const GemvArgs& a, int T, cudaStream_t st, const EP& ep
     const int np = T > 4 ? 2 : 1;
     const size_t smem = tc2_smem<F>(a.ncols, S, np);
     const int bps = np == 1 ? tc2_prepare<F, 1, EP, PROBE>(smem) : tc2_prepare<F, 2, EP, PROBE>(smem);
-    const int bps_run = g_tc2_bps_cap > 0 && g_tc2_bps_cap < bps ? g_tc2_bps_cap : bps;  // optional side-stream occupancy cap
+    const int bps_run = tc2_bps_cap_tls() > 0 && tc2_bps_cap_tls() < bps ? tc2_bps_cap_tls() : bps;  // optional side-stream occupancy cap
     const int per_s = std::min(ntiles, std::max(1, bps_run * tc2_sms() / S));  // resident blocks of each K slice
     const int grid = per_s * S;
     if (np == 1) tc2v3::tc2_kernel<F, 1, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);
     else tc2v3::tc2_kernel<F, 2, EP, PROBE><<<grid, kTc2Threads, smem, st>>>(a, ep, S, slot);
   }
+#endif
 }
 inline void launch_tc2(int type, const GemvArgs& a, int T, cudaStream_t st) {
   if (!tc2v3::tc2_supported(type, a, T)) return ::vx::kern::dense::launch_tc2(type, a, T, st);

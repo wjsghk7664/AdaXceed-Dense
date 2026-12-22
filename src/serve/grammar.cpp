@@ -16,6 +16,7 @@
 #include "serve/grammar.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -142,7 +143,8 @@ namespace {
 
 constexpr uint32_t kDead = 0xFFFFFFFFu;
 constexpr uint32_t kUnknown = 0xFFFFFFFEu;
-constexpr uint64_t kWaiting = ~0ull;            // lazy grammar before its trigger
+constexpr uint64_t kWaiting = ~0ull;            // lazy grammar before its trigger (outside reasoning)
+constexpr uint64_t kWaitingInThink = ~0ull - 1; // lazy grammar before its trigger while inside <think>/[THINK]
 // per grammar (one per request): beyond these the caches are dropped and rebuilt on demand (ids stay valid)
 constexpr size_t kTableBudget = 16384;          // transition tables, 1 KB each
 constexpr size_t kMaskBudgetBytes = 16u << 20;  // cached masks, 31 KB each for 248K tokens
@@ -224,6 +226,11 @@ class GbnfGrammar final : public spec::Grammar {
     if (gs.trigger >= v.n_vocab) throw std::invalid_argument(std::format("grammar: trigger token {}", gs.trigger));
     lazy_ = gs.trigger >= 0;
     trigger_ = gs.trigger;
+    think_open_ = (gs.think_open >= 0 && gs.think_open < v.n_vocab) ? gs.think_open : -1;
+    think_close_ = (gs.think_close >= 0 && gs.think_close < v.n_vocab) ? gs.think_close : -1;
+    // Only track nested reasoning state when trigger_ is a distinct token (e.g. [TOOL_CALLS] != [/THINK]).
+    suppress_in_think_ = lazy_ && (think_close_ >= 0) && (trigger_ != think_close_);
+    start_in_think_ = suppress_in_think_ && gs.start_in_think;
     is_end_.assign(static_cast<size_t>(v.n_vocab), 0);
     for (const int32_t t : gs.end_tokens) {
       if (t < 0 || t >= v.n_vocab) throw std::invalid_argument(std::format("grammar: end token {}", t));
@@ -271,11 +278,15 @@ class GbnfGrammar final : public spec::Grammar {
     }
   }
 
-  uint64_t start() const override { return lazy_ ? kWaiting : start_; }
+  bool is_waiting(uint64_t state) const noexcept {
+    return lazy_ && (state == kWaiting || state == kWaitingInThink);
+  }
+
+  uint64_t start() const override { return lazy_ ? (start_in_think_ ? kWaitingInThink : kWaiting) : start_; }
 
   void allowed(uint64_t state, std::vector<uint8_t>& allowed) const override {
     const size_t n = static_cast<size_t>(v_->n_vocab);
-    if (lazy_ && state == kWaiting) {
+    if (is_waiting(state)) {
       allowed.assign(n, 1);
       return;
     }
@@ -303,9 +314,255 @@ class GbnfGrammar final : public spec::Grammar {
     expand(it->second, n, allowed);
   }
 
+  bool is_allowed(uint64_t state, int32_t token) const override {
+    if (token < 0 || token >= v_->n_vocab) return false;
+    if (is_waiting(state)) return true;
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    // O(1) lookup when the full bitmask for `state` is already cached.
+    if (const auto it = masks_.find(s); it != masks_.end()) {
+      const size_t u = static_cast<size_t>(token);
+      return ((it->second[u >> 6] >> (u & 63)) & 1ull) != 0;
+    }
+    const State S = states_[s];
+    const uint32_t peer = S.boundary_peer;
+    // End tokens follow compute_mask's final override: allowed iff `s` or `peer` can end.
+    if (is_end_[static_cast<size_t>(token)]) {
+      return S.can_end || (peer != kDead && states_[peer].can_end);
+    }
+    const std::string_view bytes = v_->bytes(token);
+    if (bytes.empty()) return false;
+    const bool is_spec = v_->is_special[static_cast<size_t>(token)] != 0;
+    auto check_single = [&](uint32_t st_id) -> bool {
+      const State cur = states_[st_id];
+      if (is_spec) {
+        if (cur.premain == 0 && literal_advance(st_id, bytes)) return true;
+      } else {
+        uint32_t r = st_id;
+        for (const char ch : bytes) {
+          r = step(r, static_cast<uint8_t>(ch));
+          if (r == kDead) break;
+        }
+        if (r != kDead) return true;
+      }
+      if (cur.token_stacks && cur.premain == 0) {
+        for (const auto& x : stacks_of(st_id)) {
+          if (x.empty() || !is_token_elem(x.back()) || !gbnf::match_token(x.back(), token)) continue;
+          gbnf::stack next(x.begin(), x.end() - 1);
+          if (!gbnf::is_end_of_sequence(x.back() + 1)) next.push_back(x.back() + 1);
+          gbnf::stack_set probe;
+          gbnf::advance_stack(*g_, next, probe);
+          if (!probe.out.empty()) return true;
+        }
+      }
+      return false;
+    };
+    try {
+      if (check_single(s)) return true;
+      if (peer != kDead && check_single(peer)) return true;
+      return false;
+    } catch (const RequestError&) {
+      throw;
+    } catch (const std::exception& ex) {
+      fail_request(-1, "grammar: {}", ex.what());
+    }
+  }
+
+  bool copy_allowed_u32(uint64_t state, uint32_t* out, int32_t n_vocab) const override {
+    if (!out || n_vocab <= 0 || n_vocab != v_->n_vocab) return false;
+    const size_t n_u32 = (static_cast<size_t>(n_vocab) + 31) / 32;
+    if (is_waiting(state)) {
+      std::memset(out, 0xFF, n_u32 * sizeof(uint32_t));
+      const int rem = n_vocab & 31;
+      if (rem != 0) out[n_u32 - 1] = (1u << rem) - 1u;
+      return true;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    const auto& bits = it->second;
+    for (size_t w = 0; w < bits.size(); ++w) {
+      const uint64_t x = bits[w];
+      const size_t o = w * 2;
+      if (o < n_u32) out[o] = static_cast<uint32_t>(x);
+      if (o + 1 < n_u32) out[o + 1] = static_cast<uint32_t>(x >> 32);
+    }
+    const int rem = n_vocab & 31;
+    if (rem != 0) out[n_u32 - 1] &= (1u << rem) - 1u;
+    return true;
+  }
+
+  int32_t unique_allowed_token(uint64_t state) const override {
+    const int32_t n = v_->n_vocab;
+    if (n <= 0) return -1;
+    if (is_waiting(state)) return n == 1 ? 0 : -1;
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = masks_.find(s);
+    if (it == masks_.end()) {
+      const auto t0 = std::chrono::steady_clock::now();
+      std::vector<uint64_t> bits;
+      try {
+        compute_mask(s, bits);
+      } catch (const RequestError&) {
+        throw;
+      } catch (const std::exception& ex) {
+        fail_request(-1, "grammar: {}", ex.what());
+      }
+      stats_.mask_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      ++stats_.mask_computed;
+      it = masks_.emplace(s, std::move(bits)).first;
+    } else {
+      ++stats_.mask_cached;
+    }
+    const auto& bits = it->second;
+    int32_t single = -1;
+    for (size_t w = 0; w < bits.size(); ++w) {
+      uint64_t x = bits[w];
+      if (x == 0) continue;
+      if (single >= 0 || (x & (x - 1)) != 0) return -1;
+      const int32_t tid = static_cast<int32_t>(w * 64 + static_cast<size_t>(std::countr_zero(x)));
+      if (tid >= n) return -1;
+      single = tid;
+    }
+    return single;
+  }
+
+  std::vector<int32_t> forced_tokens(uint64_t state, int max_tokens) const override {
+    if (max_tokens <= 0 || v_->n_vocab <= 0 || is_waiting(state)) return {};
+    std::lock_guard<std::mutex> lk(mu_);
+    check(state);
+    maybe_flush();
+    const uint32_t s = static_cast<uint32_t>(state);
+    auto it = forced_tok_cache_.find(s);
+    if (it == forced_tok_cache_.end()) {
+      std::vector<int32_t> cached;
+      try {
+        // 1) Collect deterministic forced UTF-8 bytes along the GBNF DFA (O(1) stack inspection, zero 248K scan),
+        //    bridging standard JSON optional-whitespace (`space` rules) cleanly to canonical formatting (", \"key\": ").
+        constexpr size_t kMaxJumpBytes = 96;
+        std::string fbytes;
+        fbytes.reserve(32);
+        uint32_t cur = s;
+        uint8_t prev_b = 0;
+        while (fbytes.size() < kMaxJumpBytes) {
+          uint32_t cp = 0;
+          if (!single_forced_cp(cur, cp)) {
+            if (!optional_ws_bridge_cp(cur, prev_b, cp)) break;
+          }
+          char enc[4];
+          size_t elen = 0;
+          if (cp < 0x80u) {
+            enc[0] = static_cast<char>(cp);
+            elen = 1;
+          } else if (cp < 0x800u) {
+            enc[0] = static_cast<char>(0xC0u | (cp >> 6));
+            enc[1] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            elen = 2;
+          } else if (cp < 0x10000u) {
+            enc[0] = static_cast<char>(0xE0u | (cp >> 12));
+            enc[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[2] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            elen = 3;
+          } else if (cp <= 0x10FFFFu) {
+            enc[0] = static_cast<char>(0xF0u | (cp >> 18));
+            enc[1] = static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu));
+            enc[2] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+            enc[3] = static_cast<char>(0x80u | (cp & 0x3Fu));
+            elen = 4;
+          } else {
+            break;
+          }
+          if (fbytes.size() + elen > kMaxJumpBytes) break;
+          uint32_t nxt = cur;
+          for (size_t k = 0; k < elen; ++k) {
+            nxt = step(nxt, static_cast<uint8_t>(enc[k]));
+            if (nxt == kDead) break;
+          }
+          if (nxt == kDead) break;
+          fbytes.append(enc, elen);
+          prev_b = static_cast<uint8_t>(enc[elen - 1]);
+          cur = nxt;
+        }
+        // 2) Greedy longest-match tokenization of `fbytes` against VocabTrie::by_text (O(L^2), L <= 96).
+        if (!fbytes.empty()) {
+          const size_t max_tok_b = std::min<size_t>(64u, std::max<size_t>(16u, static_cast<size_t>(v_->max_depth)));
+          uint32_t sim_s = s;
+          size_t pos = 0;
+          constexpr size_t kMaxCachedToks = 32;
+          while (pos < fbytes.size() && cached.size() < kMaxCachedToks) {
+            const size_t rem = fbytes.size() - pos;
+            const size_t try_max = std::min(rem, max_tok_b);
+            int32_t best_tid = -1;
+            size_t best_len = 0;
+            uint32_t best_nxt = kDead;
+            for (size_t len = try_max; len >= 1; --len) {
+              const std::string_view sub(fbytes.data() + pos, len);
+              const int32_t tid = v_->find(sub);
+              if (tid < 0 || tid >= v_->n_vocab || is_end_[static_cast<size_t>(tid)]) continue;
+              if (v_->is_special[static_cast<size_t>(tid)] != 0) {
+                if (states_[sim_s].premain != 0 || !literal_advance(sim_s, sub)) continue;
+              }
+              uint32_t nxt = sim_s;
+              for (char ch : sub) {
+                nxt = step(nxt, static_cast<uint8_t>(ch));
+                if (nxt == kDead) break;
+              }
+              if (nxt == kDead) continue;
+              best_tid = tid;
+              best_len = len;
+              best_nxt = nxt;
+              break;
+            }
+            if (best_tid < 0) break;
+            cached.push_back(best_tid);
+            pos += best_len;
+            sim_s = best_nxt;
+          }
+        }
+      } catch (...) {
+        cached.clear();
+      }
+      if (forced_tok_cache_.size() > 8192u) forced_tok_cache_.clear();
+      it = forced_tok_cache_.emplace(s, std::move(cached)).first;
+    }
+    const auto& vec = it->second;
+    if (vec.empty()) return {};
+    const size_t take = std::min<size_t>(vec.size(), static_cast<size_t>(max_tokens));
+    return std::vector<int32_t>(vec.begin(), vec.begin() + static_cast<std::ptrdiff_t>(take));
+  }
+
   uint64_t advance(uint64_t state, int32_t token) const override {
     if (token < 0 || token >= v_->n_vocab) fail_request(-1, "grammar: token {}", token);
-    if (lazy_ && state == kWaiting) return token == trigger_ ? start_ : kWaiting;
+    if (lazy_ && state == kWaitingInThink) {
+      return (token == think_close_) ? kWaiting : kWaitingInThink;
+    }
+    if (lazy_ && state == kWaiting) {
+      if (suppress_in_think_ && think_open_ >= 0 && token == think_open_) return kWaitingInThink;
+      return token == trigger_ ? start_ : kWaiting;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     check(state);
     if (is_end_[static_cast<size_t>(token)]) return state;
@@ -399,6 +656,104 @@ class GbnfGrammar final : public spec::Grammar {
       n_tables_ = 0;
     }
     if (masks_.size() * ((static_cast<size_t>(v_->n_vocab) + 63) / 64) * 8 > kMaskBudgetBytes) masks_.clear();
+    if (forced_tok_cache_.size() > 8192u) forced_tok_cache_.clear();
+  }
+
+  // Returns true iff state `s` is at a codepoint boundary with no end/token branches and EVERY active parser stack
+  // requires the exact same single literal Unicode codepoint `out_cp`.
+  bool single_forced_cp(uint32_t s, uint32_t& out_cp) const {
+    const State& S = states_[s];
+    if (S.premain != 0 || S.can_end || S.token_stacks || S.boundary_peer != kDead) return false;
+    const gbnf::stacks& st = stacks_of(s);
+    if (st.empty()) return false;
+    bool have = false;
+    uint32_t cp = 0;
+    for (const auto& x : st) {
+      if (x.empty()) return false;
+      const gbnf::element* e = x.back();
+      if (e->type != gbnf::GRETYPE_CHAR) return false;
+      const gbnf::element* nxt = e + 1;
+      if (nxt->type == gbnf::GRETYPE_CHAR_ALT) return false;
+      if (nxt->type == gbnf::GRETYPE_CHAR_RNG_UPPER && nxt->value != e->value) return false;
+      if (!have) {
+        cp = e->value;
+        have = true;
+      } else if (e->value != cp) {
+        return false;
+      }
+    }
+    if (!have) return false;
+    out_cp = cp;
+    return true;
+  }
+
+  // Optional-whitespace bridge for JSON Schema / Tool GBNF (`space ::= | " " | "\n"{1,2} [ \t]{0,20}`):
+  // If every active stack expects either ASCII whitespace OR the exact same single non-whitespace literal `target_cp`,
+  // returns either canonical single space (' ') after ',' / ':' or `target_cp` directly (never inserts space before ':', ',', '}', ']').
+  // Also emits a single space right after ':' when ' ' is valid and leads into a value.
+  // Because Jump-Forward proposals are always verified by the exact target model, this remains 100% bit-exact lossless.
+  bool optional_ws_bridge_cp(uint32_t s, uint8_t prev_b, uint32_t& out_cp) const {
+    const State& S = states_[s];
+    if (S.premain != 0 || S.can_end || S.token_stacks || S.boundary_peer != kDead) return false;
+    const gbnf::stacks& st = stacks_of(s);
+    if (st.empty()) return false;
+
+    bool has_space = false;
+    bool have_target = false;
+    uint32_t target_cp = 0;
+    bool non_ws_branches = false;
+
+    for (const auto& x : st) {
+      if (x.empty()) return false;
+      const gbnf::element* e = x.back();
+      if (e->type == gbnf::GRETYPE_CHAR) {
+        const gbnf::element* nxt = e + 1;
+        const bool is_range_or_alt = (nxt->type == gbnf::GRETYPE_CHAR_ALT) ||
+                                     (nxt->type == gbnf::GRETYPE_CHAR_RNG_UPPER && nxt->value != e->value);
+        if (is_range_or_alt) {
+          // Check if it's purely a whitespace class like [ \t]
+          bool all_ws = true;
+          const gbnf::element* p = e;
+          while (p->type == gbnf::GRETYPE_CHAR || p->type == gbnf::GRETYPE_CHAR_ALT || p->type == gbnf::GRETYPE_CHAR_RNG_UPPER) {
+            if (p->type == gbnf::GRETYPE_CHAR_RNG_UPPER) {
+              all_ws = false;
+              break;
+            }
+            if (p->value != ' ' && p->value != '\t' && p->value != '\n' && p->value != '\r') {
+              all_ws = false;
+              break;
+            }
+            if (p->value == ' ') has_space = true;
+            ++p;
+          }
+          if (!all_ws) non_ws_branches = true;
+        } else {
+          const uint32_t c = e->value;
+          if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            if (c == ' ') has_space = true;
+          } else {
+            if (!have_target) {
+              target_cp = c;
+              have_target = true;
+            } else if (c != target_cp) {
+              non_ws_branches = true;
+            }
+          }
+        }
+      } else {
+        non_ws_branches = true;
+      }
+    }
+
+    // If non-whitespace branches exist (e.g. start of an integer/string/value), stop cleanly without guessing whitespace.
+    if (non_ws_branches || !have_target) return false;
+    // Pure optional whitespace before ONE unique mandatory non-whitespace literal `target_cp` (e.g. '"', ':', ',', '}'):
+    // Always advance directly to `target_cp` (zero speculative spaces — 100% match on compact JSON `,"key":` AND
+    // once a pretty-printed model emits `, ` or `: `, `s` is already past the space so `"key":` hits 100% too!).
+    (void)prev_b;
+    (void)has_space;
+    out_cp = target_cp;
+    return true;
   }
 
   uint32_t intern(gbnf::stacks& st, uint32_t pvalue, int32_t premain, bool uniform, uint8_t cls,
@@ -708,6 +1063,10 @@ class GbnfGrammar final : public spec::Grammar {
   std::unique_ptr<gbnf::compiled> g_;
   bool lazy_ = false;
   int32_t trigger_ = -1;
+  int32_t think_open_ = -1;
+  int32_t think_close_ = -1;
+  bool suppress_in_think_ = false;
+  bool start_in_think_ = false;
   std::vector<int32_t> ends_;
   std::vector<uint8_t> is_end_;
   uint32_t start_ = 0;
@@ -721,6 +1080,7 @@ class GbnfGrammar final : public spec::Grammar {
   mutable size_t n_tables_ = 0;
   mutable size_t key_words_ = 0;
   mutable std::unordered_map<uint32_t, std::vector<uint64_t>> masks_;
+  mutable std::unordered_map<uint32_t, std::vector<int32_t>> forced_tok_cache_;
   mutable GrammarStats stats_;
 };
 

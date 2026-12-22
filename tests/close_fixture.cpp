@@ -1,5 +1,6 @@
 #include "core/error.h"
 #include "exec/close_coordinator.h"
+#include "gpu/kv_page_pool.h"
 #include "kern/registry.h"
 #include "mem/market.h"
 #include "offload/market_dyn.h"
@@ -1690,8 +1691,16 @@ int main() try {
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":-1})").reply.status == 400);
       check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":null,"seed":-1})").reply.status == 200);
       check(vx::serve::ollama_chat(api, R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":-1,"seed":-1}})", "test-model").reply.status == 200);
-      check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true})").reply.status == 400);
-      check(api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":1})").reply.status == 400);
+      {
+        const auto r_lp = api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":2})");
+        check(r_lp.reply.status == 200);
+        check(r_lp.reply.body.find("\"logprobs\"") != std::string::npos && r_lp.reply.body.find("\"top_logprobs\"") != std::string::npos);
+        const auto r_clp = api.completions(R"({"prompt":"hi","stream":false,"max_tokens":4,"logprobs":2,"echo":true})");
+        check(r_clp.reply.status == 200);
+        check(r_clp.reply.body.find("\"token_logprobs\"") != std::string::npos);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"top_logprobs":2})").reply.status == 400);
+        check(api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":4,"logprobs":true,"top_logprobs":25})").reply.status == 400);
+      }
 
       // 6. Content parts array: text parts -> 200, multimodal image_url -> 400, Ollama images -> 400, client disconnect cancels wait_reply
       check(api.chat(R"({"messages":[{"role":"user","content":[{"type":"text","text":"hello "},{"type":"text","text":"world"}]}],"stream":false,"max_tokens":3})").reply.status == 200);
@@ -2124,6 +2133,19 @@ int main() try {
         check(s_repro_err->fin == vx::serve::Finish::Error);
         check(!repro_sched.backend_faulted());
         repro_sched.stop();
+
+        // Fast mode backend (info().mode == "fast") allows greedy relaxed acceptance cleanly
+        vx::serve::MockConfig fast_mc = mc;
+        fast_mc.mode = "fast";
+        auto fast_mock = vx::serve::make_mock_backend(fast_mc);
+        vx::serve::Scheduler fast_sched(*fast_mock, sc_api);
+        vx::serve::ApiConfig fast_ac = ac_api;
+        fast_ac.relax_r = 0.30f;
+        fast_ac.relax_r_prose = 0.10f;
+        vx::serve::Api fast_api(fast_sched, tok, &tmpl, trie, fast_ac);
+        check(fast_api.chat(R"({"messages":[{"role":"user","content":"hi"}],"stream":false,"max_tokens":2,"temperature":0.0,"vx_relax":0.35})").reply.status == 200);
+        check(!fast_sched.backend_faulted());
+        fast_sched.stop();
       }
 
       // 11. MovingMarket::free_slots + All-VRAM c=6 multi-spec (VX_SERVE_MULTI_SPEC=0 vs VX_SERVE_MULTI_SPEC=1)
@@ -2252,6 +2274,68 @@ int main() try {
           ms_sched1.stop();
         }
         set_multi_spec_env(nullptr);
+      }
+
+      // 11b. M3 Dynamic idle-slot VRAM lending: KvPagePool lent tail, reclaim callback, prefix-cache protection,
+      //      and MovingMarket dynamic add_lent -> open_lent -> close_lent -> clear_lent -> re-add_lent lifecycle.
+      {
+        std::vector<int32_t> h_bt(4 * 2 * 4, 0);
+        vx::gpu::KvPagePool kp;
+        kp.init(/*n_slots=*/4, /*qsa_layers=*/2, /*max_pg=*/4, /*page_sz=*/16,
+                /*usable_pg=*/16, /*total_pg=*/17, /*sink_pg=*/16, /*upfront_1=*/false, h_bt.data());
+        int reclaim_calls = 0;
+        int32_t last_reclaim_phys = -1;
+        kp.reclaim_lent_cb = [&](int32_t phys) {
+          ++reclaim_calls;
+          last_reclaim_phys = phys;
+          kp.clear_lent_tail();
+        };
+        // Slot 0 uses pages 0, 1; lend tail [4, 16) -> 12 pages lent while kv_free_pages stays 14!
+        const int32_t p0 = kp.alloc_page(0);
+        const int32_t p1 = kp.alloc_page(0);
+        check(p0 == 0 && p1 == 1);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+        check(kp.free_page_count() == 14);
+        // Next two allocations must consume low-index pages 2, 3 WITHOUT triggering reclaim!
+        const int32_t p2 = kp.alloc_page(0);
+        const int32_t p3 = kp.alloc_page(0);
+        check(p2 < 4 && p3 < 4 && reclaim_calls == 0);
+        // 5th allocation crosses into [4, 16) -> must trigger reclaim_lent_cb BEFORE returning page >= 4!
+        const int32_t p4 = kp.alloc_page(1);
+        check(reclaim_calls == 1 && last_reclaim_phys >= 4 && p4 >= 4 && kp.lent_page_count() == 0);
+        // Prefix-cache protection: with page p4 still referenced, set_lent_tail(4) must clamp strictly above p4!
+        const int32_t safe_lo = kp.set_lent_tail(4);
+        check(safe_lo > p4 && safe_lo <= 16);
+        kp.unref_page(p4);
+        check(kp.set_lent_tail(4) == 4);
+        check(kp.lent_page_count() == 12);
+
+        // MovingMarket dynamic re-carve cycle (prefill + 3 idle slots -> shrink to prefill + 1 idle slot -> re-expand)
+        vx::offload::MovingMarket mm("test-slot-lend", 1, 16, {0}, {4096});
+        vx::offload::SlotClass sc0;
+        sc0.bytes = 4096;
+        sc0.base = 0x100000;
+        sc0.n_slots = 2;
+        mm.set_classes({sc0});
+        mm.seed({{0, 0, 10.0, false}, {0, 1, 9.0, false}});
+        mm.add_lent(0, {0x200000, 0x201000, 0x202000, 0x203000});
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 4 && mm.lent_bytes() == 16384);
+        auto landed = mm.place_lent({{0, 2}, {0, 3}, {0, 4}, {0, 5}}, 16384);
+        check(landed.size() == 4);
+        std::vector<int> dropped;
+        check(mm.close_lent(&dropped) && dropped.size() == 4 && !mm.lent_open());
+        mm.clear_lent();
+        check(mm.lent_slots() == 0 && mm.lent_bytes() == 0);
+        mm.add_lent(0, {0x200000, 0x201000});  // shrunk after 2nd request opened
+        mm.open_lent();
+        check(mm.lent_open() && mm.lent_slots() == 2 && mm.lent_bytes() == 8192);
+        auto landed2 = mm.place_lent({{0, 2}, {0, 3}}, 8192);
+        check(landed2.size() == 2);
+        dropped.clear();
+        check(mm.close_lent(&dropped) && dropped.size() == 2);
+        mm.clear_lent();
       }
 
       // 12. Mid-decode-window error isolation across concurrent requests, Ollama raw num_predict=-1, mock-mode relax,
@@ -4110,6 +4194,110 @@ int main() try {
               check(hdrs_low.find("transfer-encoding") == std::string::npos);
               check(hdrs_low.find("connection: close") != std::string::npos);
               check(body == "data: ok\n\ndata: [DONE]\n\n");
+            }
+
+            // 18d. VX-04 (monotonic total header read deadline against pre-auth Slowloris) + VX-08 (RFC 9112 §6.3 lengthless POST body == 0)
+            {
+              httplib::Server s_sl;
+              s_sl.new_task_queue = [] { return new httplib::ThreadPool(2, 0, 8); };
+              s_sl.set_read_timeout(5);
+              s_sl.set_header_read_timeout(350);
+              s_sl.Get("/health", [](const httplib::Request&, httplib::Response& res) {
+                res.set_content("ok", "text/plain");
+              });
+              s_sl.Post("/post0", [](const httplib::Request& req, httplib::Response& res) {
+                res.set_content(std::to_string(req.body.size()), "text/plain");
+              });
+              const int p_sl = s_sl.bind_to_any_port("127.0.0.1");
+              check(p_sl > 0);
+              std::thread th_sl([&] { s_sl.listen_after_bind(); });
+              s_sl.wait_until_ready();
+
+              auto open_loop = [&]() -> socket_t {
+                socket_t f = ::socket(AF_INET, SOCK_STREAM, 0);
+                check(f != INVALID_SOCKET);
+                sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port = htons(static_cast<uint16_t>(p_sl));
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                check(::connect(f, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+                return f;
+              };
+              auto close_sock = [](socket_t f) {
+#if defined(_WIN32)
+                ::closesocket(f);
+#else
+                ::close(f);
+#endif
+              };
+
+              // VX-08: lengthless non-persistent POST with trailing bytes must report body size 0
+              {
+                socket_t f0 = open_loop();
+                const std::string r0 =
+                    "POST /post0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\nSTRAY_BODY";
+                const auto s0 = ::send(f0, r0.data(), static_cast<int>(r0.size()), 0);
+                check(s0 > 0 && static_cast<size_t>(s0) == r0.size());
+#if defined(_WIN32)
+                ::shutdown(f0, SD_SEND);
+#else
+                ::shutdown(f0, SHUT_WR);
+#endif
+                std::string resp0;
+                char b0[256];
+                for (;;) {
+                  const auto n0 = ::recv(f0, b0, static_cast<int>(sizeof(b0)), 0);
+                  if (n0 <= 0) break;
+                  resp0.append(b0, static_cast<size_t>(n0));
+                }
+                close_sock(f0);
+                const size_t sep0 = resp0.find("\r\n\r\n");
+                check(sep0 != std::string::npos);
+                check(resp0.substr(0, sep0).find("200 OK") != std::string::npos);
+                check(resp0.substr(sep0 + 4) == "0");
+              }
+
+              // VX-04: occupy both worker threads with slow trickle headers (100 ms per header < 5s read timeout,
+              // but > 350 ms total header deadline) and verify /health still completes quickly once workers recover.
+              socket_t sl1 = open_loop();
+              socket_t sl2 = open_loop();
+              const std::string init_hdr = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+              (void)::send(sl1, init_hdr.data(), static_cast<int>(init_hdr.size()), 0);
+              (void)::send(sl2, init_hdr.data(), static_cast<int>(init_hdr.size()), 0);
+              std::atomic<bool> stop_trickle{false};
+              std::thread trickler([&] {
+                const std::string pad = "X-Slow: 1\r\n";
+                for (int k = 0; k < 12 && !stop_trickle.load(); ++k) {
+                  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                  (void)::send(sl1, pad.data(), static_cast<int>(pad.size()), 0);
+                  (void)::send(sl2, pad.data(), static_cast<int>(pad.size()), 0);
+                }
+              });
+
+              const auto t_health0 = std::chrono::steady_clock::now();
+              socket_t fh = open_loop();
+              const std::string rh = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+              const auto sh = ::send(fh, rh.data(), static_cast<int>(rh.size()), 0);
+              check(sh > 0 && static_cast<size_t>(sh) == rh.size());
+              std::string resph;
+              char bh[256];
+              for (;;) {
+                const auto nh = ::recv(fh, bh, static_cast<int>(sizeof(bh)), 0);
+                if (nh <= 0) break;
+                resph.append(bh, static_cast<size_t>(nh));
+              }
+              const auto health_ms =
+                  std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_health0).count();
+              close_sock(fh);
+              stop_trickle.store(true);
+              trickler.join();
+              close_sock(sl1);
+              close_sock(sl2);
+              s_sl.stop();
+              th_sl.join();
+
+              check(resph.find("200 OK") != std::string::npos && resph.find("ok") != std::string::npos);
+              check(health_ms < 2500);
             }
 
             // Phase 19 (Round 15 regressions):
@@ -6382,6 +6570,218 @@ void run_phase_29() {
           {"type", "string"}, {"pattern", "^[\\b]$"},
       });
       check(matches_gbnf(g_bs, "\"\\b\""));
+    }
+  }
+
+  // 29c. Release-audit regressions: VX-09 (wide JSON object key cap), VX-10 (Minja render work budget), VX-11 (SSE EventQueue byte cap)
+  {
+    // VX-09: wide shallow JSON object (>2048 keys) rejected before ordered_json O(n^2) DOM insertion; normal payloads pass
+    {
+      std::string wide = "{";
+      for (int i = 0; i < 2050; ++i) {
+        if (i) wide += ',';
+        wide += "\"k" + std::to_string(i) + "\":0";
+      }
+      wide += '}';
+      bool wide_rejected = false;
+      try {
+        vx::serve::check_json_nesting_depth(wide);
+      } catch (const std::exception&) {
+        wide_rejected = true;
+      }
+      check(wide_rejected);
+
+      std::string ok_arr = "{\"prompt\":[";
+      for (int i = 0; i < 4096; ++i) {
+        if (i) ok_arr += ',';
+        ok_arr += std::to_string(i);
+      }
+      ok_arr += "]}";
+      vx::serve::check_json_nesting_depth(ok_arr);
+    }
+
+    // VX-10: nested low-output loops hit shared Context render work budget rapidly
+    {
+      auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+      bool hit_budget = false;
+      try {
+        (void)minja::Parser::parse("{% for i in range(2000) %}{% for j in range(2000) %}{% endfor %}{% endfor %}",
+                                   minja::Options{})
+            ->render(ctx);
+      } catch (const std::exception& e) {
+        hit_budget = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_budget);
+    }
+
+    // VX-11: slow SSE EventQueue backlog cap cancels only that queue cleanly without blocking producer
+    {
+      vx::serve::EventQueue eq(1024);
+      eq.push(std::string(512, 'a'));
+      check(!eq.gone() && !eq.overflowed());
+      eq.push(std::string(512, 'b'));
+      check(!eq.gone() && !eq.overflowed());
+      eq.push(std::string(16, 'c'));
+      check(eq.gone() && eq.overflowed());
+      std::string ev;
+      bool timed_out = false;
+      check(!eq.pop(ev, 50, timed_out) && !timed_out);
+    }
+
+    // VX-12: minja sort filter NaN rejection (P1-6), numeric array-index attribute path (P3-3), and work-budget cap (P1-5)
+    {
+      auto ctx = minja::Context::make(nlohmann::ordered_json::object());
+      bool rejected_nan = false;
+      try {
+        (void)minja::Parser::parse("{{ [1, (-1) ** 0.5, 2] | sort }}", minja::Options{})->render(ctx);
+      } catch (const std::exception& e) {
+        rejected_nan = (std::string(e.what()).find("NaN") != std::string::npos);
+      }
+      check(rejected_nan);
+
+      auto idx_ctx = minja::Context::make(nlohmann::ordered_json{
+          {"rows", nlohmann::ordered_json::array({
+                       {{"items", {{{"pos", 30}}}}, {"name", "c"}},
+                       {{"items", {{{"pos", 10}}}}, {"name", "a"}},
+                       {{"items", {{{"pos", 20}}}}, {"name", "b"}},
+                   })},
+      });
+      const std::string idx_out =
+          minja::Parser::parse("{% for r in rows | sort(attribute='items.0.pos') %}{{ r.name }}{% endfor %}",
+                               minja::Options{})
+              ->render(idx_ctx);
+      check(idx_out == "abc");
+
+      // Work-budget / temp-string-bytes enforcement inside sort filter
+      auto big_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value big_arr = minja::Value::array();
+      uint32_t rng = 0x12345678u;
+      for (int i = 0; i < 200000; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        big_arr.push_back(minja::Value(static_cast<int64_t>(rng)));
+      }
+      big_ctx->set("arr", big_arr);
+      bool hit_sort_budget = false;
+      try {
+        (void)minja::Parser::parse("{{ (arr | sort) | length }}", minja::Options{})->render(big_ctx);
+      } catch (const std::exception& e) {
+        hit_sort_budget = (std::string(e.what()).find("Template render work budget exceeded") != std::string::npos);
+      }
+      check(hit_sort_budget);
+
+      auto str_ctx = minja::Context::make(nlohmann::ordered_json::object());
+      minja::Value str_arr = minja::Value::array();
+      const std::string chunk(100u * 1024u, 'A');
+      for (int i = 0; i < 200; ++i) str_arr.push_back(minja::Value(chunk));
+      str_ctx->set("sarr", str_arr);
+      bool hit_str_cap = false;
+      try {
+        (void)minja::Parser::parse("{{ (sarr | sort) | length }}", minja::Options{})->render(str_ctx);
+      } catch (const std::exception& e) {
+        hit_str_cap = (std::string(e.what()).find("String size exceeds maximum allowed size") != std::string::npos);
+      }
+      check(hit_str_cap);
+    }
+
+    // VX-13: MovingMarket zero-static-slot (8 GB WDDM) and mixed-quant multi-class workspace lending lifecycle
+    {
+      // Case A: all size classes start with n_slots == 0 (0 static VRAM experts), then receive lent slots
+      vx::offload::MovingMarket mm0("ws-zero-static", 2, 6, {0, 1}, {4096, 8192});
+      vx::offload::SlotClass c0{}, c1{};
+      c0.bytes = 4096;
+      c0.n_slots = 0;
+      c1.bytes = 8192;
+      c1.n_slots = 0;
+      mm0.set_classes({c0, c1});
+      mm0.add_lent(0, {0x100000ULL, 0x101000ULL});
+      mm0.add_lent(1, {0x200000ULL, 0x202000ULL});
+      check(mm0.lent_slots() == 4 && mm0.lent_bytes() == 24576ULL && !mm0.lent_open());
+
+      mm0.open_lent();
+      check(mm0.lent_open() && mm0.free_slots(0, 0) == 2 && mm0.free_slots(1, 0) == 2);
+      // Place 1 hint per class + remainder popularity fallback fills every lent slot across both classes
+      const auto placed1 = mm0.place_lent({{0, 0}, {1, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}}, ~0ULL);
+      check(placed1.size() == 4);
+      check(mm0.ptr(0, 0) == 0x100000ULL && mm0.ptr(0, 1) == 0x101000ULL);
+      check(mm0.ptr(1, 0) == 0x200000ULL && mm0.ptr(1, 1) == 0x202000ULL);
+      check(mm0.free_slots(0, 0) == 0 && mm0.free_slots(1, 0) == 0);
+      mm0.set_value(0, 0, 10.0);
+      mm0.set_value(0, 1, 1.0);
+      mm0.set_value(1, 0, 10.0);
+      mm0.set_value(1, 1, 1.0);
+
+      // Dynamic eviction & landing must work strictly inside lent slots when n_slots == 0
+      std::vector<vx::offload::TablePatch> patches;
+      const auto vics = mm0.begin_window(1, 0, {1, 1}, &patches);
+      check(vics.size() == 2);
+      check(vics[0].cls == 0 && vics[0].slot == 1 && vics[0].ptr == 0x101000ULL);
+      check(vics[1].cls == 1 && vics[1].slot == 1 && vics[1].ptr == 0x202000ULL);
+      mm0.end_window(1, {{0, 3, 0, 1, true}, {1, 4, 1, 1, true}}, {1, 1});
+      check(mm0.ptr(0, 1) == 0 && mm0.ptr(0, 3) == 0x101000ULL);
+      check(mm0.ptr(1, 1) == 0 && mm0.ptr(1, 4) == 0x202000ULL);
+
+      // Reclaim for next prefill, then re-open and re-populate cleanly
+      std::vector<int> dropped;
+      check(mm0.close_lent(&dropped));
+      check(!mm0.lent_open() && dropped.size() == 4);
+      check(mm0.ptr(0, 0) == 0 && mm0.ptr(0, 3) == 0 && mm0.ptr(1, 0) == 0 && mm0.ptr(1, 4) == 0);
+      mm0.open_lent();
+      const auto placed2 = mm0.place_lent({{0, 5}, {1, 5}, {0, 0}, {1, 0}}, ~0ULL);
+      check(placed2.size() == 4 && mm0.ptr(0, 5) == 0x100000ULL && mm0.ptr(1, 5) == 0x200000ULL);
+      check(mm0.close_lent(nullptr));
+
+      // Case B: mixed-quant (Class 0 has static slots, Class 1 has 0 static slots) both receive lent slots
+      vx::offload::MovingMarket mm_mix("ws-mixed-cls", 2, 6, {0, 1}, {4096, 8192});
+      vx::offload::SlotClass m0{}, m1{};
+      m0.bytes = 4096;
+      m0.n_slots = 1;
+      m0.base = 0x300000ULL;
+      m1.bytes = 8192;
+      m1.n_slots = 0;
+      mm_mix.set_classes({m0, m1});
+      const auto seeded = mm_mix.seed({{0, 0, 100.0, true}});
+      check(seeded.size() == 1 && mm_mix.ptr(0, 0) == 0x300000ULL);
+      mm_mix.add_lent(0, {0x400000ULL});
+      mm_mix.add_lent(1, {0x500000ULL, 0x502000ULL});
+      mm_mix.open_lent();
+      const auto placed_mix = mm_mix.place_lent({{0, 0}, {0, 1}, {1, 0}, {1, 1}}, ~0ULL);
+      // (0,0) is already in static slot -> skipped; lent slots get (0,1), (1,0), (1,1)
+      check(placed_mix.size() == 3);
+      check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0x400000ULL);
+      check(mm_mix.ptr(1, 0) == 0x500000ULL && mm_mix.ptr(1, 1) == 0x502000ULL);
+      check(mm_mix.close_lent(nullptr));
+      check(mm_mix.ptr(0, 0) == 0x300000ULL && mm_mix.ptr(0, 1) == 0 && mm_mix.ptr(1, 0) == 0);
+
+      // Case C: place_lent_async mixed-quant packing (no early break), cursor preservation, free_after guard,
+      // close_lent in-flight block, and non-inflating promotion counter.
+      mm_mix.open_lent();
+      const std::vector<std::pair<int, int>> want_async = {{1, 0}, {1, 1}, {0, 1}};
+      size_t cursor = 0;
+      // Budget 12288 fits (1,0)=8192 + (0,1)=4096 while deferring (1,1)=8192 to Wave 2 via cursor.
+      const auto w1 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 1u);
+      check(w1.size() == 2);
+      check(w1[0].layer == 1 && w1[0].expert == 0);
+      check(w1[1].layer == 0 && w1[1].expert == 1);
+      check(cursor == 1);  // deferred (1,1) stays at cursor for Wave 2
+      check(!mm_mix.close_lent(nullptr));  // in-flight refill tickets must block close_lent
+      for (const auto& t : w1) check(mm_mix.finish_refill(t, true, false));
+      check(mm_mix.stats().promotions == 0);  // ws_lend async fills do not inflate G2 promotions
+      const auto w2 = mm_mix.place_lent_async(want_async, 12288, 0u, &cursor, 2u);
+      check(w2.size() == 1 && w2[0].layer == 1 && w2[0].expert == 1);
+      check(cursor == want_async.size());
+      for (const auto& t : w2) check(mm_mix.finish_refill(t, true, false));
+      // Evicting a lent slot at epoch 5 sets free_after=5: completed_epoch=4 must not reuse it, completed_epoch=5 may.
+      std::vector<vx::offload::TablePatch> ptmp;
+      (void)mm_mix.begin_window(5u, 4u, {0, 0}, &ptmp);
+      mm_mix.end_window(5u, {}, {0, 0});
+      check(mm_mix.evict({vx::mem::ItemKind::Expert, 0, 1}, vx::mem::Tier::Ram));
+      size_t c_ev = 0;
+      const auto blocked = mm_mix.place_lent_async({{0, 2}}, 4096, 4u, &c_ev, 5u);
+      check(blocked.empty() && c_ev == 0);
+      const auto unblocked = mm_mix.place_lent_async({{0, 2}}, 4096, 5u, &c_ev, 6u);
+      check(unblocked.size() == 1 && unblocked[0].layer == 0 && unblocked[0].expert == 2);
+      check(mm_mix.finish_refill(unblocked[0], false, false));
+      check(mm_mix.close_lent(nullptr));
     }
   }
 }

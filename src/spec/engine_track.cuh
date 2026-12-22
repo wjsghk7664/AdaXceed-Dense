@@ -52,11 +52,13 @@
 
 #include "offload/moe_stage.h"
 #include "spec/dsampler_gpu.cuh"
+#include "spec/topk_sliced_ampere.cuh"
 #include "spec/topk_fast.cuh"
 #include "spec/qsa_tree_fast.cuh"
 #include "spec/token_recycling.h"
 #include "spec/suffix_drafter.h"
 #include "spec/dflash2_bridge.h"
+#include "spec/lang_guard.h"
 
 // stage_ts: one thread writes the card's globaltimer (the stage decomposition's stamp)
 __global__ void stage_ts_kernel(unsigned long long* p) {
@@ -172,7 +174,21 @@ using namespace vx::kern;
       osl[i] = w.oslot;
       std::memcpy(h_in + lay.embd + lay.embd_stride * i, E->embd_host + static_cast<uint64_t>(w.token) * E->embd_row_bytes,
                   static_cast<size_t>(E->embd_row_bytes));
-      if (ple && E->ple_layer >= 0) ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
+      if (ple && E->ple_layer >= 0) {
+        if (E->d_ple_tab != nullptr) {
+          std::vector<int64_t> row_pids;
+          row_pids.reserve(static_cast<size_t>(E->ple_rows));
+          ple_row_ids(w.ngram, row_pids);
+          auto* id_dst = reinterpret_cast<int64_t*>(h_in + lay.ple + E->ple_id_stride * i);
+          for (size_t h = 0; h < row_pids.size(); ++h) {
+            if (row_pids[h] < 0 || row_pids[h] >= E->ple_table_rows)
+              fail("spec: PLE row id {} out of range [0, {})", row_pids[h], E->ple_table_rows);
+            id_dst[h] = row_pids[h];
+          }
+        } else {
+          ple_ids(w.ngram, h_in + lay.ple + lay.ple_stride * i, pids, pdst);
+        }
+      }
     }
     if (!pids.empty()) {
       if (ple_defer && (E->ple_reader || s7_late_ple_on())) {  // --ple-ahead >= 1: reads start now, the copy waits for the graph launch
@@ -346,17 +362,46 @@ using namespace vx::kern;
     }
   }
 
-  void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false) {
+  mutable bool tp_commit_inflight = false;
+  void sync_inflight_tp_commit() const {
+    if (!tp_commit_inflight) return;
+    struct DevGuard {
+      int dev;
+      ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+    } dg{prepared_device};
+    for (auto* stage : controller_stages) {
+      if (stage && stage->prepared_device >= 0) {
+        VX_CK(cudaSetDevice(stage->prepared_device));
+        VX_CK(cudaStreamSynchronize(stage->st));
+      }
+    }
+    tp_commit_inflight = false;
+  }
+  void sync_inflight_tp_commit_nothrow() noexcept {
+    if (!tp_commit_inflight) return;
+    for (auto* stage : controller_stages) {
+      if (stage && stage->prepared_device >= 0) {
+        (void)cudaSetDevice(stage->prepared_device);
+        (void)cudaStreamSynchronize(stage->st);
+      }
+    }
+    if (prepared_device >= 0) (void)cudaSetDevice(prepared_device);
+    tp_commit_inflight = false;
+  }
+
+  void commit_pipeline(const std::vector<internal::AcceptedPath>& paths, bool pass0, bool side_hit = false, bool sync_tp = true) {
     struct DevGuard {
       int dev;
       ~DevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
     } dev_guard{prepared_device};
     try {
+      sync_inflight_tp_commit();
       // Patch 12: when side drafter is active, defer TP+EP-4 MTP true steps across consecutive hits by appending into
       // the expanded d_pend ring (pend_stride()=256), and only flush with PrefixCacheOnly when full or on a miss
       // whose backlog + new rows exceeds Rmtp!
       std::vector<int> pend_base_offs(paths.size(), 0);
-      if (m_tp_active && is_mtp_controller()) {
+      const bool d2_solo = standalone_dflash2_active();
+      if (m_tp_active && is_mtp_controller() && !d2_solo) {
         if (side_pool && paths.size() == 1) {
           const auto& p = paths[0];
           auto& q = reqs.at(static_cast<size_t>(p.base_req));
@@ -386,7 +431,7 @@ using namespace vx::kern;
         }
       }
       if (vx_s7_opt_on() && controller_stages.size() > 1) {
-        const bool eff_pass0 = pass0 && !side_hit;
+        const bool eff_pass0 = pass0 && !side_hit && !d2_solo;
         const bool async_p0 = tp_commit_async_on() && eff_pass0 && m_tp_active && is_mtp_controller() && sc.commit_pass0;
         const size_t ng = pipeline ? pipeline->n_groups() : 0;
         if (pipeline && ng > 0) {
@@ -432,13 +477,18 @@ using namespace vx::kern;
             for (size_t gi = 0; gi < ng; ++gi) {
               const auto& grp = pipeline->group(gi);
               const bool is_term = (gi + 1 == ng);
+              const bool term_needs_p0 = is_term && eff_pass0 && is_mtp_controller() && mtp && sc.commit_pass0;
               if (grp.is_tp_ep()) {
-                pipeline->group_run(gi, [&](size_t k) {
-                  Impl* stg = controller_stages[k];
-                  VX_CK(cudaSetDevice(stg->prepared_device));
-                  VX_CK(cudaStreamSynchronize(stg->st));
-                });
-                VX_CK(cudaSetDevice(prepared_device));
+                if (sync_tp || term_needs_p0 || !is_term) {
+                  pipeline->group_run(gi, [&](size_t k) {
+                    Impl* stg = controller_stages[k];
+                    VX_CK(cudaSetDevice(stg->prepared_device));
+                    VX_CK(cudaStreamSynchronize(stg->st));
+                  });
+                  VX_CK(cudaSetDevice(prepared_device));
+                } else {
+                  tp_commit_inflight = true;
+                }
                 for (size_t k = grp.stage_begin; k < grp.stage_end; ++k)
                   controller_stages[k]->end_commit_attached(paths, is_term ? eff_pass0 : false, /*sync_stream=*/false);
               } else {
@@ -452,7 +502,7 @@ using namespace vx::kern;
             controller_stages[k]->end_commit_attached(paths, (k + 1 == controller_stages.size()) ? eff_pass0 : false, /*sync_stream=*/true);
         }
       } else {
-        for (auto* stage : controller_stages) stage->commit_attached(paths, pass0 && !side_hit);
+        for (auto* stage : controller_stages) stage->commit_attached(paths, pass0 && !side_hit && !d2_solo);
       }
     } catch (...) {
       const auto error = std::current_exception();
@@ -628,29 +678,42 @@ using namespace vx::kern;
     internal::TreeWindow tree;
   };
   PpLaneRec pp_lane[2];
-  std::vector<PwSnap> pp_pre_snaps[2];
+  // Pre-allocated per-request-slot rollback snapshots (1 per req slot, shared across lanes 0/1;
+  // budgeted in sizing_only and allocated inside pw_alloc() before S3 placement — zero runtime cudaMalloc).
+  std::vector<PwSnap> pp_pre_snap_pool;
+
+  static bool pp_lanes_env_on() {
+    static const bool env_on = [] {
+      const char* s = std::getenv("VX_PP_LANES");
+      return !s || !*s || std::atoi(s) != 0;
+    }();
+    return env_on;
+  }
 
   void pp_pre_snap_clear(int lane) noexcept {
     if (lane < 0 || lane > 1) return;
-    for (auto& sn : pp_pre_snaps[lane]) sn.live = false;
+    for (auto& sn : pp_pre_snap_pool) {
+      if (sn.of == lane) sn.live = false;
+    }
   }
 
   void pp_pre_snap_take(int lane, const PpLaneRec& L) {
     if (lane < 0 || lane > 1) return;
     const size_t nr = L.tree.requests.size();
     VX_CK(cudaSetDevice(prepared_device));
-    auto& vec = pp_pre_snaps[lane];
-    while (vec.size() < nr) {
-      PwSnap tmp{};
-      pw_alloc_one(tmp);
-      vec.push_back(std::move(tmp));
+    for (auto& sn : pp_pre_snap_pool) {
+      if (sn.of == lane) sn.live = false;
     }
-    for (auto& sn : vec) sn.live = false;
     for (size_t i = 0; i < nr; ++i) {
       const auto& tr = L.tree.requests[i];
       if (tr.first < 0 || static_cast<size_t>(tr.first) >= L.ws.rows.size()) continue;
       const auto& row = L.ws.rows[static_cast<size_t>(tr.first)];
       const int req = row.req;
+      if (req < 0 || static_cast<size_t>(req) >= pp_pre_snap_pool.size())
+        fail("pp-lane: req {} out of pre-allocated snapshot pool (size {})", req, pp_pre_snap_pool.size());
+      PwSnap& sn = pp_pre_snap_pool[static_cast<size_t>(req)];
+      if (sn.live && sn.of != lane)
+        fail("pp-lane: req {} already snapshotted in active lane {}", req, sn.of);
       const int pos0 = row.pos;
       int pos1 = pos0;
       for (const auto& rr : L.ws.rows) {
@@ -658,7 +721,6 @@ using namespace vx::kern;
       }
       const int ixr = std::max(1, D.ix_ratio);
       const int reach = std::max(pos1, pos0 + Rm);
-      PwSnap& sn = vec[i];
       sn.b0 = pos0 / ixr;
       sn.nb = std::min(pw_nb_max(), reach / ixr - sn.b0 + 1);
       pw_snap_copy(sn, req, 0);
@@ -677,14 +739,13 @@ using namespace vx::kern;
 
   bool pp_pre_snap_restore_all(int lane) noexcept {
     if (lane < 0 || lane > 1) return true;
-    auto& vec = pp_pre_snaps[lane];
     bool any = false;
-    for (const auto& sn : vec) if (sn.live) { any = true; break; }
+    for (const auto& sn : pp_pre_snap_pool) if (sn.live && sn.of == lane) { any = true; break; }
     if (!any) return true;
     bool ok = true;
     if (cudaSetDevice(prepared_device) != cudaSuccess) ok = false;
-    for (auto& sn : vec) {
-      if (!sn.live) continue;
+    for (auto& sn : pp_pre_snap_pool) {
+      if (!sn.live || sn.of != lane) continue;
       try {
         pw_snap_copy(sn, sn.req, 1);
       } catch (...) {
@@ -721,14 +782,16 @@ using namespace vx::kern;
   }
 
   bool pp_lanes_available() const {
-    static const bool env_on = [] {
-      const char* s = std::getenv("VX_PP_LANES");
-      return !s || !*s || std::atoi(s) != 0;
-    }();
-    if (!env_on || !pipeline || pipeline->is_tp_ep() || pipeline->is_hybrid() || pipeline->n_stages() < 2)
+    if (!pp_lanes_env_on() || !pipeline || pipeline->is_tp_ep() || pipeline->is_hybrid() || pipeline->n_stages() < 2)
       return false;
+    if (max_req_slots < 2) return false;
     if (!pw_alloc_overlap() || scr.n_slots < 2 * Rm) return false;
     if (!E || E->cfg.sel.mode != gpu::Mode::Default || E->cfg.sel.require_batch_invariance) return false;
+    if (controller_stages.size() < pipeline->n_stages()) return false;
+    for (size_t k = 0; k < pipeline->n_stages(); ++k) {
+      const auto* stg = controller_stages[k];
+      if (!stg || static_cast<int>(stg->pp_pre_snap_pool.size()) < max_req_slots) return false;
+    }
     return true;
   }
 
@@ -1094,15 +1157,12 @@ using namespace vx::kern;
   // snapshot on the earlier stages, commits X's true path with the serial commit kernels there and on the last stage, and
   // skips Y's epoch on the last stage. Y's speculative rows use scratch slots Rm .. 2 Rm - 1 (the other half from X's), its
   // drafter steps MTP slot group 1 - X's (draft() hands out group 0).
-  bool pw_strict_greedy_window = false;
   bool pw_suppress_next = false;
   bool pw_suppress_window = false;
   bool pw_overlap() const {
     const int m = pw_mode();
     if (m != 1 && m != 2) return false;
-    if ((sc.l1_pw_auto && pw_strict_greedy_window && !pw_has_inflight()) ||
-        (pw_suppress_window && !pw_has_inflight()))
-      return false;
+    if (pw_suppress_window && !pw_has_inflight()) return false;
     return true;
   }
   struct PwWin {
@@ -1173,11 +1233,35 @@ using namespace vx::kern;
     s.raw = dalloc<float>(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * 4 * D.ix_dim);
     s.pooled = dalloc<float>(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * static_cast<size_t>(pw_nb_max()) * D.ix_dim);
   }
+  size_t pw_snap_bytes() const {
+    const size_t gs = static_cast<size_t>(D.v_heads) * D.kd * D.vd;
+    const size_t gn = std::max<size_t>(1, static_cast<size_t>(n_gdn)) * gs;
+    const auto align256 = [](size_t n_elems, size_t elem_sz) -> size_t {
+      return static_cast<size_t>(ru(static_cast<int64_t>(n_elems * elem_sz) + 64, 256));
+    };
+    return align256(gn, gdn_state_fp16 ? sizeof(__half) : sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_gdn)) * 3 * D.conv_dim, sizeof(float))
+         + align256(9 * static_cast<size_t>(D.HCH), sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * 4 * D.ix_dim, sizeof(float))
+         + align256(std::max<size_t>(1, static_cast<size_t>(n_qsa)) * static_cast<size_t>(pw_nb_max()) * D.ix_dim, sizeof(float));
+  }
   void pw_alloc() {  // S2 allocation (before expert placement)
     pw_nsnaps = pw_deep_alloc() ? ((n_gdn + n_qsa <= 10) ? 7 : 4) : 1;
     pw_npre = std::min(kPwMaxPreSnaps, pw_nsnaps + 1);
     for (int i = 0; i < pw_nsnaps; ++i) pw_alloc_one(pw_snap[i]);
     for (int i = 0; i < pw_npre; ++i) pw_alloc_one(pw_pre_root[i]);
+    pp_pre_snap_pool.clear();
+    if (sc.pp_lanes_budget && max_req_slots >= 2) {
+      const uint64_t one_b = pw_snap_bytes();
+      const uint64_t need_b = static_cast<uint64_t>(max_req_slots) * one_b;
+      const uint64_t cap_b = prepared_card_vram > 0
+          ? std::max<uint64_t>(256ull << 20, prepared_card_vram / 8)
+          : (2048ull << 20);
+      if (one_b > 0 && need_b <= cap_b) {
+        pp_pre_snap_pool.resize(static_cast<size_t>(max_req_slots));
+        for (int i = 0; i < max_req_slots; ++i) pw_alloc_one(pp_pre_snap_pool[static_cast<size_t>(i)]);
+      }
+    }
   }
   exec::RequestSlot pw_rslot(int req) {
     if (pw_rs.size() <= static_cast<size_t>(req)) pw_rs.resize(static_cast<size_t>(req) + 1, exec::RequestSlot{0, -1, 0, 0});
@@ -1789,8 +1873,7 @@ using namespace vx::kern;
       pw_end(pw_x, N - 1, &out);
     } else {
       if (!pw_q.empty() || pw_y >= 0 || pw_z >= 0) fail("l1: a successor without its window");
-      if ((sc.l1_pw_auto && pw_strict_greedy_window && !pw_has_inflight()) ||
-          (pw_suppress_window && !pw_has_inflight())) {
+      if (pw_suppress_window && !pw_has_inflight()) {
         pw_suppress_window = false;
         return false;
       }
@@ -1877,7 +1960,7 @@ using namespace vx::kern;
     main_last_R = R;
     main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
         E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-        R <= 64 && gpu::s7track::tp_main_argmax_supported(*E));
+        R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
     if (out.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
     std::copy(out.next.begin(), out.next.end(), h_out);
     std::fill(h_pruned, h_pruned + R, 0);
@@ -2590,7 +2673,7 @@ using namespace vx::kern;
     std::vector<uint8_t> buf;
     const auto dev = [&](const void* d, size_t bytes) {
       buf.resize(bytes);
-      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDeviceToHost));
+      if (bytes) VX_CK(cudaMemcpy(buf.data(), d, bytes, cudaMemcpyDefault));
       for (uint8_t b : buf) h = (h ^ b) * 1099511628211ull;
     };
     const size_t gs = static_cast<size_t>(D.v_heads) * D.kd * D.vd;
@@ -2602,19 +2685,27 @@ using namespace vx::kern;
     if (!bt.empty()) VX_CK(cudaMemcpy(bt.data(), P.block_table + rs.kv_table, bt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(D.kv_heads) * D.hd;
     const int per_page = D.page / D.ix_ratio;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(P.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(P.kv_mode));
     for (int ql = 0; ql < P.n_qsa; ++ql)
       for (int t0 = 0; t0 < pos; t0 += D.page) {
         const int pg = t0 / D.page;
         const int64_t pid = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + pg)])));
         const int nt = std::min(D.page, pos - t0);
-        const int64_t e0 = ((static_cast<int64_t>(ql) * P.n_pages_total + pid) * D.page) * static_cast<int64_t>(row);
-        dev(static_cast<const uint8_t*>(P.k) + static_cast<size_t>(e0) * kb, static_cast<size_t>(nt) * row * kb);
-        dev(static_cast<const uint8_t*>(P.v) + static_cast<size_t>(e0) * vb, static_cast<size_t>(nt) * row * vb);
-        if (P.kv_mode == KvMode::Int8) {
-          dev(P.k_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
-          dev(P.v_scale + e0 / kern::kKvQ8Group, static_cast<size_t>(nt) * (row / kern::kKvQ8Group) * sizeof(__half));
+        const bool rm = P.is_ram_page(static_cast<int>(pid));
+        const int64_t t_np = rm ? P.n_ram_pages : P.vram_pages_stride();
+        const int64_t t_pid = rm ? (pid - P.vram_pages_stride()) : pid;
+        const uint64_t e0 = static_cast<uint64_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page)) * static_cast<uint64_t>(row);
+        const uint64_t n_el = static_cast<uint64_t>(nt) * static_cast<uint64_t>(row);
+        dev(P.k_tier_as<const uint8_t>(rm) + kv_k_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_k_span_bytes(P.kv_mode, n_el)));
+        dev(P.v_tier_as<const uint8_t>(rm) + kv_v_span_bytes(P.kv_mode, e0), static_cast<size_t>(kv_v_span_bytes(P.kv_mode, n_el)));
+        if (const size_t ksb = static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, n_el)); ksb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.k_scale_tier(rm)) + static_cast<size_t>(kv_k_scale_span_bytes(P.kv_mode, e0)), ksb);
+        }
+        if (const size_t vsb = static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, n_el)); vsb > 0) {
+          dev(reinterpret_cast<const uint8_t*>(P.v_scale_tier(rm)) + static_cast<size_t>(kv_v_scale_span_bytes(P.kv_mode, e0)), vsb);
+        }
+        if (const uint32_t* qp = P.k_qjl_tier(rm)) {
+          dev(reinterpret_cast<const uint8_t*>(qp) + static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, e0)),
+              static_cast<size_t>(kv_qjl_span_bytes(P.kv_mode, n_el)));
         }
         const int nb = std::min(per_page, pos / D.ix_ratio - pg * per_page);  // complete blocks of this page
         if (nb > 0)
@@ -2653,11 +2744,12 @@ using namespace vx::kern;
       const auto start = std::chrono::steady_clock::now();
       gpu::StepOut result;
       pipeline->run_window(controller_window, result, false);
+      tp_commit_inflight = false;
       VX_CK(cudaSetDevice(prepared_device));
       main_last_R = R;
       main_logits_deferred = (E && E->tp_dense_active && vx_s7_opt_on() &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_main_argmax_supported(*E));
+          R <= 128 && gpu::s7track::tp_main_argmax_supported(*E));
       if (result.next.size() != static_cast<size_t>(n_rows)) fail("spec: incomplete pipeline output");
       std::copy(result.next.begin(), result.next.end(), h_out);
       std::fill(h_pruned, h_pruned + R, 0);
@@ -2819,7 +2911,7 @@ using namespace vx::kern;
         }
       }
       if (!std::isfinite(zm) || !std::isfinite(zt) || static_cast<double>(zt) - static_cast<double>(zm) < t.lnr_lo) {
-        l3_hout[j] = l3::Out{zt, zm, -1, 0};
+        l3_hout[j] = l3::Out{zt, zm, -1, 0.f};
       } else {
         const int pi = batch.n++;
         batch.t[pi] = l3::TpCountItem{t.row, t.tok, zt};
@@ -2843,7 +2935,7 @@ using namespace vx::kern;
       for (int pi = 0; pi < batch.n; ++pi) {
         uint32_t total = 0;
         for (size_t r = 0; r < tw; ++r) total += l3_tp_hcnt[r * l3::kMaxTests + pi];
-        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0};
+        l3_hout[pass_j[pi]] = l3::Out{pass_zt[pi], pass_zm[pi], static_cast<int32_t>(total), 0.f};
       }
     }
   }
@@ -2879,40 +2971,104 @@ using namespace vx::kern;
     }
   }
 
+  static std::pair<cudaGraphExec_t, int> resolve_graph(const std::map<int, cudaGraphExec_t>& gs, int graph_key, int base_R) {
+    if (const auto it = gs.find(graph_key); it != gs.end()) return {it->second, graph_key};
+    return {gs.at(base_R), base_R};
+  }
+
+  std::pair<cudaGraphExec_t, int> resolve_or_capture_graph(std::map<int, cudaGraphExec_t>& gs, int R,
+                                                           bool want_short, bool want_long, bool need_lg) {
+    const bool has_short = want_short && gs.find(R + kShortKey) != gs.end();
+    const bool has_long = !has_short && want_long && gs.find(R + kLongKey) != gs.end();
+    const int var_off = has_short ? kShortKey : (has_long ? kLongKey : 0);
+    if (!need_lg) {
+      const int key = R + var_off;
+      return {gs.at(key), key};
+    }
+    const int lg_key = R + var_off + kLangGuardKey;
+    if (const auto it = gs.find(lg_key); it != gs.end()) return {it->second, lg_key};
+    VX_CK(cudaStreamSynchronize(st));
+    struct CapGuard {
+      bool& cs;
+      bool& cl;
+      bool& lg;
+      bool old_cs, old_cl, old_lg;
+      ~CapGuard() { cs = old_cs; cl = old_cl; lg = old_lg; }
+    } cg{cap_short, cap_long, cap_lang_guard, cap_short, cap_long, cap_lang_guard};
+    cap_short = has_short;
+    cap_long = has_long;
+    cap_lang_guard = true;
+    if (&gs == &g_main) {
+      FloorGraphUse floor_use;
+      cudaGraphExec_t ge = capture_spec_graph_exec([&] {
+        struct Clear { FloorGraphUse*& p; ~Clear() { p = nullptr; } } clear{floor_capture};
+        floor_capture = &floor_use;
+        enqueue_main(R);
+      }, true);
+      g_main[lg_key] = ge;
+      floor_main_use[lg_key] = floor_use;
+      return {ge, lg_key};
+    }
+    if (&gs == &g_mtp) {
+      cudaGraphExec_t ge = capture_spec_graph_exec([&] { enqueue_mtp(R); }, false);
+      g_mtp[lg_key] = ge;
+      return {ge, lg_key};
+    }
+    const int fallback_key = R + var_off;
+    return {gs.at(fallback_key), fallback_key};
+  }
+
   void launch_mtp_all(bool prefix, int R, double* ms, bool async_only = false) {
+    const bool need_lg = !prefix && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
     if (!m_tp_active || !pipeline || controller_stages.size() <= 1) {
       if (!async_only) {
         launch(prefix ? g_mtp_prefix : g_mtp, R, ms);
       } else {
-        const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
+        auto& gs = prefix ? g_mtp_prefix : g_mtp;
+        const auto [ge, used_key] = resolve_or_capture_graph(gs, R, cur_short, cur_long, need_lg);
         VX_CK(cudaEventRecord(ev0, st));
-        VX_CK(cudaGraphLaunch((prefix ? g_mtp_prefix : g_mtp).at(graph_key), st));
-        if (cur_long && !prefix) ++wstats.qsa_long_mtp;
+        VX_CK(cudaGraphLaunch(ge, st));
+        if ((used_key % kLangGuardKey) == R + kLongKey && !prefix) ++wstats.qsa_long_mtp;
         if (!prefix) note_mtp_head(R);
         VX_CK(cudaEventRecord(ev1, st));
       }
       return;
     }
-    const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
     const size_t n_stg = controller_stages.size();
+    // Ensure on-demand lang-guard MTP graphs exist across all TP ranks before entering parallel tp_run launch.
+    if (need_lg) {
+      for (size_t k = 0; k < n_stg; ++k) {
+        Impl* stg = controller_stages[k];
+        if (!stg || !stg->mtp || stg->g_mtp.empty()) continue;
+        VX_CK(cudaSetDevice(stg->prepared_device));
+        (void)stg->resolve_or_capture_graph(stg->g_mtp, R, cur_short, cur_long, true);
+      }
+      VX_CK(cudaSetDevice(prepared_device));
+    }
+    const int base_var = (cur_short ? kShortKey : cur_long ? kLongKey : 0);
+    bool any_long = false;
     pipeline->tp_run([&](size_t k) {
       Impl* stg = controller_stages[k];
       VX_CK(cudaSetDevice(stg->prepared_device));
       auto& gs = prefix ? stg->g_mtp_prefix : stg->g_mtp;
+      const int var_off = (base_var != 0 && gs.find(R + base_var) != gs.end()) ? base_var : 0;
+      const int graph_key = R + var_off + (need_lg ? kLangGuardKey : 0);
+      const auto [ge, used_key] = resolve_graph(gs, graph_key, need_lg ? (R + kLangGuardKey) : R);
       const bool time_this = (k + 1 == n_stg) && (ms != nullptr || async_only);
+      if (k + 1 == n_stg && (used_key % kLangGuardKey) == R + kLongKey) any_long = true;
       if (time_this) VX_CK(cudaEventRecord(stg->ev0, stg->st));
-      VX_CK(cudaGraphLaunch(gs.at(graph_key), stg->st));
+      VX_CK(cudaGraphLaunch(ge, stg->st));
       if (time_this) VX_CK(cudaEventRecord(stg->ev1, stg->st));
       if (!async_only) VX_CK(cudaStreamSynchronize(stg->st));
     });
     VX_CK(cudaSetDevice(prepared_device));
-    if (cur_long && !prefix) ++wstats.qsa_long_mtp;
+    if (any_long && !prefix) ++wstats.qsa_long_mtp;
     if (!prefix) {
       note_mtp_head(R);
       mtp_tp_top1_deferred = (m_tp_active && m_head_tp && m_use_compact_vocab && !m_pph &&
           std::max(1, sc.draft_topk) == 1 && m_vocab_sorted && E &&
           E->cfg.sel.mode != kern::Mode::Exact && !E->cfg.sel.require_batch_invariance &&
-          R <= 64 && gpu::s7track::tp_mtp_top1_supported(*E));
+          R <= 128 && gpu::s7track::tp_mtp_top1_supported(*E));
     }
     if (!async_only) {
       if (ms) {
@@ -2927,11 +3083,16 @@ using namespace vx::kern;
   void launch(std::map<int, cudaGraphExec_t>& gs, int R, double* ms, bool* launched_out = nullptr) {
     const bool late_ple = (&gs == &g_main) && s7_late_ple_on();
     if (!late_ple) ple_finish();  // --ple-ahead >= 1: the main window's PLE rows, read while S3's before_launch ran (the graph copies h_in)
+    const bool need_lg = (&gs == &g_main || &gs == &g_mtp) &&
+                         sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
+    const auto [ge, used_key] = resolve_or_capture_graph(gs, R, cur_short, cur_long, need_lg);
+    const int used_base = used_key % kLangGuardKey;
+    const bool used_short = (used_base == R + kShortKey);
+    const bool used_long = (used_base == R + kLongKey);
     if (ms) VX_CK(cudaEventRecord(ev0, st));
-    const int graph_key = R + (cur_short ? kShortKey : cur_long ? kLongKey : 0);
-    VX_CK(cudaGraphLaunch(gs.at(graph_key), st));
+    VX_CK(cudaGraphLaunch(ge, st));
     if (launched_out) *launched_out = true;
-    if (cur_long && &gs != &g_mtp_prefix) ++(&gs == &g_mtp ? wstats.qsa_long_mtp : wstats.qsa_long_main);
+    if (used_long && &gs != &g_mtp_prefix) ++(&gs == &g_mtp ? wstats.qsa_long_mtp : wstats.qsa_long_main);
     if (&gs == &g_mtp) note_mtp_head(R);  // capture does not execute or increment this counter
     if (ms) VX_CK(cudaEventRecord(ev1, st));
     std::exception_ptr ple_err;
@@ -2951,9 +3112,9 @@ using namespace vx::kern;
     if (ple_err) std::rethrow_exception(ple_err);
     if (&gs == &g_main) {  // QSA: actual completed executions, not graph construction or capture
       check_ple_timeout("launch(main)");
-      const int variant = cur_short ? 0 : cur_long ? 2 : 1;
+      const int variant = used_short ? 0 : used_long ? 2 : 1;
       ++wstats.qsa_main_graphs[variant];
-      const auto& floor_use = floor_main_use.at(graph_key);
+      const auto& floor_use = floor_main_use.at(used_key);
       if (floor_use.h7_kv_pairs) {
         ++wstats.h7_kv_graphs[variant];
         wstats.h7_kv_pairs[variant] += floor_use.h7_kv_pairs;
@@ -2982,8 +3143,8 @@ using namespace vx::kern;
         wstats.h5_norm2s_nodes[b] += floor_use.h5_norm2s_nodes[b];
       }
       if (n_qsa > 0 && attn2 && !(sc.diag_s1 & 4)) {  // main implies !attn_mtp; diag bit 4 returns before the fold branch
-        if (sc.qsa_fold > 0 && cur_short) ++wstats.qsa_f1_graphs[variant];
-        if ((cur_short && sc.qsa_fold > 0) || (!cur_short && sc.qsa_fold >= 2)) ++wstats.qsa_f4_graphs[variant];
+        if (sc.qsa_fold > 0 && used_short) ++wstats.qsa_f1_graphs[variant];
+        if ((used_short && sc.qsa_fold > 0) || (!used_short && sc.qsa_fold >= 2)) ++wstats.qsa_f4_graphs[variant];
       }
     }
     if (&gs == &g_mtp) flush_mroute();

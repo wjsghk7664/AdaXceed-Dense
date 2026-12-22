@@ -193,7 +193,7 @@ void* st_pool_alloc(size_t bytes) {
 #endif
 }
 void st_pool_free(void* p, size_t bytes) {
-  if (!p) return;
+  if (!p || bytes == 0) return;
 #if defined(__linux__)
   munmap(p, bytes);
 #else
@@ -228,6 +228,12 @@ struct MoeStage::Impl {
   bool pool_host_alloc = false;
   std::vector<void*> pool_fallback_chunks;
   bool static_excl_active = false;
+  bool mmap_offload_active = false;
+  gpu::PullJob* mmap_pulls_host = nullptr;
+  int32_t* mmap_npulls_host = nullptr;
+  uint8_t* mmap_bounce_host = nullptr;
+  uint64_t mmap_bounce_bytes = 0;
+  int mmap_bounce_slots = 0;
   int static_excl_mode_used = -1;
   uint64_t static_excl_usable_ram_b = 0;
   bool uniform_prior = false;
@@ -254,6 +260,7 @@ struct MoeStage::Impl {
   uint64_t prepared_used = 0, prepared_total_experts = 0;
   double preparation_started_s = 0, preparation_elapsed_s = 0;
   bool placement_ready = false;  // set only after all placement/seal/upload steps return successfully
+  bool dflash2_allocated = false;  // set once co-resident DFlash2/DMTP is already reflected in cudaMemGetInfo()
   bool all_vram_static = false;  // VX_S7_OPT: all experts of this stage fit statically in VRAM
   // Runtime static fast-path state: avs_switch = stage can switch at runtime (avs_try_on); avs_now = currently active
   bool avs_switch = false, avs_now = false;
@@ -300,30 +307,33 @@ struct MoeStage::Impl {
     return !s || !*s || std::atoi(s) != 0;
   }
   bool all_vram_static_fast() const {  // per window (host work, S7 CPU-window handoff, stats): static at load or now
-    return (all_vram_static || avs_now) && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+    return (all_vram_static || avs_now) && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner && !slog &&
            !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
            !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
              prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
            !source_window;
   }
   bool static_at_load() const {  // Graph-capture static state (runtime-switched stages capture dynamic graphs)
-    return all_vram_static && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !drain_owner && !slog &&
+    return all_vram_static && (cfg.a6 & 1) && !(cfg.mass_k > 0.f) && !(cfg.route_tau > 0.f) && !drain_owner && !slog &&
            !cfg.count_sums && !cfg.miss_ranks && cfg.p1_rank < 0 && cfg.q2_rank < 0 && !cfg.tail_defer &&
            !(cfg.tail_rank >= 0 && cfg.tail_mode == 0 &&
              prepared_order.size() < static_cast<size_t>(NL) * static_cast<size_t>(E)) &&
            !source_window;
   }
   int held = 0;         // hold(true) count: no victims while > 0
-  // s3:ws_lend: S4's prefill workspace as lent market slots between prefill runs
-  bool ws_carved = false, ws_open = false;
+  // s3:ws_lend: S4's prefill workspace + idle request-slot buffers as lent market slots between prefill/slot activations
+  bool ws_carved = false, ws_open = false, ws_pf_active = false;
   int ws_slots = 0;
   uint64_t ws_bytes_lent = 0, ws_lends = 0, ws_reclaims = 0, ws_dropped = 0, ws_fill_items = 0, ws_fill_bytes = 0;
+  uint64_t ws_slot_bytes_now = 0, ws_slot_bytes_peak = 0, ws_slot_lends = 0, ws_slot_reclaims = 0;
+  std::vector<std::pair<void*, size_t>> ws_pf_regions, ws_slot_regions, ws_carved_regions;
   double ws_fill_s = 0, ws_reclaim_s = 0;
   uint64_t pre_cancels = 0, pre_redos = 0;  // Pre-launched windows cancelled at workspace reclaim/lend and re-prepared
   uint64_t test_ws_cycles = 0, test_ws_calls = 0;  // workspace-cycle test hook counts / pre_begin calls seen
   std::vector<int> ws_last_dropped;  // the items the last reclaim took out of the lent slots, in (class, slot) order
   std::vector<uint64_t> host_ptr;  // device-mapped addresses, 0 = not in RAM
   std::vector<HostExpert> hex;
+  std::vector<std::vector<uint8_t>> hobbit_shadows;  // v0.5.0 M6-A HOBBIT Q4_0 shadow pool (owned)
   std::unique_ptr<MovingMarket> mk;
   P1WindowLease p1_lease;
   uint64_t* p1_ready_host = nullptr;
@@ -381,6 +391,16 @@ struct MoeStage::Impl {
   std::vector<RefillTicket> refill_tickets;
   bool refill_in_flight = false;
   uint64_t refill_issued = 0, refill_published = 0, refill_pending_windows = 0;
+  // Async progressive multi-wave ws_lend background DMA (Wave 0 fast sync + Wave 1..k async)
+  cudaStream_t ws_bg_stream = nullptr;
+  cudaEvent_t ws_bg_ev = nullptr;
+  std::vector<RefillTicket> ws_bg_tickets;
+  std::vector<std::pair<int, int>> ws_bg_want;
+  size_t ws_bg_cursor = 0;
+  uint64_t ws_bg_rem_cap = 0;
+  uint64_t ws_bg_wave_bytes = 128ull << 20;
+  uint64_t ws_bg_waves = 0, ws_bg_items = 0, ws_bg_bytes = 0;
+  bool ws_bg_in_flight = false;
   StageReport acc;
   bool prefill_window = false;
   uint64_t tier_last_demand_bytes = 0, tier_last_demand_errors = 0, tier_last_gate_layers = 0, tier_last_meter_bytes = 0, tier_last_bg_bytes = 0;
@@ -486,7 +506,7 @@ struct MoeStage::Impl {
   Impl(const StageConfig& c, std::vector<LayerBind> layers, int dev) : cfg(c), L(std::move(layers)), device(dev) {
     NL = cfg.n_layers, E = cfg.n_expert, H = cfg.d_model, HC = cfg.hc, FF = cfg.d_ff, MR = cfg.max_rows, NU = cfg.n_used;
     NC = FF / cpu::kChunk;
-    if (E != 512) fail("s3: the plan kernel assumes 512 experts (file {})", E);
+    if (E <= 0 || E > 512 || (E % 32) != 0) fail("s3: expert count {} must be a positive multiple of 32 <= 512", E);
     if (FF % cpu::kChunk || NC > kMaxChunks) fail("s3: expert_ff {} is not a multiple of {} (<= {} chunks)", FF, cpu::kChunk, kMaxChunks);
     if (NL > 64 || MR > gpu::kMaxRows) fail("s3: at most 64 layers and {} window rows (got {}, {})", gpu::kMaxRows, NL, MR);
     IR = std::min(MR, kItemRows);
@@ -494,10 +514,11 @@ struct MoeStage::Impl {
     check_formats();
     build_geometry();
     if (cfg.tail_depth < -1 || (cfg.tail_depth >= 0 && (cfg.tail_depth_rank < 1 || cfg.tail_depth_rank > NU)) ||
-        cfg.union_cap < -1 || cfg.union_cap > E || !(cfg.mass_k >= 0.f && cfg.mass_k <= 1.f))
+        cfg.union_cap < -1 || cfg.union_cap > E || !(cfg.mass_k >= 0.f && cfg.mass_k <= 1.f) ||
+        !(cfg.route_tau >= 0.f && cfg.route_tau < 1.f))
       fail("s3: invalid dynamic pruning policy parameters");
-    const bool dyn_loss_active = cfg.tail_depth >= 0 || cfg.union_cap >= 0 || cfg.mass_k > 0.f;
-    if (dyn_loss_active && (cfg.reproducible || (cfg.tier_active && (!cfg.gate_elide || cfg.union_cap >= 0 || cfg.mass_k > 0.f))))
+    const bool dyn_loss_active = cfg.tail_depth >= 0 || cfg.union_cap >= 0 || cfg.mass_k > 0.f || cfg.route_tau > 0.f;
+    if (dyn_loss_active && (cfg.reproducible || (cfg.tier_active && (!cfg.gate_elide || cfg.union_cap >= 0 || cfg.mass_k > 0.f || cfg.route_tau > 0.f))))
       fail("s3: dynamic pruning candidates require default mode without tier; fixed-mask/source guards are not lifted");
     if (cfg.reproducible) cfg.force = PathForce::Gpu;
     if (cfg.force == PathForce::Gpu) cfg.sched.policy = SplitPolicy::AllLink;
@@ -528,9 +549,13 @@ struct MoeStage::Impl {
     // pre_launch is compatible with ws_lend: workspace reclaim and lend quiesce the helper thread and cancel its
     // pre-launched window (pre_quiesce / pre_cancel_window / pre_redo_window). A pre-launched window that holds a P1 lease
     // or opened layer-drain sources is not cancelled there, so those two stay refused with pre_launch.
-    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || cfg.pf_slots || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
+    // M6.1: pf_slots with pf_transient > 0 (default = 1) keeps its prefetch ring completely outside MovingMarket
+    // (D.pf_no_promo = 1, zero slot exchange), so it safely coexists with ws_lend & M3 slot_lend!
+    // Only promo slot-exchange mode (pf_transient == 0) remains disallowed alongside ws_lend.
+    const bool pf_promo_clash = cfg.pf_slots && (pf_transient == 0);
+    if (cfg.ws_lend && (cfg.tier || cfg.reproducible || pf_promo_clash || (cfg.pre_launch && (cfg.p1_rank >= 0 || cfg.layer_drain))))
       fail("s3: ws_lend needs the default mode without an S5 tier (a lent slot holds only a copy of a RAM expert), "
-           "without pf_slots (prefetch ring exchange may retain a lent address after the S4 workspace is reclaimed), "
+           "without promo-mode pf_slots (VX_PF_SLOTS_TRANSIENT=0 prefetch ring exchange may retain a lent address after reclaim), "
            "and with pre_launch no P1 rank and no layer drain (a pre-launched window with their leases cannot be cancelled)");
     if (cfg.q2_live >= 0 && (!cfg.tier || !cfg.gate_elide || cfg.q2_rank >= 0 || cfg.reproducible || cfg.q2_live < 1 ||
                              cfg.q2_live > cfg.n_used || cfg.n_expert > 512))
@@ -680,6 +705,7 @@ struct MoeStage::Impl {
     // Synchronize all owned streams before freeing any pinned host or device memory.
     if (wb_st) (void)cudaStreamSynchronize(wb_st);
     if (refill) (void)cudaStreamSynchronize(refill);
+    if (ws_bg_stream) (void)cudaStreamSynchronize(ws_bg_stream);
     if (side) (void)cudaStreamSynchronize(side);
     if (pull_st) (void)cudaStreamSynchronize(pull_st);
     if (pred_st) (void)cudaStreamSynchronize(pred_st);
@@ -719,6 +745,11 @@ struct MoeStage::Impl {
     }
     if (ctl) { (void)cudaFreeHost(ctl); ctl = nullptr; }
     if (rep) { (void)cudaFreeHost(rep); rep = nullptr; }
+    if (mmap_pulls_host) { (void)cudaFreeHost(mmap_pulls_host); mmap_pulls_host = nullptr; }
+    if (mmap_npulls_host) { (void)cudaFreeHost(mmap_npulls_host); mmap_npulls_host = nullptr; }
+    if (mmap_bounce_host) { (void)cudaFreeHost(mmap_bounce_host); mmap_bounce_host = nullptr; }
+    mmap_bounce_bytes = 0;
+    mmap_bounce_slots = 0;
     if (p1_ready_host) { (void)cudaFreeHost(p1_ready_host); p1_ready_host = nullptr; }
     if (ev_main) { (void)cudaEventDestroy(ev_main); ev_main = nullptr; }
     if (ev_side) { (void)cudaEventDestroy(ev_side); ev_side = nullptr; }
@@ -743,6 +774,8 @@ struct MoeStage::Impl {
     if (dq_headh) { (void)cudaFreeHost(dq_headh); dq_headh = nullptr; }
     if (ev_refill) { (void)cudaEventDestroy(ev_refill); ev_refill = nullptr; }
     if (refill) { (void)cudaStreamDestroy(refill); refill = nullptr; }
+    if (ws_bg_stream) { (void)cudaStreamSynchronize(ws_bg_stream); (void)cudaStreamDestroy(ws_bg_stream); ws_bg_stream = nullptr; }
+    if (ws_bg_ev) { (void)cudaEventDestroy(ws_bg_ev); ws_bg_ev = nullptr; }
     if (wb_st) { (void)cudaStreamSynchronize(wb_st); (void)cudaStreamDestroy(wb_st); wb_st = nullptr; }  // copies into the tier's arena (it outlives us)
     for (auto& b : wb_q) if (b.ev) { (void)cudaEventDestroy(b.ev); b.ev = nullptr; }
     wb_q.clear();
@@ -1055,21 +1088,70 @@ struct MoeStage::Impl {
   // the S5 tier it stays off (the experts past the RAM tier would be read from the SSD at load end).
   std::string grow_after_capture() {
     if (cfg.uma_zerocopy || cfg.grow_margin_mb < 0) return "";
+    if (cfg.vram_budget_gb >= 0.0) return "s3 grow after capture: off (explicit expert VRAM budget)\n";
     if (!placement_ready || !mk) fail("s3: grow after capture needs a loaded stage");
     if (cfg.reproducible) return "s3 grow after capture: off in reproducible mode (fixed VRAM set)\n";
     if (cfg.tier || (!pool && pool_fallback_chunks.empty())) return "s3 grow after capture: off with the S5 tier (the experts would come from the SSD at load end)\n";
     size_t f0 = 0, total_b = 0;
     VX_CK(cudaMemGetInfo(&f0, &total_b));
+    const size_t raw_f0 = f0;
+#if defined(_WIN32)
+    double wddm_clamped_off = 0.0;
+    bool wddm_active = false;
+    if (cfg.vram_total_cap_bytes == 0 && total_b > 0) {
+      // Mirror prepare(): keep post-capture growth inside Windows WDDM's non-paging process ceiling so growing
+      // dynamic expert slots never steals the WDDM headroom or triggers host-RAM paging during prefill/decode.
+      int tcc = 0;
+      (void)cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device);
+      if (!tcc) {
+        wddm_active = true;
+        const uint64_t stage_used = cfg.engine_dev_bytes + dev_bytes + arena_bytes;
+        const size_t wddm_proc_cap = ::vx::gpu::wddm_proc_cap_bytes(total_b, false);
+        const size_t cap_left = wddm_proc_cap > stage_used ? static_cast<size_t>(wddm_proc_cap - stage_used) : 0;
+        f0 = std::min(f0, cap_left);
+        char pci_bus[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_bus, sizeof(pci_bus), device) == cudaSuccess) {
+          const uint64_t nvml_free = ::vx::plan::nvml_phys_free_bytes_for_pci(pci_bus);
+          if (nvml_free > 0) f0 = std::min<size_t>(f0, static_cast<size_t>(nvml_free));
+        }
+        if (raw_f0 > f0) wddm_clamped_off = static_cast<double>(raw_f0 - f0);
+      }
+    }
+#endif
     if (cfg.vram_total_cap_bytes > 0 && cfg.vram_total_cap_bytes < total_b) {
       const uint64_t stage_used = cfg.engine_dev_bytes + dev_bytes + arena_bytes;
-      const size_t cap_free = cfg.vram_total_cap_bytes > stage_used ? static_cast<size_t>(cfg.vram_total_cap_bytes - stage_used) : 0;
+      const uint64_t dev_used = total_b > f0 ? static_cast<uint64_t>(total_b - f0) : 0;
+      const uint64_t eff_used = std::max(stage_used, dev_used);
+      const size_t cap_free = cfg.vram_total_cap_bytes > eff_used ? static_cast<size_t>(cfg.vram_total_cap_bytes - eff_used) : 0;
       total_b = cfg.vram_total_cap_bytes;
       f0 = std::min(f0, cap_free);
     }
     const double grow_b = (std::isfinite(cfg.grow_margin_mb) && cfg.grow_margin_mb > 0.0)
                               ? std::min(cfg.grow_margin_mb * 1e6, static_cast<double>(total_b))
                               : 0.0;
-    const uint64_t keep = prepared.deferred_reserve_bytes + static_cast<uint64_t>(grow_b);
+    double eff_margin_b = grow_b;
+#if defined(_WIN32)
+    if (wddm_active) {
+      const bool low_vram = total_b > 0 && total_b <= 13'500'000'000ULL;
+      double wddm_post_mb = 256.0;
+      if (const char* s_pm = std::getenv("VX_WDDM_POST_MARGIN_MB"); s_pm && *s_pm) {
+        const double pm = std::atof(s_pm);
+        if (std::isfinite(pm) && pm > 0.0 && pm <= 1e6) wddm_post_mb = pm;
+      }
+      double wddm_floor_mb = 1050.0;
+      if (const char* s_fl = std::getenv("VX_WDDM_GROW_FLOOR_MB"); s_fl && *s_fl) {
+        const double fl = std::atof(s_fl);
+        if (std::isfinite(fl) && fl >= 0.0 && fl <= 1e6) wddm_floor_mb = fl;
+      }
+      const double wddm_keep_b =
+          low_vram ? std::max(wddm_post_mb * 1e6, wddm_floor_mb * 1e6 - wddm_clamped_off) : (wddm_post_mb * 1e6);
+      eff_margin_b = std::max(eff_margin_b, wddm_keep_b);
+    }
+#endif
+    const uint64_t total_reserve_b =
+        prepared.deferred_reserve_bytes + (dflash2_allocated ? 0ULL : prepared.dflash2_reserve_bytes) +
+        prepared.vision_reserve_bytes;
+    const uint64_t keep = total_reserve_b + static_cast<uint64_t>(eff_margin_b);
     const uint64_t pad = static_cast<uint64_t>(cls_bytes.size()) * (2u << 20);  // allocation granularity per new arena
     uint64_t room = f0 > keep + pad ? f0 - keep - pad : 0;
     std::vector<char> planned(p_use.size(), 0);
@@ -1079,31 +1161,61 @@ struct MoeStage::Impl {
       if (!planned[i]) order.push_back(i);
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {  // prepare()'s order
       if (p_use[a] != p_use[b]) return p_use[a] > p_use[b];
+      if (uniform_prior && !cfg.reproducible) {
+        const size_t ea = a % static_cast<size_t>(E), eb = b % static_cast<size_t>(E);
+        if (ea != eb) return ea < eb;
+      }
       return a < b;
     });
     std::vector<int> more(cls_bytes.size(), 0);
     std::vector<std::pair<int, int>> pick;  // the experts the new slots take, in value order
     for (size_t i : order) {
       const size_t c = static_cast<size_t>(cls_of_layer[i / E]);
-      if (cls_bytes[c] > room || !host_ptr[i]) continue;  // no RAM copy (static zone): never a dynamic slot
+      const bool has_host = (host_ptr[i] != 0) || (mmap_offload_active && i < hex.size() && hex[i].gate_slab != nullptr);
+      if (cls_bytes[c] > room || !has_host) continue;  // no RAM/mmap copy (static zone): never a dynamic slot
       room -= cls_bytes[c];
       ++more[c];
       pick.push_back({static_cast<int>(i / E), static_cast<int>(i % E)});
     }
     int added = 0, classes = 0;
     uint64_t bytes = 0;
+    std::vector<int> granted(more.size(), 0);
     for (size_t c = 0; c < more.size(); ++c) {
-      if (!more[c]) continue;
-      const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(more[c]);
+      int want = more[c];
+      if (!want) continue;
       void* p = nullptr;
-      VX_CK_ALLOC(cudaMalloc(&p, b + 256));
+      int got = 0;
+      while (want > 0) {
+        const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(want);
+        const cudaError_t err = cudaMalloc(&p, b + 256);
+        if (err == cudaSuccess) {
+          got = want;
+          break;
+        }
+        (void)cudaGetLastError();  // clear sticky error before shrinking retry
+        p = nullptr;
+        if (err != cudaErrorMemoryAllocation) VX_CK(err);
+        want /= 2;
+      }
+      if (!got) continue;
+      const uint64_t b = cls_bytes[c] * static_cast<uint64_t>(got);
       arenas.push_back(p);
       arena_bytes += b;
-      mk->extend(static_cast<int>(c), reinterpret_cast<uint64_t>(p), more[c]);
-      added += more[c], bytes += b, ++classes;
+      mk->extend(static_cast<int>(c), reinterpret_cast<uint64_t>(p), got);
+      granted[c] = got;
+      added += got, bytes += b, ++classes;
+    }
+    std::vector<std::pair<int, int>> granted_pick;
+    granted_pick.reserve(static_cast<size_t>(added));
+    for (const auto& le : pick) {
+      const size_t c = static_cast<size_t>(cls_of_layer[static_cast<size_t>(le.first)]);
+      if (granted[c] > 0) {
+        --granted[c];
+        granted_pick.push_back(le);
+      }
     }
     // the warm-up: the picked experts into their new slots from the pinned RAM pool, then the device table
-    const std::vector<Landing> landed = added ? mk->seed_extension(pick) : std::vector<Landing>{};
+    const std::vector<Landing> landed = added ? mk->seed_extension(granted_pick) : std::vector<Landing>{};
     if (!landed.empty()) {
       struct StreamGuard {
         cudaStream_t s = nullptr;
@@ -1117,9 +1229,16 @@ struct MoeStage::Impl {
       VX_CK(cudaStreamCreateWithFlags(&sg.s, cudaStreamNonBlocking));
       for (const Landing& d : landed) {
         const size_t i = static_cast<size_t>(d.layer) * E + d.expert;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(mk->ptr(d.layer, d.expert));
         const uint8_t* src = hex[i].blob;
-        VX_CK(cudaMemcpyAsync(reinterpret_cast<void*>(mk->ptr(d.layer, d.expert)), src, static_cast<size_t>(L[d.layer].blob),
-                              cudaMemcpyHostToDevice, sg.s));
+        if (src) {
+          VX_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(L[d.layer].blob), cudaMemcpyHostToDevice, sg.s));
+        } else if (hex[i].gate_slab && hex[i].up_slab && hex[i].down_slab) {
+          const auto& lw = L[d.layer];
+          VX_CK(cudaMemcpyAsync(dst, hex[i].gate_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + lw.slab_gu, hex[i].up_slab, static_cast<size_t>(lw.slab_gu), cudaMemcpyHostToDevice, sg.s));
+          VX_CK(cudaMemcpyAsync(dst + 2 * lw.slab_gu, hex[i].down_slab, static_cast<size_t>(lw.slab_down), cudaMemcpyHostToDevice, sg.s));
+        }
       }
       VX_CK(cudaStreamSynchronize(sg.s));
       VX_CK(cudaStreamDestroy(sg.s));
@@ -1135,7 +1254,7 @@ struct MoeStage::Impl {
     VX_CK(cudaMemGetInfo(&f1, &total_b));
     return std::format("s3 grow after capture: +{} slots ({:.3f} GB) in {} classes, filled from the RAM pool in value order; "
                        "free VRAM {:.3f} -> {:.3f} GB (keep: deferred reserve {:.3f} GB + {:.0f} MB)\n",
-                       added, bytes / 1e9, classes, f0 / 1e9, f1 / 1e9, prepared.deferred_reserve_bytes / 1e9, cfg.grow_margin_mb);
+                       added, bytes / 1e9, classes, raw_f0 / 1e9, f1 / 1e9, total_reserve_b / 1e9, eff_margin_b / 1e6);
   }
 
   // Load-time format check (offload/expert_accept.h): every run-time path of this stage must read every layer's expert formats, else the
@@ -1261,13 +1380,18 @@ struct MoeStage::Impl {
     }
     local_c.insert(local_c.end(), other_c.begin(), other_c.end());
     if (local_c.empty()) local_c = cfg.cpu.p_cpus;
-    int cap = cfg.load_threads > 0 ? cfg.load_threads : 32;
+    bool explicit_cap = cfg.load_threads > 0;
+    int cap = explicit_cap ? cfg.load_threads : 32;
     if (const char* env_lt = std::getenv("VX_LOAD_THREADS"); env_lt && *env_lt) {
       const int v = std::atoi(env_lt);
-      if (v > 0) cap = v;
+      if (v > 0) {
+        cap = v;
+        explicit_cap = true;
+      }
     }
-    const size_t min_keep = cfg.cpu.p_cpus.size();
-    const size_t lim = std::max<size_t>(min_keep, static_cast<size_t>(std::max(1, cap)));
+    const size_t lim = explicit_cap
+                           ? static_cast<size_t>(std::max(1, cap))
+                           : std::max<size_t>(cfg.cpu.p_cpus.size(), static_cast<size_t>(std::max(1, cap)));
     if (local_c.size() > lim) local_c.resize(lim);
     return local_c;
   }

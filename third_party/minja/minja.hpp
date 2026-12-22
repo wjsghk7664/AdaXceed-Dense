@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cmath>
 #include <exception>
 #include <functional>
@@ -1068,11 +1070,27 @@ class Context : public std::enable_shared_from_this<Context> {
   protected:
     Value values_;
     std::shared_ptr<Context> parent_;
+    std::shared_ptr<size_t> work_steps_;
   public:
-    Context(Value && values, const std::shared_ptr<Context> & parent = nullptr) : values_(std::move(values)), parent_(parent) {
+    static constexpr size_t kMaxRenderWork = 2000000u;
+    Context(Value && values, const std::shared_ptr<Context> & parent = nullptr, bool init_budget = false)
+        : values_(std::move(values)), parent_(parent) {
         if (!values_.is_object()) throw std::runtime_error("Context values must be an object: " + values_.dump());
+        if (parent_ && parent_->work_steps_) {
+            work_steps_ = parent_->work_steps_;
+        } else if (init_budget) {
+            work_steps_ = std::make_shared<size_t>(0u);
+        }
     }
     virtual ~Context() {}
+
+    void consume_work(size_t steps = 1u) const {
+        if (!work_steps_) return;
+        if (steps > kMaxRenderWork || *work_steps_ > kMaxRenderWork - steps) {
+            throw std::runtime_error("Template render work budget exceeded");
+        }
+        *work_steps_ += steps;
+    }
 
     static std::shared_ptr<Context> builtins();
     static std::shared_ptr<Context> make(Value && values, const std::shared_ptr<Context> & parent = builtins());
@@ -1336,6 +1354,7 @@ public:
     static constexpr int kMaxRenderDepth = 128;
     TemplateNode(const Location & location) : location_(location) {}
     void render(std::ostringstream & out, const std::shared_ptr<Context> & context) const {
+        if (context) context->consume_work(1u);
         static thread_local int render_depth = 0;
         struct RenderDepthGuard {
             int & d;
@@ -1483,6 +1502,7 @@ public:
               throw std::runtime_error("For loop iterable must be iterable: " + iter.dump());
             }
             iter.for_each([&](Value & item) {
+                if (context) context->consume_work(1u);
                 destructuring_assign(var_names, context, item);
                 if (!condition || condition->evaluate(context).to_bool()) {
                   filtered_items.push_back(item);
@@ -1510,6 +1530,7 @@ public:
               auto loop_context = Context::make(Value::object(), context);
               loop_context->set("loop", loop);
               for (size_t i = 0, n = filtered_items.size(); i < n; ++i) {
+                  loop_context->consume_work(1u);
                   auto & item = filtered_items.at(i);
                   destructuring_assign(var_names, loop_context, item);
                   loop.set("index", (int64_t) i + 1);
@@ -1578,6 +1599,7 @@ public:
             struct DepthPop { int & d; ~DepthPop() { --d; } } dp{macro_depth};
             auto parent_ctx = weak_macro_ctx.lock();
             auto call_context = Context::make(Value::object(), parent_ctx ? parent_ctx : context);
+            call_context->consume_work(1u);
             std::vector<bool> param_set(params.size(), false);
             for (size_t i = 0, n = args.args.size(); i < n; i++) {
                 auto & arg = args.args[i];
@@ -3663,6 +3685,134 @@ inline std::shared_ptr<Context> Context::builtins() {
       }
       return result;
   }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> & ctx, Value & args) -> Value {
+      auto & items = args.at("value");
+      if (items.is_null()) return Value::array();
+      if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      const size_t n = items.size();
+      if (n > Value::kMaxArrayItems) {
+        throw std::runtime_error("Array size exceeds maximum allowed size");
+      }
+      if (ctx) ctx->consume_work(n + 1u);
+      const bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+      const bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+      const bool has_attr = args.contains("attribute") && !args.at("attribute").is_null();
+      const Value attr_val = has_attr ? args.at("attribute") : Value();
+
+      struct AttrSeg {
+        std::string key;
+        bool has_int = false;
+        int64_t idx = 0;
+      };
+      auto parse_int_seg = [](const std::string & s, int64_t & out) -> bool {
+        if (s.empty()) return false;
+        size_t pos = 0;
+        if (s[0] == '-') {
+          if (s.size() == 1) return false;
+          pos = 1;
+        }
+        for (size_t k = pos; k < s.size(); ++k) {
+          if (s[k] < '0' || s[k] > '9') return false;
+        }
+        errno = 0;
+        char * end = nullptr;
+        long long v = std::strtoll(s.c_str(), &end, 10);
+        if (errno != 0 || end != s.c_str() + s.size()) return false;
+        out = static_cast<int64_t>(v);
+        return true;
+      };
+      std::vector<AttrSeg> attr_path;
+      if (has_attr) {
+        if (attr_val.is_string()) {
+          const std::string & path = attr_val.get<std::string>();
+          size_t start = 0;
+          while (start <= path.size()) {
+            const size_t dot = path.find('.', start);
+            AttrSeg seg;
+            seg.key = (dot == std::string::npos) ? path.substr(start) : path.substr(start, dot - start);
+            seg.has_int = parse_int_seg(seg.key, seg.idx);
+            attr_path.push_back(std::move(seg));
+            if (dot == std::string::npos) break;
+            start = dot + 1;
+          }
+        } else if (attr_val.is_number_integer()) {
+          AttrSeg seg;
+          seg.has_int = true;
+          seg.idx = attr_val.get<int64_t>();
+          attr_path.push_back(std::move(seg));
+        }
+      }
+
+      auto extract_key = [&](const Value & item) -> Value {
+        if (!has_attr) return item;
+        if (!attr_path.empty()) {
+          Value cur = item;
+          for (const auto & seg : attr_path) {
+            if (ctx) ctx->consume_work(1u);
+            if (cur.is_array()) {
+              if (!seg.has_int) return Value();
+              const size_t sz = cur.size();
+              int64_t idx = seg.idx;
+              if (idx < 0) idx += static_cast<int64_t>(sz);
+              if (idx < 0 || static_cast<size_t>(idx) >= sz) return Value();
+              cur = cur.at(static_cast<size_t>(idx));
+            } else if (cur.is_object()) {
+              cur = seg.key.empty() && seg.has_int ? cur.get(Value(seg.idx)) : cur.get(Value(seg.key));
+            } else {
+              return Value();
+            }
+            if (cur.is_null()) break;
+          }
+          return cur;
+        }
+        return item.get(attr_val);
+      };
+
+      std::vector<Value> keys;
+      keys.reserve(n);
+      std::vector<size_t> order(n);
+      size_t temp_str_bytes = 0;
+      for (size_t i = 0; i < n; i++) {
+        order[i] = i;
+        Value k = extract_key(items.at(i));
+        if (k.is_number_float() && std::isnan(k.get<double>())) {
+          throw std::runtime_error("Cannot sort NaN values");
+        }
+        if (!case_sensitive && k.is_string()) {
+          const std::string & s = k.get<std::string>();
+          if (s.size() > Value::kMaxStringBytes || temp_str_bytes > Value::kMaxStringBytes - s.size()) {
+            throw std::runtime_error("String size exceeds maximum allowed size");
+          }
+          temp_str_bytes += s.size();
+          if (ctx) ctx->consume_work(1u + (s.size() / 64u));
+          std::string lowered = s;
+          for (char & c : lowered) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+          }
+          k = Value(std::move(lowered));
+        }
+        keys.push_back(std::move(k));
+      }
+
+      std::stable_sort(order.begin(), order.end(), [&](size_t ia, size_t ib) {
+        const Value & ka = reverse ? keys[ib] : keys[ia];
+        const Value & kb = reverse ? keys[ia] : keys[ib];
+        if (ctx) {
+          size_t cost = 1u;
+          if (ka.is_string() && kb.is_string()) {
+            cost += (std::min)(ka.get<std::string>().size(), kb.get<std::string>().size()) / 64u;
+          }
+          ctx->consume_work(cost);
+        }
+        if (ka.is_null() != kb.is_null()) return kb.is_null();
+        if (ka.is_null() && kb.is_null()) return false;
+        return ka < kb;
+      });
+      if (ctx) ctx->consume_work(n);
+      auto result = Value::array();
+      for (size_t idx : order) result.push_back(items.at(idx));
+      return result;
+  }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {
       auto & value = args.at("value");
@@ -3703,6 +3853,7 @@ inline std::shared_ptr<Context> Context::builtins() {
         snap.push_back(items.at(i));
       }
       for (const auto & item : snap) {
+        if (context) context->consume_work(1u);
         ArgumentsValue filter_args;
         filter_args.args.emplace_back(item);
         auto pred_res = filter.call(context, filter_args);
@@ -3725,6 +3876,7 @@ inline std::shared_ptr<Context> Context::builtins() {
       auto attr_name = args.get_named("attribute");
       auto default_value = args.get_named("default");
       for (size_t i = 0, n = items.size(); i < n; i++) {
+        if (context) context->consume_work(1u);
         auto & item = items.at(i);
         auto attr = item.get(attr_name);
         res.push_back(attr.is_null() ? default_value : attr);
@@ -3745,6 +3897,7 @@ inline std::shared_ptr<Context> Context::builtins() {
         snap.push_back(items.at(i));
       }
       for (const auto & item : snap) {
+        if (context) context->consume_work(1u);
         filter_args.args[0] = item;
         res.push_back(fn.call(context, filter_args));
       }
@@ -3815,6 +3968,7 @@ inline std::shared_ptr<Context> Context::builtins() {
         snap.push_back(items.at(i));
       }
       for (const auto & item : snap) {
+        if (context) context->consume_work(1u);
         auto attr = item.get(attr_name);
         if (has_test) {
           test_args.args[0] = attr;
@@ -3832,7 +3986,7 @@ inline std::shared_ptr<Context> Context::builtins() {
   };
   globals.set("selectattr", select_or_reject_attr(/* is_select= */ true));
   globals.set("rejectattr", select_or_reject_attr(/* is_select= */ false));
-  globals.set("range", Value::callable([=](const std::shared_ptr<Context> &, ArgumentsValue & args) {
+  globals.set("range", Value::callable([=](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
     if (args.args.size() > 3) {
       throw std::runtime_error("Too many positional arguments for function range");
     }
@@ -3892,6 +4046,7 @@ inline std::shared_ptr<Context> Context::builtins() {
     if (count > kMaxRangeSize) {
       throw std::runtime_error("range() size exceeds maximum allowed limit");
     }
+    if (context) context->consume_work(static_cast<size_t>(count));
     for (uint64_t k = 0; k < count; ++k) {
       const uint64_t val = step > 0
           ? (static_cast<uint64_t>(start) + k * ustep)
@@ -3905,7 +4060,7 @@ inline std::shared_ptr<Context> Context::builtins() {
 }
 
 inline std::shared_ptr<Context> Context::make(Value && values, const std::shared_ptr<Context> & parent) {
-  return std::make_shared<Context>(values.is_null() ? Value::object() : std::move(values), parent);
+  return std::make_shared<Context>(values.is_null() ? Value::object() : std::move(values), parent, /*init_budget=*/true);
 }
 
 }  // namespace minja

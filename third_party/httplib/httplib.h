@@ -1842,6 +1842,8 @@ public:
   template <class Rep, class Period>
   Server &set_read_timeout(const std::chrono::duration<Rep, Period> &duration);
 
+  Server &set_header_read_timeout(time_t msec);
+
   Server &set_write_timeout(time_t sec, time_t usec = 0);
   template <class Rep, class Period>
   Server &set_write_timeout(const std::chrono::duration<Rep, Period> &duration);
@@ -1888,6 +1890,7 @@ protected:
   time_t keep_alive_timeout_sec_ = CPPHTTPLIB_KEEPALIVE_TIMEOUT_SECOND;
   time_t read_timeout_sec_ = CPPHTTPLIB_SERVER_READ_TIMEOUT_SECOND;
   time_t read_timeout_usec_ = CPPHTTPLIB_SERVER_READ_TIMEOUT_USECOND;
+  time_t header_read_timeout_msec_ = 10000;
   time_t write_timeout_sec_ = CPPHTTPLIB_SERVER_WRITE_TIMEOUT_SECOND;
   time_t write_timeout_usec_ = CPPHTTPLIB_SERVER_WRITE_TIMEOUT_USECOND;
   time_t idle_interval_sec_ = CPPHTTPLIB_IDLE_INTERVAL_SECOND;

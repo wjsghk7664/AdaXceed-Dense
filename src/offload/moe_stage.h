@@ -57,7 +57,7 @@ enum class PredMode : uint8_t { Off = 0, Plain = 1, MeanGate = 2, Learned = 3 };
 inline constexpr double kGrowPlaceExtraMb = 1024;
 
 struct StageConfig {
-  int n_layers = 48, n_expert = 512, n_used = 10, d_model = 2560, d_ff = 640, hc = 4;
+  int n_layers = 48, n_model_layers = 48, n_expert = 512, n_used = 10, d_model = 2560, d_ff = 640, hc = 4;
   int max_rows = 8;
   bool layer_drain = false;  // Ph1 opt-in; S1 binds engine identity, owner lifetime and lane0
   exec::LayerDrainIdentity drain_identity;  // S1: engine/lane/global_layer begin; S3 assigns owner_generation
@@ -190,6 +190,8 @@ struct StageConfig {
   int union_cap = -1;
   // K1: original-rank prefix reaching normalized routed mass; 0 off, 1 retains all; no renormalisation.
   float mass_k = 0.f;
+  // Dynamic routing gate weight threshold (rt_dyn_drop): drop w_k < route_tau * sum(w), top-1 preserved.
+  float route_tau = 0.f;
   // Additional opt-in lossy pruning / sparsity levers (no weight renormalization, matching Q2 / tail skip):
   //  P3 per-layer top-k: layer l retains routed cells with rank < layer_topk[l] (empty = off; configured from
   //     calibrated per-layer sensitivity tables)
@@ -219,6 +221,11 @@ struct StageConfig {
   uint64_t vram_total_cap_bytes = 0;   // per-stage total VRAM cap (when sharing a device or under VX_SIM_VRAM_GB)
   uint64_t engine_dev_bytes = 0;       // bytes already allocated by this stage's Engine + S2 before S3 placement
   double vram_reserve_gb = 0;          // VRAM left for what other tracks allocate after placement (S4's prefill workspace)
+  // Post-placement VRAM left free for a co-resident DFlash2 / DMTP draft engine on this device
+  // (independent of S4 prefill reserve; honored even when vram_reserve_gb == 0 or S4 is disabled).
+  uint64_t dflash2_reserve_bytes = 0;
+  // Post-placement transient VRAM left free for on-demand CUDA Vision encoder (--mmproj).
+  uint64_t vision_reserve_bytes = 0;
   // Extra HBM margin (MB) kept free alongside a deferred reserve for post-placement allocations (CUDA Graph
   // variants, ...): the reserve itself is spent by S4's prefill workspace only (s3:reserve_extra_mb; 0 = the old rule)
   double vram_reserve_extra_mb = 256;
@@ -439,7 +446,8 @@ class MoeStage {
   // The immutable full parent is sealed against this snapshot before load().
   struct PreparedPlacement {
     int device = 0, global_layer_begin = 0, layers = 0, experts = 0;
-    uint64_t placement_budget_bytes = 0, workspace_bytes = 0, deferred_reserve_bytes = 0, ram_budget_bytes = 0;
+    uint64_t placement_budget_bytes = 0, workspace_bytes = 0, deferred_reserve_bytes = 0, dflash2_reserve_bytes = 0,
+             vision_reserve_bytes = 0, ram_budget_bytes = 0;
     std::vector<size_t> planned_global_ids;  // entire planned set, original order; before cold seed clearing
     bool operator==(const PreparedPlacement&) const = default;
   };
@@ -450,6 +458,9 @@ class MoeStage {
   void load();
   // Expand dynamic VRAM slots into remaining free HBM once after all CUDA Graphs are captured ("" = off)
   std::string grow_after_capture();
+  // Mark co-resident DFlash2/DMTP engine already allocated on this device so grow_after_capture() does not subtract
+  // dflash2_reserve_bytes a second time from post-allocation cudaMemGetInfo().
+  void note_dflash2_allocated();
 
   // Load-time admission only, serialized with place/unload by the engine owner.
   // Borrowed immutable masks/identity and device views live with this MoeStage;
@@ -492,7 +503,12 @@ class MoeStage {
     float* wts = nullptr;              // = DeviceView::wts
     float* sg = nullptr;               // [R] shared-expert gate
     const void* dims = nullptr;
+    float* sh_logit_mut = nullptr;     // optional writable sh_logit when shg_w is inlined into k_route_plan
+    const uint8_t* shg_w = nullptr;    // optional 1xH shared-gate weight (F32/F16/BF16) inlined into k_route_plan
+    int shg_type = 0;                  // ggml type of shg_w
+    void* fitq_xq = nullptr;           // optional FitqAct128* [R, H/128] quantized in-kernel from mixed
   };
+  bool can_route_plan() const;
   bool route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra);
   void pull(int l, cudaStream_t st);                                // the demand pulls of the plan (grade 0)
   // pull_async: the demand pulls on the pull stream, forked from st after the plan; the caller runs the pulled cells'
@@ -500,6 +516,7 @@ class MoeStage {
   cudaStream_t pull_begin(int l, cudaStream_t st);
   bool pull_async() const;
   bool all_vram_static() const;
+  const uint64_t* static_vram_ptr_fast() const;
   // Record this stage's dynamic S3 kernel nodes within a captured CUDA Graph for runtime static fast-path toggling (true =
   // some, the caller keeps the graph alive for cudaGraphNodeSetEnabled)
   bool register_graph_nodes(cudaGraph_t g, cudaGraphExec_t ge);
@@ -567,6 +584,7 @@ class MoeStage {
     uint8_t* pool_dev = nullptr;
     size_t pool_bytes = 0;
     std::vector<const uint8_t*> host_blobs;
+    bool mmap_offload = false;
   };
   Placement placement() const;
   void hold(bool on);
@@ -575,6 +593,11 @@ class MoeStage {
   // copies in slot order and rewrites the device table). Both between windows, outside any hold; no-ops when off.
   bool ws_lend_enabled() const;
   void ws_lend(const std::vector<std::pair<void*, size_t>>& regions, const std::vector<std::pair<int, int>>& hints);
+  // v0.5.0 M5: Feed S4 prefill's per-layer expert routing histogram into S3 UseModel & MovingMarket
+  // (VX_S3_PF_REUSE=1 default in non-repro mode) so decode starts domain-warm on token 0.
+  void warm_from_prefill(const std::vector<uint64_t>& route_counts);
+  void ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now);
+  uint64_t ws_slot_lent_bytes() const;
   void ws_reclaim();
   void ws_uncarve();
   // Per-path reference checks and the exactly-once test switch paths between runs (graphs keep their shape).

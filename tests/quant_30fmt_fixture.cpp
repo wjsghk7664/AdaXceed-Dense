@@ -22,10 +22,12 @@ extern "C" char** environ;
 #include "offload/cpu_kernels.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
+#include "quant/fitq.h"
 #include "quant/ggml_tables.h"
 #include "quant/nl3.h"
 #include "quant/nl4.h"
 #include "quant/nvfp4.h"
+#include "quant/vtq.h"
 
 namespace {
 
@@ -169,6 +171,20 @@ void build_synthetic_matrix(uint32_t ftype, int nrows, int ncols, std::mt19937& 
         case T_Q1_0:
         case T_Q2_0:
           put_u16(b, h0);
+          break;
+        case T_FITQ_T2:
+        case T_FITQ_T2P5:
+        case T_FITQ_T3:
+        case T_FITQ_T3P5:
+        case T_FITQ_T4:
+        case T_FITQ_T5:
+        case T_VTQ_T2:
+        case T_VTQ_T2P5:
+        case T_VTQ_T3:
+        case T_VTQ_T3P5:
+        case T_VTQ_T4:
+        case T_VTQ_T5:
+          put_u16(b, static_cast<uint16_t>(0x2000u + ((r * 31 + blk * 17) & 0x03ffu)));
           break;
         case T_IQ2_S:
           put_u16(b, h0);
@@ -1677,6 +1693,260 @@ int main() {
           expect_vx_err([&] { chunk_gate_up_q8(isa, gwb, 6, 2560, x_nl.data(), 2560, 1, y_bad.data(), 6); }, "chunk_gate_up_q8 nn%4!=0 throws");
           expect_vx_err([&] { chunk_gate_up_q8(isa, gwb, 0, 2560, x_nl.data(), 2560, 1, y_bad.data(), 8); }, "chunk_gate_up_q8 nn<=0 throws");
         }
+      }
+    }
+  }
+
+  // Normative FITQ 1.0 (FORMAT.md section 6.8) decoder vectors + ring-128 parity + R_128 orthogonality
+  {
+    struct FitqVec {
+      int type;
+      const char* name;
+      int w256;
+      uint32_t exp_sum;
+      uint32_t exp_chk;
+    };
+    const FitqVec vecs[] = {
+        {quant::fitq::kFITQ_T2,   "FITQ_T2",   16, 32953u, 0x0043D88Eu},
+        {quant::fitq::kFITQ_T2P5, "FITQ_T2P5", 20, 31815u, 0x003F11F1u},
+        {quant::fitq::kFITQ_T3,   "FITQ_T3",   24, 33981u, 0x0040FF36u},
+        {quant::fitq::kFITQ_T3P5, "FITQ_T3P5", 28,  5395u, 0x000A6906u},
+        {quant::fitq::kFITQ_T4,   "FITQ_T4",   32,  7444u, 0x000E8E63u},
+        {quant::fitq::kFITQ_T5,   "FITQ_T5",   40, 29464u, 0x00395CEAu},
+    };
+    uint32_t words[48];
+    uint32_t xs = 0x12345678u;
+    for (int i = 0; i < 48; ++i) {
+      xs ^= xs << 13;
+      xs ^= xs >> 17;
+      xs ^= xs << 5;
+      words[i] = xs;
+    }
+    for (const FitqVec& v : vecs) {
+      uint8_t q256[256];
+      quant::fitq::decode_ring_ref(v.type, words, 256, q256);
+      uint32_t sum = 0u, chk = 0u;
+      for (int p = 0; p < 256; ++p) {
+        sum += q256[p];
+        chk += static_cast<uint32_t>(p + 1) * q256[p];
+      }
+      ck.check(sum == v.exp_sum && chk == v.exp_chk,
+               std::format("FITQ {} FORMAT.md 6.8 vector sum={} (exp {}) check={:#010x} (exp {:#010x})",
+                           v.name, sum, v.exp_sum, chk, v.exp_chk));
+
+      // Verify fast ring-128 decode_step matches general decode_ring_ref bit-for-bit across all 128 values
+      uint8_t q128_ref[128], q128_fast[128];
+      quant::fitq::decode_ring_ref(v.type, words, 128, q128_ref);
+      for (int t = 0; t < 32; ++t) {
+        uint32_t r = 0u;
+        if (v.type == quant::fitq::kFITQ_T2) r = quant::fitq::Traits<quant::fitq::kFITQ_T2>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T2P5) r = quant::fitq::Traits<quant::fitq::kFITQ_T2P5>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T3) r = quant::fitq::Traits<quant::fitq::kFITQ_T3>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T3P5) r = quant::fitq::Traits<quant::fitq::kFITQ_T3P5>::decode_step(words, t);
+        else if (v.type == quant::fitq::kFITQ_T4) r = quant::fitq::Traits<quant::fitq::kFITQ_T4>::decode_step(words, t);
+        else r = quant::fitq::Traits<quant::fitq::kFITQ_T5>::decode_step(words, t);
+        q128_fast[4 * t + 0] = static_cast<uint8_t>(r & 0xFFu);
+        q128_fast[4 * t + 1] = static_cast<uint8_t>((r >> 8) & 0xFFu);
+        q128_fast[4 * t + 2] = static_cast<uint8_t>((r >> 16) & 0xFFu);
+        q128_fast[4 * t + 3] = static_cast<uint8_t>((r >> 24) & 0xFFu);
+      }
+      ck.check(std::memcmp(q128_ref, q128_fast, 128) == 0,
+               std::format("FITQ {} ring-128 fast decode_step matches normative decode_ring_ref", v.name));
+    }
+
+    // R_128 = D(s_128) * H_128 orthogonality: inv(fwd(v)) == v and dot(fwd(x), fwd(w)) == dot(x, w)
+    float x128[128], w128[128], xr[128], wr[128];
+    for (int i = 0; i < 128; ++i) {
+      x128[i] = std::sin(0.17f * static_cast<float>(i + 1));
+      w128[i] = std::cos(0.23f * static_cast<float>(i + 3));
+      xr[i] = x128[i];
+      wr[i] = w128[i];
+    }
+    quant::fitq::rot128_fwd(xr);
+    quant::fitq::rot128_fwd(wr);
+    double d_orig = 0.0, d_rot = 0.0;
+    for (int i = 0; i < 128; ++i) {
+      d_orig += static_cast<double>(x128[i]) * static_cast<double>(w128[i]);
+      d_rot += static_cast<double>(xr[i]) * static_cast<double>(wr[i]);
+    }
+    quant::fitq::rot128_inv(xr);
+    double max_rt = 0.0;
+    for (int i = 0; i < 128; ++i) max_rt = std::max(max_rt, std::fabs(static_cast<double>(xr[i]) - static_cast<double>(x128[i])));
+    ck.check(max_rt < 1e-5 && std::fabs(d_orig - d_rot) < 1e-4,
+             std::format("FITQ R_128 orthogonality roundtrip={:.2e} dot_err={:.2e}", max_rt, std::fabs(d_orig - d_rot)));
+
+    // Verify all 6 FITQ rotated-activation 8-wide AVX2/AVX512 chunk_gate_up & chunk_down parity + T=1 vs T=5 bit invariance
+    // (using exact-sized row buffers with zero tail padding, odd nrows=17 tail, and R=5 (4+1 chunks) under ASan).
+    {
+      const int f_ncols = 256, f_gu_nn = 8, f_dn_nrows = 17, f_dn_nn = 128, f_R = 5;
+      std::vector<float> fx(static_cast<size_t>(f_R) * f_ncols), fh(static_cast<size_t>(f_R) * f_dn_nn);
+      for (size_t i = 0; i < fx.size(); ++i) fx[i] = std::sin(0.11f * static_cast<float>(i + 1));
+      for (size_t i = 0; i < fh.size(); ++i) fh[i] = std::cos(0.19f * static_cast<float>(i + 2));
+      for (uint32_t ft : {T_FITQ_T2, T_FITQ_T2P5, T_FITQ_T3, T_FITQ_T3P5, T_FITQ_T4, T_FITQ_T5}) {
+        std::vector<uint8_t> g_b, u_b, d_b;
+        build_synthetic_matrix(ft, f_gu_nn, f_ncols, rng, g_b);
+        build_synthetic_matrix(ft, f_gu_nn, f_ncols, rng, u_b);
+        build_synthetic_matrix(ft, f_dn_nrows, f_dn_nn, rng, d_b);
+        const size_t gu_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_ncols));
+        const size_t dn_rb = static_cast<size_t>(*ggml_tensor_bytes(ft, f_dn_nn));
+        // Trim to exact allocation sizes (0 extra padding) for strict ASan bounds testing.
+        g_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        u_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        d_b.resize(static_cast<size_t>(f_dn_nrows) * dn_rb);
+        GuWeights gw{};
+        gw.type = ft, gw.gate = g_b.data(), gw.up = u_b.data(), gw.rb = gu_rb;
+        std::vector<float> gu_ref(static_cast<size_t>(f_R) * f_gu_nn);
+        std::vector<double> dn_ref(static_cast<size_t>(f_R) * f_dn_nrows);
+        chunk_gate_up(Isa::Scalar, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, gu_ref.data(), f_gu_nn, Accum::F64);
+        chunk_down(Isa::Scalar, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, dn_ref.data(), f_dn_nrows, Accum::F64);
+        double max_gu = 1e-3, max_dn = 1e-3;
+        for (float v : gu_ref) max_gu = std::max(max_gu, std::fabs(static_cast<double>(v)));
+        for (double v : dn_ref) max_dn = std::max(max_dn, std::fabs(v));
+        size_t inv = 0;
+        double wg = 0.0, wd = 0.0;
+        for (Isa isa : test_isas) {
+          for (Accum acc : {Accum::F64, Accum::F32D, Accum::F32}) {
+            std::vector<float> g3(static_cast<size_t>(f_R) * f_gu_nn), g1(f_gu_nn);
+            std::vector<double> d3(static_cast<size_t>(f_R) * f_dn_nrows), d1(f_dn_nrows);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, g3.data(), f_gu_nn, acc);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, 1, g1.data(), f_gu_nn, acc);
+            chunk_down(isa, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, d3.data(), f_dn_nrows, acc);
+            chunk_down(isa, ft, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, 1, d1.data(), f_dn_nrows, acc);
+            for (int n = 0; n < f_gu_nn; ++n) inv += std::memcmp(&g1[static_cast<size_t>(n)], &g3[static_cast<size_t>(n)], sizeof(float)) != 0;
+            for (int i = 0; i < f_dn_nrows; ++i) inv += std::memcmp(&d1[static_cast<size_t>(i)], &d3[static_cast<size_t>(i)], sizeof(double)) != 0;
+            for (size_t i = 0; i < gu_ref.size(); ++i)
+              wg = std::max(wg, std::fabs(static_cast<double>(g3[i]) - static_cast<double>(gu_ref[i])) /
+                                    (std::max(std::fabs(static_cast<double>(gu_ref[i])), 0.1 * max_gu) + 1e-3));
+            for (size_t i = 0; i < dn_ref.size(); ++i)
+              wd = std::max(wd, std::fabs(d3[i] - dn_ref[i]) / (std::max(std::fabs(dn_ref[i]), 0.1 * max_dn) + 1e-3));
+          }
+        }
+        ck.check(inv == 0 && wg < 1e-4 && wd < 1e-5,
+                 std::format("FITQ-CPU {:10} (id {:2}): inv={}, gu_rel={:.2e}, dn_rel={:.2e}",
+                             ggml_type_name(ft), ft, inv, wg, wd));
+      }
+      const bool has_x86_isa = std::find(test_isas.begin(), test_isas.end(), Isa::Avx2) != test_isas.end() ||
+                               std::find(test_isas.begin(), test_isas.end(), Isa::Avx512) != test_isas.end();
+      const bool expect_vtq_fast = fast_gu(T_FITQ_T5);
+      for (uint32_t vt : {T_VTQ_T2, T_VTQ_T2P5, T_VTQ_T3, T_VTQ_T3P5, T_VTQ_T4, T_VTQ_T5}) {
+        ck.check((!has_x86_isa || expect_vtq_fast) && fast_gu(vt) == expect_vtq_fast && fast_down(vt) == expect_vtq_fast,
+                 std::format("VTQ-CPU fast_gu/fast_down registration for {}", ggml_type_name(vt)));
+        std::vector<uint8_t> g_b, u_b, d_b;
+        build_synthetic_matrix(vt, f_gu_nn, f_ncols, rng, g_b);
+        build_synthetic_matrix(vt, f_gu_nn, f_ncols, rng, u_b);
+        build_synthetic_matrix(vt, f_dn_nrows, f_dn_nn, rng, d_b);
+        const size_t gu_rb = static_cast<size_t>(*ggml_tensor_bytes(vt, f_ncols));
+        const size_t dn_rb = static_cast<size_t>(*ggml_tensor_bytes(vt, f_dn_nn));
+        g_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        u_b.resize(static_cast<size_t>(f_gu_nn) * gu_rb);
+        d_b.resize(static_cast<size_t>(f_dn_nrows) * dn_rb);
+        GuWeights gw{};
+        gw.type = vt, gw.gate = g_b.data(), gw.up = u_b.data(), gw.rb = gu_rb;
+        std::vector<float> gu_ref(static_cast<size_t>(f_R) * f_gu_nn);
+        std::vector<double> dn_ref(static_cast<size_t>(f_R) * f_dn_nrows);
+        chunk_gate_up(Isa::Scalar, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, gu_ref.data(), f_gu_nn, Accum::F64);
+        chunk_down(Isa::Scalar, vt, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, dn_ref.data(), f_dn_nrows, Accum::F64);
+        double max_gu = 1e-3, max_dn = 1e-3;
+        for (float v : gu_ref) max_gu = std::max(max_gu, std::fabs(static_cast<double>(v)));
+        for (double v : dn_ref) max_dn = std::max(max_dn, std::fabs(v));
+        size_t inv = 0;
+        double wg = 0.0, wd = 0.0;
+        for (Isa isa : test_isas) {
+          for (Accum acc : {Accum::F64, Accum::F32D, Accum::F32}) {
+            std::vector<float> g3(static_cast<size_t>(f_R) * f_gu_nn), g1(f_gu_nn);
+            std::vector<double> d3(static_cast<size_t>(f_R) * f_dn_nrows), d1(f_dn_nrows);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, f_R, g3.data(), f_gu_nn, acc);
+            chunk_gate_up(isa, gw, f_gu_nn, f_ncols, fx.data(), f_ncols, 1, g1.data(), f_gu_nn, acc);
+            chunk_down(isa, vt, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, f_R, d3.data(), f_dn_nrows, acc);
+            chunk_down(isa, vt, d_b.data(), dn_rb, f_dn_nrows, f_dn_nn, fh.data(), f_dn_nn, 1, d1.data(), f_dn_nrows, acc);
+            for (int n = 0; n < f_gu_nn; ++n) inv += std::memcmp(&g1[static_cast<size_t>(n)], &g3[static_cast<size_t>(n)], sizeof(float)) != 0;
+            for (int i = 0; i < f_dn_nrows; ++i) inv += std::memcmp(&d1[static_cast<size_t>(i)], &d3[static_cast<size_t>(i)], sizeof(double)) != 0;
+            for (size_t i = 0; i < gu_ref.size(); ++i)
+              wg = std::max(wg, std::fabs(static_cast<double>(g3[i]) - static_cast<double>(gu_ref[i])) /
+                                    (std::max(std::fabs(static_cast<double>(gu_ref[i])), 0.1 * max_gu) + 1e-3));
+            for (size_t i = 0; i < dn_ref.size(); ++i)
+              wd = std::max(wd, std::fabs(d3[i] - dn_ref[i]) / (std::max(std::fabs(dn_ref[i]), 0.1 * max_dn) + 1e-3));
+          }
+        }
+        ck.check(inv == 0 && wg < 1e-4 && wd < 1e-5,
+                 std::format("VTQ-CPU  {:10} (id {:2}): inv={}, gu_rel={:.2e}, dn_rel={:.2e}",
+                             ggml_type_name(vt), vt, inv, wg, wd));
+
+        // Verify pre-swizzled 8x128 Quadpair Super-Tile (QP) CPU reader parity (incl. super-tile boundary row0=4, nn=12 and dcol>0 sub-chunks)
+        const int qp_gu_rows = 24, qp_ncols = 256, qp_dn_nrows = 16, qp_dn_cols = 384;
+        std::vector<float> qx(static_cast<size_t>(f_R) * qp_ncols), qh(static_cast<size_t>(f_R) * qp_dn_cols);
+        for (size_t i = 0; i < qx.size(); ++i) qx[i] = std::sin(0.13f * static_cast<float>(i + 3));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = std::cos(0.17f * static_cast<float>(i + 5));
+        std::vector<uint8_t> qg_b, qu_b, qd_b;
+        build_synthetic_matrix(vt, qp_gu_rows, qp_ncols, rng, qg_b);
+        build_synthetic_matrix(vt, qp_gu_rows, qp_ncols, rng, qu_b);
+        build_synthetic_matrix(vt, qp_dn_nrows, qp_dn_cols, rng, qd_b);
+        const size_t qgu_rb = static_cast<size_t>(*ggml_tensor_bytes(vt, qp_ncols));
+        const size_t qdn_rb = static_cast<size_t>(*ggml_tensor_bytes(vt, qp_dn_cols));
+        qg_b.resize(static_cast<size_t>(qp_gu_rows) * qgu_rb);
+        qu_b.resize(static_cast<size_t>(qp_gu_rows) * qgu_rb);
+        qd_b.resize(static_cast<size_t>(qp_dn_nrows) * qdn_rb);
+        std::vector<uint8_t> g_qp(qg_b.size()), u_qp(qu_b.size()), d_qp(qd_b.size());
+        quant::vtq::pack_vtq_matrix_qp(static_cast<int>(vt), qg_b.data(), static_cast<int64_t>(qgu_rb), g_qp.data(), qp_gu_rows, qp_ncols / 128);
+        quant::vtq::pack_vtq_matrix_qp(static_cast<int>(vt), qu_b.data(), static_cast<int64_t>(qgu_rb), u_qp.data(), qp_gu_rows, qp_ncols / 128);
+        quant::vtq::pack_vtq_matrix_qp(static_cast<int>(vt), qd_b.data(), static_cast<int64_t>(qdn_rb), d_qp.data(), qp_dn_nrows, qp_dn_cols / 128);
+        const int sub_row0 = 4, sub_nn = 12;
+        const int sub_col0 = 128, sub_dnn = 256;
+        const long sub_dcol = down_col_offset(vt, sub_col0);
+        GuWeights gw_canon_sub{};
+        gw_canon_sub.type = vt;
+        gw_canon_sub.gate = qg_b.data() + static_cast<size_t>(sub_row0) * qgu_rb;
+        gw_canon_sub.up = qu_b.data() + static_cast<size_t>(sub_row0) * qgu_rb;
+        gw_canon_sub.rb = qgu_rb;
+        GuWeights gw_qp_sub{};
+        gw_qp_sub.type = vt;
+        gw_qp_sub.gate_mat = g_qp.data();
+        gw_qp_sub.up_mat = u_qp.data();
+        gw_qp_sub.rb = 0;  // QP gate/up derives row bytes from (type, ncols) even when rb == 0
+        gw_qp_sub.row0 = sub_row0;
+        gw_qp_sub.qp = true;
+        gw_qp_sub.mat_rows = qp_gu_rows;
+        size_t qp_diff = 0;
+        std::vector<float> gc_f64_ref(static_cast<size_t>(f_R) * sub_nn);
+        std::vector<double> dc_f64_ref(static_cast<size_t>(f_R) * qp_dn_nrows);
+        std::vector<float> gc_f32d_ref(static_cast<size_t>(f_R) * sub_nn), gc_f32_ref(static_cast<size_t>(f_R) * sub_nn);
+        std::vector<double> dc_f32d_ref(static_cast<size_t>(f_R) * qp_dn_nrows), dc_f32_ref(static_cast<size_t>(f_R) * qp_dn_nrows);
+        chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f64_ref.data(), sub_nn, Accum::F64);
+        chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f64_ref.data(), qp_dn_nrows, Accum::F64, false);
+        chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f32d_ref.data(), sub_nn, Accum::F32D);
+        chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f32d_ref.data(), qp_dn_nrows, Accum::F32D, false);
+        chunk_gate_up(Isa::Scalar, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_f32_ref.data(), sub_nn, Accum::F32);
+        chunk_down(Isa::Scalar, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_f32_ref.data(), qp_dn_nrows, Accum::F32, false);
+        for (Isa isa : test_isas) {
+          const bool x86_simd = is_x86_simd(isa);
+          for (Accum acc : {Accum::F64, Accum::F32D, Accum::F32}) {
+            std::vector<float> gc_out(static_cast<size_t>(f_R) * sub_nn), gq_out(static_cast<size_t>(f_R) * sub_nn);
+            std::vector<double> dc_out(static_cast<size_t>(f_R) * qp_dn_nrows), dq_out(static_cast<size_t>(f_R) * qp_dn_nrows);
+            chunk_gate_up(isa, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_out.data(), sub_nn, acc);
+            chunk_gate_up(isa, gw_qp_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gq_out.data(), sub_nn, acc);
+            chunk_down(isa, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_out.data(), qp_dn_nrows, acc, false);
+            chunk_down(isa, vt, d_qp.data() + static_cast<size_t>(sub_dcol) * 8, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dq_out.data(), qp_dn_nrows, acc, true);
+            const float* g_exp = (acc == Accum::F64) ? gc_f64_ref.data()
+                               : (!x86_simd)         ? (acc == Accum::F32D ? gc_f32d_ref.data() : gc_f32_ref.data())
+                                                     : gc_out.data();
+            const double* d_exp = (acc == Accum::F64) ? dc_f64_ref.data()
+                                : (!x86_simd)         ? (acc == Accum::F32D ? dc_f32d_ref.data() : dc_f32_ref.data())
+                                                      : dc_out.data();
+            if (std::memcmp(g_exp, gq_out.data(), gq_out.size() * sizeof(float)) != 0) ++qp_diff;
+            if (std::memcmp(d_exp, dq_out.data(), dq_out.size() * sizeof(double)) != 0) ++qp_diff;
+          }
+          std::vector<float> gc_q8(static_cast<size_t>(f_R) * sub_nn), gq_q8(static_cast<size_t>(f_R) * sub_nn);
+          std::vector<double> dc_q8(static_cast<size_t>(f_R) * qp_dn_nrows), dq_q8(static_cast<size_t>(f_R) * qp_dn_nrows);
+          chunk_gate_up_q8(isa, gw_canon_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gc_q8.data(), sub_nn);
+          chunk_gate_up_q8(isa, gw_qp_sub, sub_nn, qp_ncols, qx.data(), qp_ncols, f_R, gq_q8.data(), sub_nn);
+          chunk_down_q8(isa, vt, qd_b.data() + sub_dcol, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dc_q8.data(), qp_dn_nrows, false);
+          chunk_down_q8(isa, vt, d_qp.data() + static_cast<size_t>(sub_dcol) * 8, qdn_rb, qp_dn_nrows, sub_dnn, qh.data() + sub_col0, qp_dn_cols, f_R, dq_q8.data(), qp_dn_nrows, true);
+          const float* gq8_exp = x86_simd ? gc_q8.data() : gc_f32_ref.data();
+          const double* dq8_exp = x86_simd ? dc_q8.data() : dc_f32_ref.data();
+          if (std::memcmp(gq8_exp, gq_q8.data(), gq_q8.size() * sizeof(float)) != 0) ++qp_diff;
+          if (std::memcmp(dq8_exp, dq_q8.data(), dq_q8.size() * sizeof(double)) != 0) ++qp_diff;
+        }
+        ck.check(qp_diff == 0, std::format("VTQ-QP-CPU bit-exact parity vs canonical for {}", ggml_type_name(vt)));
       }
     }
   }

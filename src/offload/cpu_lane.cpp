@@ -1,11 +1,13 @@
 // 4b CPU worker lane (S3), see cpu_lane.h. Implements worker thread pinning, spin/park backoff, and the shared-memory
 // claim / take / done completion protocol (offload/shared.h).
 #include "offload/cpu_lane.h"
+#include "offload/hobbit.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "kern/expert_lane_layout.h"  // lane::is_lane / is_nl3 (CpuLane::accepts)
 #include "offload/layer_drain_owner.h"
 #include "quant/dequant.h"
+#include "quant/fitq.h"
 
 #include <algorithm>
 #include <chrono>
@@ -352,28 +354,49 @@ std::string CpuLane::describe() const {
     s += ", geometry";
     for (const auto& sh : shapes) s += " " + sh;
   }
+  if (cfg_.act_q8 || cfg_.act_q8_fitq) {
+    bool any_fitq = false;
+    if (cfg_.act_q8_fitq) {
+      for (const LayerFmt& f : L_) {
+        const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
+        if (fitq_q8_layer(base_gu, f.t_down, H_)) {
+          any_fitq = true;
+          break;
+        }
+      }
+    }
 #if defined(VX_E2_Q8)
-  if (cfg_.act_q8) {
     static const bool hybrid_dn_desc = [] {
       const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
       return !s_h || !*s_h || std::atoi(s_h) != 0;
     }();
     bool any_e2 = false;
-    for (const LayerFmt& f : L_) {
-      const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
-      if ((e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) || hybrid_dn_desc) && e2_q8_dn(f.t_down)) {
-        any_e2 = true;
-        break;
+    if (cfg_.act_q8) {
+      for (const LayerFmt& f : L_) {
+        const uint32_t base_gu = static_cast<uint32_t>(kern::lane::base(static_cast<int>(f.t_gu)));
+        if ((e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) || hybrid_dn_desc) && e2_q8_dn(f.t_down)) {
+          any_e2 = true;
+          break;
+        }
       }
     }
-    if (cpu::is_x86_simd(isa_) && (L_.empty() || any_e2))
+    const bool e2_on = cfg_.act_q8 && cpu::is_x86_simd(isa_) && (L_.empty() || any_e2);
+    const bool fitq_on = cfg_.act_q8_fitq && cpu::is_x86_simd(isa_) && any_fitq;
+    if (e2_on && fitq_on)
+      s += ", activations int8 (E2+FITQ kernels; lossy)";
+    else if (e2_on)
       s += ", activations int8 (E2 kernels; lossy)";
+    else if (fitq_on)
+      s += ", activations int8 (FITQ AVX2; lossy)";
     else
-      s += ", activations fp32 (int8 policy active, no x86 SIMD/E2-eligible layers)";
-  }
+      s += ", activations fp32 (int8 policy active, no x86 SIMD/eligible layers)";
 #else
-  if (cfg_.act_q8) s += ", activations int8 requested but not built (fp32 path)";
+    if (cfg_.act_q8_fitq && cpu::is_x86_simd(isa_) && any_fitq)
+      s += ", activations int8 (FITQ AVX2; lossy)";
+    else
+      s += ", activations int8 requested but not built (fp32 path)";
 #endif
+  }
   if (!cfg_.p_cpus.empty()) {
     s += ", cpus";
     for (const auto& c : cfg_.p_cpus) s += std::format(" {}", c.id);
@@ -446,16 +469,34 @@ bool CpuLane::accepts(uint32_t type, Role role) {
   return cpu::fast_gu(type) || cpu::fast_down(type) || quant::dequant_supported(type);  // a fast kernel or the scalar one
 }
 
-int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf) const {
+int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int ldx, int T, double* out, int ldo, float* hbuf,
+                           bool allow_hobbit_q4) const {
   if (layer < 0 || static_cast<size_t>(layer) >= L_.size() || expert < 0 || expert >= E_ || T < 0)
     fail("cpu_lane: compute_chunk out of bounds (layer={}, expert={}, T={})", layer, expert, T);
-  const LayerFmt& f = L_[static_cast<size_t>(layer)];
+  LayerFmt f = L_[static_cast<size_t>(layer)];
   if (chunk < 0 || chunk >= f.nc)
     fail("cpu_lane: compute_chunk chunk={} out of bounds [0, {})", chunk, f.nc);
   HostExpert he = ex_[static_cast<size_t>(layer) * E_ + expert];
   if (live_) he.blob = live_[static_cast<size_t>(layer) * E_ + expert].load(std::memory_order_acquire);  // S5 tier
-  if (!he.blob)
+  if (allow_hobbit_q4 && cfg_.hobbit_q4 && he.hobbit_q4_blob && (H_ % 32) == 0 && (FF_ % 32) == 0) {
+    he.blob = he.hobbit_q4_blob;
+    he.r4_codes = nullptr;
+    he.r4_hdr = nullptr;
+    he.down_cc = nullptr;
+    f.t_gu = 2u;   // GGML Q4_0
+    f.t_down = 2u;
+    f.gu_row = hobbit::q4_0_row_bytes(H_);
+    f.down_row = hobbit::q4_0_row_bytes(FF_);
+    f.slab_gu = static_cast<int64_t>(FF_) * f.gu_row;
+    f.slab_down = static_cast<int64_t>(H_) * f.down_row;
+    f.blob = 2 * f.slab_gu + f.slab_down;
+  }
+  const bool has_split_slabs = (he.gate_slab != nullptr && he.up_slab != nullptr && he.down_slab != nullptr);
+  if (!he.blob && !has_split_slabs)
     fail("cpu_lane: null expert blob for layer {} expert {}", layer, expert);
+  const uint8_t* gate_base = has_split_slabs ? he.gate_slab : he.blob;
+  const uint8_t* up_base = has_split_slabs ? he.up_slab : (he.blob + f.slab_gu);
+  const uint8_t* down_base = has_split_slabs ? he.down_slab : (he.blob + 2 * f.slab_gu);
   const int n0 = f.cb[chunk], nn = f.cb[chunk + 1] - n0;  // the chunk's neurons (ChunkGeom)
   const bool l4_gu = kern::lane::is_lane(static_cast<int>(f.t_gu));
   const bool nl_gu = kern::lane::is_nl3(static_cast<int>(f.t_gu)) || kern::lane::is_nl4(static_cast<int>(f.t_gu));
@@ -465,15 +506,15 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
        (l4_gu && f.gu_row != 10LL * kern::lane::block_bytes(static_cast<int>(base_gu)))))
     fail("cpu_lane: lane/NL3/NL4 compute_chunk invalid geometry (type={}, H={}, n0={}, nn={}, gu_row={})",
          f.t_gu, H_, n0, nn, f.gu_row);
-  const uint8_t* raw_gate = he.blob + static_cast<size_t>(n0) * f.gu_row;
-  const uint8_t* raw_up = he.blob + f.slab_gu + static_cast<size_t>(n0) * f.gu_row;
+  const uint8_t* raw_gate = gate_base + static_cast<size_t>(n0) * f.gu_row;
+  const uint8_t* raw_up = up_base + static_cast<size_t>(n0) * f.gu_row;
   if (!he.r4_codes && l4_gu) {
     thread_local std::vector<uint8_t> l4_canon;
     const size_t rb = static_cast<size_t>(f.gu_row);
     l4_canon.resize(2 * static_cast<size_t>(nn) * rb);
     for (int r = 0; r < nn; ++r) {
-      kern::lane::canonical_row(static_cast<int>(base_gu), he.blob, n0 + r, l4_canon.data() + static_cast<size_t>(r) * rb);
-      kern::lane::canonical_row(static_cast<int>(base_gu), he.blob + f.slab_gu, n0 + r,
+      kern::lane::canonical_row(static_cast<int>(base_gu), gate_base, n0 + r, l4_canon.data() + static_cast<size_t>(r) * rb);
+      kern::lane::canonical_row(static_cast<int>(base_gu), up_base, n0 + r,
                                 l4_canon.data() + static_cast<size_t>(nn + r) * rb);
     }
     raw_gate = l4_canon.data();
@@ -484,12 +525,15 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
   const long dcol = cpu::down_col_offset(f.t_down, n0), dslice = cpu::down_col_offset(f.t_down, nn);
   if (dcol < 0 || dslice < 0)
     fail("cpu_lane: unaligned down chunk offset (type {}, n0 {}, nn {})", f.t_down, n0, nn);
-  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol) : he.blob + 2 * f.slab_gu + dcol;
+  const uint8_t* down = he.down_cc ? he.down_cc + static_cast<size_t>(H_) * static_cast<size_t>(dcol) : down_base + dcol;
   const size_t drb = he.down_cc ? static_cast<size_t>(dslice) : static_cast<size_t>(f.down_row);
   int path = he.down_cc ? kPathCc : 0;
 #if defined(VX_E2_Q8)
   const auto gq = static_cast<e2::QType>(base_gu), dq = static_cast<e2::QType>(f.t_down);
-  if (cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
+  const int gu_blk = e2::act_blk(e2::act_kind(gq));
+  const int dn_blk = e2::act_blk(e2::act_kind(dq));
+  const bool q8_aligned = (H_ % gu_blk == 0) && (nn % dn_blk == 0) && (!he.r4_codes || (H_ % 256 == 0));
+  if (q8_aligned && cpu::is_x86_simd(isa_) && cfg_.act_q8 && e2_q8_gu(base_gu, cfg_.act_q8_nl3, cfg_.act_q8_b32) && e2_q8_dn(f.t_down) &&
       (!he.r4_codes || e2::avx2::r4_q8_ok(gq))) {  // lossy int8 activations
     path |= kPathQ8;
     thread_local std::unique_ptr<E2Scratch> sc;
@@ -548,9 +592,18 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     gw.gate = raw_gate;
     gw.up = raw_up;
     gw.rb = static_cast<size_t>(f.gu_row);
-    gw.gate_mat = he.blob, gw.up_mat = he.blob + f.slab_gu, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
+    gw.gate_mat = gate_base, gw.up_mat = up_base, gw.row0 = n0;  // NL3: L4 rows by index (gu_scalar)
   }
-  cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  const bool fitq_i8_allowed =
+      cfg_.act_q8_fitq && fitq_cpu_i8_env_on() && cfg_.accum == cpu::Accum::F32 && cpu::is_x86_simd(isa_);
+  const bool use_fitq_i8_gu =
+      fitq_i8_allowed && !gw.r4 && quant::fitq::is_fitq(static_cast<int>(base_gu)) && (H_ % 128) == 0;
+  if (use_fitq_i8_gu) {
+    path |= kPathQ8;
+    cpu::chunk_gate_up_q8(isa_, gw, nn, H_, x, ldx, T, hbuf, nn);
+  } else {
+    cpu::chunk_gate_up(isa_, gw, nn, H_, x, ldx, T, hbuf, nn, cfg_.accum);
+  }
 #if defined(VX_E2_Q8)
   static const bool hybrid_q8_dn = [] {
     const char* s_h = std::getenv("VX_E2_HYBRID_DOWN");
@@ -578,7 +631,14 @@ int CpuLane::compute_chunk(int layer, int expert, int chunk, const float* x, int
     }
   }
 #endif
-  cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum);
+  const bool use_fitq_i8_dn =
+      fitq_i8_allowed && quant::fitq::is_fitq(static_cast<int>(f.t_down)) && (nn % 128) == 0;
+  if (use_fitq_i8_dn) {
+    path |= kPathQ8;
+    cpu::chunk_down_q8(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo);
+  } else {
+    cpu::chunk_down(isa_, f.t_down, down, drb, H_, nn, hbuf, nn, T, out, ldo, cfg_.accum);
+  }
   return path;
 }
 
@@ -648,7 +708,8 @@ void CpuLane::process(Worker* w, int a, uint32_t pub, uint32_t unit, bool retire
         std::memcpy(w->xbuf.data() + static_cast<size_t>(r) * H_, v_.x(a, rows[r].row), sizeof(float) * H_);
       }
       // partial rows of this chunk: partial(a, j, r, c) for r = 0..T-1, stride NC * H between rows
-      const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data());
+      const bool allow_hobbit = (it->flags & kItemFlagHobbitLow4) != 0u;
+      const int path = compute_chunk(it->layer, it->expert, c, w->xbuf.data(), H_, T, v_.partial(a, j, 0, c), static_cast<int>(v_.L.NC) * H_, w->hbuf.data(), allow_hobbit);
       if (cfg_.sim_ram_gbs > 0) {
         const LayerFmt& lf_mc = L_[it->layer];
         const double ch_bytes = static_cast<double>(lf_mc.blob) / std::max(1, lf_mc.nc);
@@ -990,7 +1051,8 @@ bool CpuLane::try_dq(Worker* w) {
           static_cast<size_t>(q->layer) >= L_.size() || q->expert < 0 || q->expert >= E_)
         fail("cpu_lane: dq slot out of range (ch={}, nch={}, layer={}, expert={})", ch, nch, q->layer, q->expert);
       std::memcpy(w->xbuf.data(), dq_.x + static_cast<size_t>(best) * H_, sizeof(float) * H_);
-      compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data());
+      const bool allow_hobbit = (q->flags & static_cast<uint32_t>(kItemFlagHobbitLow4)) != 0u;
+      compute_chunk(q->layer, q->expert, ch, w->xbuf.data(), H_, 1, part + static_cast<size_t>(ch) * H_, H_, w->hbuf.data(), allow_hobbit);
       bump(w->st.dq_busy_us, now_us() - t0);
       bump(w->st.dq_chunks, uint64_t{1});
       maybe_delay(w);  // a late producer: its done word arrives after the carry looked

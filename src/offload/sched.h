@@ -64,6 +64,9 @@ struct SchedConfig {
   double ram_Bpus = 0;             // host DRAM bandwidth of the workers' node(s) (0 = unknown: no DRAM term)
   double chunk_bytes = 0;          // average bytes of one chunk (gate/up rows + down columns)
   double chunk_us0 = 60;           // CPU time of one chunk on one worker before any measurement
+  // Optional per-layer initial chunk time (us) before online EWMA observations arrive (e.g., scalar-only FITQ-128
+  // CPU dequant ~2400 us/chunk vs ~60 us for AVX2 formats). Empty or non-positive entries fall back to chunk_us0.
+  std::vector<double> chunk_us0_layer;
   // Per-layer chunk geometry makespan for k items (k = 0..kMaxItems) in 64-neuron chunk units, assuming equal workers
   // claim chunks in list-schedule order. Empty = ceil(k x n_chunks / W).
   std::vector<std::array<float, kMaxItems + 1>> cpu_rounds;
@@ -90,6 +93,7 @@ struct SchedConfig {
   int pf_max = 4;                  // prefetch slots per layer (cap N, WiSP)
   bool pf_on = true;
   bool pf_no_rent = false;         // StageConfig::pf_slots: a wrong prefetch evicts nothing, the slot gate leaves out the rent
+  double pf_min_prec = 0.20;       // M6.1: minimum EWMA prefetch precision (after warmup) to avoid saturating PCIe with unused copies
   int g2_max = 8;                  // grade-2 refills per window at most
   bool g2_any = false;             // A/B: the g2 budget is g2_max, not what the link moves in the window tail
   double g2_hyst = 1.25;           // a refill must beat its class's rent (value per byte) by this factor
@@ -222,6 +226,7 @@ class Scheduler {
   double join_floor_base_us_ = 35.0, pred_win_base_ms_ = 0.0;
   double pred_win_ms_ = 0.0, ewma_win_ms_ = 0.0;
   double cpu_ewma_us_ = 0.0, pull_ewma_us_ = 0.0, stall_ewma_us_ = 0.0;
+  double cpu_wait_ewma_us_ = 0.0, cpu_items_ewma_ = 1.0;
   uint32_t drift_windows_ = 0, calm_windows_ = 0, replan_cooldown_ = 0;
   uint64_t replan_count_ = 0;
 };

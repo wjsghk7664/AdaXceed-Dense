@@ -24,7 +24,66 @@ MovingMarket::MovingMarket(std::string name, int n_layers, int n_expert, std::ve
   leases_.assign(n, 0);
   pin_.assign(n, 0);
   val_.assign(n, 0.0);
+  s3_tag_.assign(n, 0);
+  s3_freq_.assign(n, 0);
+  lrfu_crf_.assign(n, 0.0f);
+  lrfu_last_ep_.assign(n, 0);
   epoch_leases_.resize(64);
+}
+
+void MovingMarket::set_evict_policy(EvictPolicy p, double lrfu_lambda) {
+  evict_policy_ = p;
+  if (std::isfinite(lrfu_lambda) && lrfu_lambda > 0.0 && lrfu_lambda <= 1.0) lrfu_lambda_ = lrfu_lambda;
+}
+
+void MovingMarket::note_access(int layer, int expert, uint32_t epoch) noexcept {
+  if (layer < 0 || layer >= NL_ || expert < 0 || expert >= E_) return;
+  const size_t i = idx(layer, expert);
+  // S3-FIFO O(1) hit counter + probation -> Main promotion on repeated access
+  const uint8_t tag = s3_tag_[i];
+  if (tag == 1) {
+    if (s3_freq_[i] < 3) ++s3_freq_[i];
+    if (s3_freq_[i] >= 2) {
+      s3_tag_[i] = 2;  // promote from Small probation to protected Main core
+      s3_freq_[i] = 1;
+      ++st_count_.s3_promotions;
+    }
+  } else if (tag == 2) {
+    if (s3_freq_[i] < 3) ++s3_freq_[i];
+  }
+  // LRFU Combined Recency and Frequency update: CRF(t) = CRF(t_prev) * 2^(-lambda * dt) + 1
+  const uint32_t prev = lrfu_last_ep_[i];
+  const uint32_t dt = (epoch > prev) ? (epoch - prev) : 0u;
+  const float decay = (dt == 0u) ? 1.0f : std::exp2f(-static_cast<float>(lrfu_lambda_ * static_cast<double>(dt)));
+  lrfu_crf_[i] = lrfu_crf_[i] * decay + 1.0f;
+  lrfu_last_ep_[i] = epoch;
+}
+
+double MovingMarket::effective_evict_pb(size_t o, double inv_b, uint32_t epoch) const noexcept {
+  const double raw_pb = val_[o] * inv_b;
+  const double pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+  if (evict_policy_ == EvictPolicy::S3Fifo) {
+    const uint8_t tag = s3_tag_[o];
+    const uint8_t freq = s3_freq_[o];
+    if (tag == 1) {
+      // Small probation queue: one-hit-wonders (freq == 0) are evicted first before touching Main core
+      return pb * (freq == 0 ? 0.25 : 0.75);
+    }
+    if (tag == 2) {
+      // Main core: boost protection proportionally to saturating 2-bit hit counter
+      return pb * (1.0 + 0.25 * static_cast<double>(freq));
+    }
+    return pb;
+  }
+  if (evict_policy_ == EvictPolicy::Lrfu) {
+    const uint32_t prev = lrfu_last_ep_[o];
+    const uint32_t dt = (epoch > prev) ? (epoch - prev) : 0u;
+    const double decay = (dt == 0u) ? 1.0 : std::exp2(-lrfu_lambda_ * static_cast<double>(dt));
+    const double crf = static_cast<double>(lrfu_crf_[o]) * decay;
+    const double lrfu_w = 0.25 + 0.75 * (crf / (1.0 + crf));
+    return pb * lrfu_w;
+  }
+  return pb;
 }
 
 void MovingMarket::set_classes(std::vector<SlotClass> c) {
@@ -86,6 +145,9 @@ std::vector<Landing> MovingMarket::seed(const std::vector<Seed>& items) {
     gen_[it] = sr.gen;
     pin_[it] = s.pinned ? 1 : 0;
     val_[it] = (std::isfinite(s.value) && s.value >= 0.0) ? s.value : 0.0;
+    s3_tag_[it] = 2;   // Seeded core experts enter protected Main queue
+    s3_freq_[it] = 2;
+    lrfu_crf_[it] = 2.0f;
     used_ += blob_[static_cast<size_t>(s.layer)];
     out.push_back({s.layer, s.expert, c, slot, true});
   }
@@ -381,8 +443,8 @@ std::vector<Victim> MovingMarket::begin_window(uint32_t epoch, uint32_t complete
         const size_t o = static_cast<size_t>(r.owner);
         if (pin_[o] || leases_[o] || st_[o] != State::Ready) continue;
         if (eligible && !(*eligible)[o]) continue;
-        const double raw_pb = val_[o] * inv_b;
-        pb = std::isfinite(raw_pb) ? raw_pb : 0.0;
+        const double pb_eff = effective_evict_pb(o, inv_b, epoch);
+        pb = std::isfinite(pb_eff) ? pb_eff : 0.0;
         if (cand.size() == cap_k && pb > cand.front().pb) continue;
       }
       const Cand item{pb, static_cast<int>(s)};
@@ -448,6 +510,9 @@ void MovingMarket::end_window(uint32_t epoch, const std::vector<Landing>& landed
         used_ -= blob_[o / static_cast<size_t>(E_)];
         r.owner = -1;
         r.free_after = epoch;  // readers of the old entry ended with the windows before this one (removed at its start)
+        // S3-FIFO: Small-queue victims record Ghost tag (3) so rapid re-references promote directly to Main
+        s3_tag_[o] = (s3_tag_[o] == 1) ? 3u : 0u;
+        s3_freq_[o] = 0;
         ++st_count_.victims_used;
         if (evict_fn_) evict_fn_({mem::ItemKind::Expert, static_cast<int32_t>(o / static_cast<size_t>(E_)), static_cast<int32_t>(o % static_cast<size_t>(E_))}, mem::Tier::Ram);
       } else {
@@ -468,6 +533,15 @@ void MovingMarket::end_window(uint32_t epoch, const std::vector<Landing>& landed
     gen_[it] = r.gen;
     st_[it] = d.deferred ? State::Moving : State::Ready;
     pin_[it] = 0;
+    // S3-FIFO admission: Ghost hits bypass Small probation directly into Main; cold misses enter Small (probation).
+    if (s3_tag_[it] == 3u) {
+      s3_tag_[it] = 2u;
+      s3_freq_[it] = 1u;
+      ++st_count_.s3_ghost_hits;
+    } else {
+      s3_tag_[it] = 1u;
+      s3_freq_[it] = 0u;
+    }
     used_ += blob_[static_cast<size_t>(d.layer)];
     if (d.deferred) {
       r.refill = true;
@@ -497,7 +571,7 @@ void MovingMarket::abort_window(bool victims_untouched) {
   end_window(last_epoch_, {}, all_popped, nullptr);
 }
 
-bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
+bool MovingMarket::finish_refill(const RefillTicket& t, bool ok, bool count_promotion) {
   if (t.owner != this || window_open_ || t.layer < 0 || t.layer >= NL_ || t.expert < 0 || t.expert >= E_ ||
       t.cls < 0 || static_cast<size_t>(t.cls) >= slots_.size() || t.cls != cls_of_layer_[static_cast<size_t>(t.layer)] ||
       t.slot < 0 || static_cast<size_t>(t.slot) >= slots_[static_cast<size_t>(t.cls)].size()) return false;
@@ -507,7 +581,7 @@ bool MovingMarket::finish_refill(const RefillTicket& t, bool ok) {
       slot_of_[i] != t.slot || gen_[i] != t.generation || st_[i] != State::Moving || leases_[i]) return false;
   r.refill = false;
   ready({mem::ItemKind::Expert, t.layer, t.expert}, ok);
-  if (ok) ++st_count_.promotions;
+  if (ok && count_promotion) ++st_count_.promotions;
   return true;
 }
 
@@ -627,18 +701,27 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
   std::vector<Landing> out;
   if (!lent_open_ || window_open_) return out;
   std::vector<size_t> next(cls_.size());
-  for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
+  uint64_t min_lent_blob = UINT64_MAX;
+  for (size_t c = 0; c < cls_.size(); ++c) {
+    next[c] = static_cast<size_t>(cls_[c].n_slots);
+    if (slots_[c].size() > next[c] && cls_[c].bytes < min_lent_blob) min_lent_blob = cls_[c].bytes;
+  }
   uint64_t bytes = 0;
   for (const auto& [l, e] : items) {
+    if (max_bytes - bytes < min_lent_blob) break;
     if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
     const size_t it = idx(l, e);
     if (slot_of_[it] >= 0 || pin_[it]) continue;
     const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
     auto& sl = slots_[c];
-    while (next[c] < sl.size() && sl[next[c]].owner >= 0) ++next[c];
+    while (next[c] < sl.size()) {
+      const SlotRec& cand = sl[next[c]];
+      if (cand.owner < 0 && !cand.victim && !cand.refill && !cand.pf) break;
+      ++next[c];
+    }
     if (next[c] >= sl.size()) continue;  // this class's lent slots are full; others may still take theirs
     const uint64_t b = blob_[static_cast<size_t>(l)];
-    if (bytes + b > max_bytes) break;
+    if (b > max_bytes - bytes) continue;  // keep scanning so smaller mixed-quant classes still pack
     const size_t s = next[c]++;
     SlotRec& r = sl[s];
     r.owner = static_cast<int>(it);
@@ -652,6 +735,60 @@ std::vector<Landing> MovingMarket::place_lent(const std::vector<std::pair<int, i
     pending_.push_back({static_cast<uint32_t>(it), 0, slot_addr(c, s)});
     out.push_back({l, e, static_cast<int>(c), static_cast<int>(s), true});
   }
+  st_count_.rent_per_byte = rent();
+  return out;
+}
+
+std::vector<RefillTicket> MovingMarket::place_lent_async(const std::vector<std::pair<int, int>>& items,
+                                                         uint64_t max_bytes, uint32_t completed_epoch,
+                                                         size_t* cursor, uint32_t epoch) {
+  std::vector<RefillTicket> out;
+  if (!lent_open_ || window_open_ || !max_bytes) return out;
+  std::vector<size_t> next(cls_.size());
+  for (size_t c = 0; c < cls_.size(); ++c) next[c] = static_cast<size_t>(cls_[c].n_slots);
+  uint64_t bytes = 0;
+  const size_t start = cursor ? std::min(*cursor, items.size()) : 0;
+  size_t first_deferred = items.size();
+  for (size_t k = start; k < items.size(); ++k) {
+    const auto [l, e] = items[k];
+    if (l < 0 || l >= NL_ || e < 0 || e >= E_) continue;
+    const size_t it = idx(l, e);
+    if (slot_of_[it] >= 0 || pin_[it]) continue;
+    const size_t c = static_cast<size_t>(cls_of_layer_[static_cast<size_t>(l)]);
+    auto& sl = slots_[c];
+    bool pending_free_after = false;
+    while (next[c] < sl.size()) {
+      const SlotRec& cand = sl[next[c]];
+      if (cand.owner < 0 && !cand.victim && !cand.refill && !cand.pf) {
+        if (exec::vx_reached(completed_epoch, cand.free_after)) break;
+        pending_free_after = true;
+      }
+      ++next[c];
+    }
+    if (next[c] >= sl.size()) {
+      if (pending_free_after && first_deferred == items.size()) first_deferred = k;
+      continue;
+    }
+    const uint64_t b = blob_[static_cast<size_t>(l)];
+    if (bytes + b > max_bytes) {
+      if (first_deferred == items.size()) first_deferred = k;
+      continue;  // keep scanning so smaller mixed-quant classes still pack into this wave
+    }
+    const size_t s = next[c]++;
+    SlotRec& r = sl[s];
+    r.owner = static_cast<int>(it);
+    r.gen++;
+    r.refill = true;
+    r.refill_epoch = epoch;
+    slot_of_[it] = static_cast<int>(s);
+    st_[it] = State::Moving;
+    gen_[it] = r.gen;
+    pin_[it] = 0;
+    used_ += b;
+    bytes += b;
+    out.push_back({this, l, e, static_cast<int>(c), static_cast<int>(s), r.gen, epoch});
+  }
+  if (cursor) *cursor = first_deferred;
   st_count_.rent_per_byte = rent();
   return out;
 }

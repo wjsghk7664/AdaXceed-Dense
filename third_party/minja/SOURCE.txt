@@ -24,3 +24,6 @@ VoltaXceed changes:
    rejection in `dictsort`, falsy empty-object `to_bool()` (preserving truthy callables), strict `attribute` kwarg
    validation in `map`, signed exponent support (`1e-5`/`1e+5`) in `Parser::parseNumber()`, and non-null guard on
    `tool_calls` polyfill in `chat-template.hpp`.
+3. `minja.hpp`: shared per-render cumulative work budget (`Context::kMaxRenderWork = 2,000,000`) charged across template
+   node renders, `ForNode` filter/body loops, macro calls, `range()`, and filter iterators (`select`/`reject`/`map`/
+   `selectattr`/`rejectattr`) to bound CPU time on low-output nested loops.

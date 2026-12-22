@@ -101,6 +101,7 @@
     }
     const double h0 = st_now_s();
     poll_refill();
+    poll_ws_bg(epoch);
     const double h1 = st_now_s();
     const int ncls = static_cast<int>(cls_bytes.size());
     std::vector<int> free_c(ncls, 0);
@@ -123,7 +124,7 @@
     const int g2b = (cfg.uma_zerocopy || (tier_fill_only && !any_free)) ? 0 : std::clamp(sc->g2_budget(), 0, gpu::kMaxG2);
     // fixed placement: the per-path checks, reproducible mode, and a prefill pass that holds the placement (hold())
     const bool fixed = held > 0 || cfg.reproducible || cfg.force == PathForce::Fallback || cfg.force == PathForce::Cpu;
-    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight) {  // single mode: also the margin when the budget is 0
+    if ((g2b > 0 || (sc->single() && (!tier_fill_only || any_free))) && !fixed && !refill_in_flight && !ws_bg_in_flight) {  // single mode: also the margin when the budget is 0
       std::vector<double> rent(ncls, 1e300);
       for (int c = 0; c < ncls; ++c)
         if (free_c[static_cast<size_t>(c)] > 0) rent[static_cast<size_t>(c)] = 0.0;
@@ -252,7 +253,7 @@
     //   6) Reproducible/Exact Mode Guard: !cfg.reproducible && !fixed
     //   7) NUMA / Sub-Socket Bandwidth Cap: util_cpu < cfg.shadow_util_cap && util_link < cfg.shadow_util_cap
     if (cfg.shadow_tail && !cfg.tier && !all_vram_static_fast() &&
-        !refill_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
+        !refill_in_flight && !ws_bg_in_flight && g2c.empty() && !cfg.reproducible && !fixed && sc && NL > 0) {
       const Scheduler::DiagGlobal g = sc->diag_global();
       const Scheduler::DiagLayer d0 = sc->diag_layer(0);
       const double margin_us = d0.ov_us - d0.chunk_us;
@@ -320,6 +321,7 @@
     }
     if (lane && sh_host)
       std::atomic_ref<uint32_t>(reinterpret_cast<GlobalWords*>(sh_host)->window_open).store(0, std::memory_order_release);
+    const bool had_patches = ctl && ctl->n_patch > 0;
     if (ctl) {
       ctl->armed = 0;
       ctl->n_patch = 0;
@@ -327,8 +329,9 @@
       std::fill(std::begin(ctl->n_vic), std::end(ctl->n_vic), 0);
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
+    const bool need_dev = !victims_untouched || (had_patches && D.vram_ptr != nullptr);
     int prev_dev = -1;
-    const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    const bool have_prev = need_dev && (cudaGetDevice(&prev_dev) == cudaSuccess);
     struct RestoreDev {
       int prev;
       int cur;
@@ -336,11 +339,11 @@
       ~RestoreDev() {
         if (active && prev != cur) (void)cudaSetDevice(prev);
       }
-    } restore_dev{prev_dev, device, have_prev && !victims_untouched};
+    } restore_dev{prev_dev, device, have_prev};
+    if (need_dev && have_prev && prev_dev != device) (void)cudaSetDevice(device);
     if (!victims_untouched) {
-      if (have_prev && prev_dev != device) (void)cudaSetDevice(device);
       bool sync_ok = true;
-      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st}) {
+      for (cudaStream_t s : {main_st, side, pull_st, pred_st, def_st, ws_bg_stream}) {
         if (s && cudaStreamSynchronize(s) != cudaSuccess) sync_ok = false;
       }
       if (!sync_ok) return;
@@ -349,7 +352,7 @@
     if (mk) {
       try {
         mk->abort_window(victims_untouched);
-        if (!victims_untouched && D.vram_ptr) {
+        if ((!victims_untouched || had_patches) && D.vram_ptr) {
           (void)mk->take_pending_patches();
           upload_full_table();
         }
@@ -420,6 +423,10 @@
       }
     }
     const bool win_failed = gate_err || win_demand_err || any_land_failed || invalid > 0 || cpu_fault;
+    if (mmap_offload_active && (invalid > 0 || cpu_fault)) {
+      fail("s3 mmap-offload: CPU lane fault or overflow staging exhaustion (policy_invalid={}, cpu_fault={})",
+           invalid, cpu_fault ? 1 : 0);
+    }
     std::vector<Landing> landed;
     for (int l = 0; l < NL; ++l) {
       const int ln = std::clamp(rep->land_n[l], 0, gpu::kMaxLand);
@@ -847,7 +854,10 @@
         }
         const double back = (cfg.tier && !cfg.tier->in_ram(i)) ? ssd_lu : 0.0;
         if (has_prior) pu = std::max(pu, pf * p_prior[i]);
-        if (u) last_use[i] = ep1;
+        if (u) {
+          last_use[i] = ep1;
+          mk->note_access(l, e, epoch);
+        }
         if (rec_w && last_use[i] && ep1 - last_use[i] < rec_w) pu = std::max(pu, rec_p);
         mk->set_value(l, e, pu * (lu + back));
       }
@@ -1439,11 +1449,17 @@
     const MarketStats ms = mk->stats();
     s += std::format("\n  market: landings {} promoted {} victims used {} returned {} rent {:.3g} us/B", ms.landings, ms.promotions, ms.victims_used,
                      ms.victims_returned, ms.rent_per_byte);
-    if (cfg.ws_lend)
+    if (cfg.ws_lend) {
       s += std::format("\n  ws_lend: {} lent slots ({:.2f} GB, {}), lends {} reclaims {} (dropped {} copies, {:.1f} ms each), "
-                       "fill {} experts {:.2f} GB in {:.2f} s each", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
+                       "fill {} experts {:.2f} GB in {:.2f} s sync", ws_slots, ws_bytes_lent / 1e9, ws_open ? "open" : "closed",
                        ws_lends, ws_reclaims, ws_dropped, ws_reclaims ? 1e3 * ws_reclaim_s / static_cast<double>(ws_reclaims) : 0.0,
                        ws_fill_items, ws_fill_bytes / 1e9, ws_lends ? ws_fill_s / static_cast<double>(ws_lends) : 0.0);
+      if (ws_bg_waves > 0)
+        s += std::format(" (async {} waves: {} experts {:.2f} GB)", ws_bg_waves, ws_bg_items, ws_bg_bytes / 1e9);
+      if (ws_slot_bytes_peak > 0 || ws_slot_lends > 0 || ws_slot_reclaims > 0)
+        s += std::format("\n  slot_lend: peak {:.2f} GB (now {:.2f} GB), lends {} reclaims {}",
+                         ws_slot_bytes_peak / 1e9, ws_slot_bytes_now / 1e9, ws_slot_lends, ws_slot_reclaims);
+    }
     if (cfg.ws_lend && cfg.pre_launch) {
       s += std::format("\n  ws_lend x pre_launch: pre-launched windows cancelled at a reclaim / lend {}, prepared again {}",
                        pre_cancels, pre_redos);
@@ -1479,14 +1495,19 @@
     if (lane) {
       const CpuLaneStats ls = lane->stats();
       bool any_e2_q8_fmt = false;
+      bool any_fitq_q8_fmt = false;
       for (const auto& lb : L) {
         const uint32_t bt = static_cast<uint32_t>(kern::lane::base(static_cast<int>(lb.t_gu)));
         if (e2_q8_gu(bt, cfg.cpu.act_q8_nl3, cfg.cpu.act_q8_b32) && e2_q8_dn(lb.t_down)) {
           any_e2_q8_fmt = true;
-          break;
+        }
+        if (fitq_q8_layer(bt, lb.t_down, H)) {
+          any_fitq_q8_fmt = true;
         }
       }
-      const char* act_str = (cfg.cpu.act_q8 && cpu::is_x86_simd(lane->isa()) && any_e2_q8_fmt) ? "int8" : "fp32";
+      const bool act_i8_on = cpu::is_x86_simd(lane->isa()) &&
+                             ((cfg.cpu.act_q8 && any_e2_q8_fmt) || (cfg.cpu.act_q8_fitq && any_fitq_q8_fmt));
+      const char* act_str = act_i8_on ? "int8" : "fp32";
       s += std::format("\n  {} (act={}): chunks {} skipped {} items summed {} late writes {} busy {:.1f} ms",
                        lane->describe(), act_str, ls.chunks, ls.skipped, ls.items_summed, ls.late_writes, ls.busy_us * 1e-3);
       s += std::format("\n  cpu lane paths: int8 {} R4 {} down copy {} of {} computed", ls.q8_chunks, ls.r4_chunks, ls.cc_chunks, ls.chunks);
@@ -1668,7 +1689,7 @@ MoeStage::FixedLossBinding MoeStage::fixed_loss_binding() const {
       b.tail_mode != s.cfg.tail_mode || b.tail_where != s.cfg.tail_where)
     return b;
   // This certifies fixed masks only. Dynamic pruning policies cannot present a fixed-loss certificate (except tail_depth with gate_elide).
-  if ((!s.cfg.gate_elide && s.cfg.tail_depth >= 0) || s.cfg.union_cap >= 0 || s.cfg.mass_k > 0.f) return b;
+  if ((!s.cfg.gate_elide && s.cfg.tail_depth >= 0) || s.cfg.union_cap >= 0 || s.cfg.mass_k > 0.f || s.cfg.route_tau > 0.f) return b;
   // It does not lift request/window-tail or cache-route tier policy guards unless VX_S5_WINDOW_TAIL enables window tail.
   const char* s_wt = std::getenv("VX_S5_WINDOW_TAIL");
   const int wt_val = (s_wt && *s_wt) ? std::atoi(s_wt) : 0;
@@ -1720,6 +1741,7 @@ void MoeStage::window_begin(cudaStream_t st) { impl_->window_begin(st); }
 void MoeStage::attn_begin(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->attn_begin(l, R, st, v); }
 void MoeStage::ffn_mixed(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->ffn_mixed(l, R, st, v); }
 void MoeStage::plan(int l, int R, cudaStream_t st, const DeviceView& v) { impl_->plan(l, R, st, v); }
+bool MoeStage::can_route_plan() const { return impl_->can_route_plan(); }
 bool MoeStage::route_plan(int l, int R, cudaStream_t st, const DeviceView& v, const RouteArgs& ra) {
   return impl_->route_plan(l, R, st, v, ra);
 }
@@ -1727,6 +1749,14 @@ void MoeStage::pull(int l, cudaStream_t st) { impl_->pull(l, st); }
 cudaStream_t MoeStage::pull_begin(int l, cudaStream_t st) { return impl_->pull_begin(l, st); }
 bool MoeStage::pull_async() const { return impl_->cfg.pull_async; }
 bool MoeStage::all_vram_static() const { return impl_->all_vram_static_fast(); }
+const uint64_t* MoeStage::static_vram_ptr_fast() const {
+  const auto& im = *impl_;
+  if (!im.static_at_load() || im.cfg.tier || im.cfg.tail_rank >= 0 || im.cfg.tail_depth >= 0 ||
+      im.cfg.union_cap >= 0 || !im.cfg.layer_topk.empty() || im.cfg.pull_async ||
+      im.D.topk || im.D.drain_records || im.D.tier_error_device)
+    return nullptr;
+  return im.D.vram_ptr;
+}
 bool MoeStage::register_graph_nodes(cudaGraph_t g, cudaGraphExec_t ge) { return impl_->register_graph_nodes(g, ge); }
 uint32_t* MoeStage::window_open_dev() const {
   return (impl_->lane && impl_->sh_dev) ? &reinterpret_cast<GlobalWords*>(impl_->sh_dev)->window_open : nullptr;
@@ -1756,6 +1786,7 @@ MoeStage::Placement MoeStage::placement() const {
     p.host_blobs.resize(impl_->hex.size(), nullptr);
     for (size_t i = 0; i < impl_->hex.size(); ++i) p.host_blobs[i] = impl_->hex[i].blob;
   }
+  p.mmap_offload = impl_->mmap_offload_active;
   return p;
 }
 void MoeStage::hold(bool on) {
@@ -1778,6 +1809,15 @@ void MoeStage::ws_lend(const std::vector<std::pair<void*, size_t>>& regions, con
   impl_->wait_async_after();
   impl_->ws_lend(regions, hints);
 }
+void MoeStage::warm_from_prefill(const std::vector<uint64_t>& route_counts) {
+  impl_->wait_async_after();
+  impl_->warm_from_prefill(route_counts);
+}
+void MoeStage::ws_set_slot_regions(const std::vector<std::pair<void*, size_t>>& regions, bool allow_open_now) {
+  impl_->wait_async_after();
+  impl_->ws_set_slot_regions(regions, allow_open_now);
+}
+uint64_t MoeStage::ws_slot_lent_bytes() const { return impl_->ws_slot_bytes_now; }
 void MoeStage::ws_reclaim() {
   impl_->ws_reclaim();
 }
@@ -1838,7 +1878,7 @@ exec::DrainState MoeStage::poll_side() const {
   const cudaError_t result = cudaStreamQuery(impl_->side);
   if (result == cudaErrorNotReady) return exec::DrainState::Pending;
   VX_CK(result);
-  for (cudaStream_t st : {impl_->refill, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
+  for (cudaStream_t st : {impl_->refill, impl_->ws_bg_stream, impl_->pull_st, impl_->pred_st, impl_->def_st}) {
     if (!st) continue;
     const cudaError_t q = cudaStreamQuery(st);
     if (q == cudaErrorNotReady) return exec::DrainState::Pending;
@@ -1930,6 +1970,7 @@ std::string MoeStage::grow_after_capture() {
   VX_CK(cudaSetDevice(impl_->device));  // a pipeline stage's S2 attach may leave another card current
   return impl_->grow_after_capture();
 }
+void MoeStage::note_dflash2_allocated() { impl_->dflash2_allocated = true; }
 const uint8_t* MoeStage::layer_topk_device() const { return impl_->D.topk; }
 SsdRegime MoeStage::regime() const {
   const auto& s = *impl_;

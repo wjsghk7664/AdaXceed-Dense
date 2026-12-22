@@ -80,11 +80,18 @@
     const bool late_ple = s7_late_ple_on() && E->ple_reader != nullptr;
     const bool defer_ple = late_ple;
     fill(rows, requests, bucket_for(buckets, static_cast<int>(rows.size())), 4 * static_cast<int>(rows.size()), true, {}, {}, {}, 0.f, defer_ple);
-    E->graph_key_offset = vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0;
+    const bool has_head_here = E && (E->last_stage || (E->tp_dense_active && E->le == E->n_model_layers));
+    const bool need_lg = has_head_here && sc.lang_guard_standby && has_lang_guard_dev() && any_lang_guard_slot_active();
+    E->graph_key_offset = (vx_s7_opt_on() ? (cur_short ? kShortKey : (cur_long ? kLongKey : 0)) : 0) +
+                          (need_lg ? kLangGuardKey : 0);
     const size_t copy_bytes = !vx_s7_opt_on()
         ? lay.total
         : (!late_ple
-            ? (E->ple_layer < 0 && !E->first_stage ? lay.embd : lay.total)
+            ? (E->ple_layer < 0 && !E->first_stage
+                   ? lay.embd
+                   : (E->d_ple_tab != nullptr
+                          ? std::min(lay.total, lay.ple + E->ple_id_stride * rows.size())
+                          : lay.total))
             : (E->first_stage ? (lay.embd + lay.embd_stride * rows.size()) : lay.embd));
     VX_CK(cudaMemcpyAsync(d_in, h_in, copy_bytes, cudaMemcpyHostToDevice, st));
     if (!vx_s7_opt_on()) VX_CK(cudaMemsetAsync(d_pruned, 0, sizeof(int32_t) * Rw, st));
@@ -97,27 +104,32 @@
         const auto& tr = tree->requests[0];
         const int base_pos = E->reqs.at(static_cast<size_t>(tr.base_req)).pos;
         const int nr = static_cast<int>(w.rows.size());
-        bool is_chain = (tr.first == 0 && tr.count == nr);
+        bool valid_single = (tr.first == 0 && tr.count == nr);
+        bool is_chain = valid_single;
         int32_t rtoks[16];
         int rpos[16];
-        for (int j = 0; j < nr && is_chain; ++j) {
+        for (int j = 0; j < nr && valid_single; ++j) {
           const auto& rw = w.rows[static_cast<size_t>(j)];
-          if (rw.req != tr.base_req || rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+          if (rw.req != tr.base_req || rw.pos < base_pos) {
+            valid_single = false;
             is_chain = false;
             break;
+          }
+          if (rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+            is_chain = false;
           }
           rtoks[j] = rw.token;
           rpos[j] = rw.pos;
         }
-        if (is_chain) {
+        if (valid_single) {
           int32_t mnt = -1;
           float mnp = 0.0f;
-          if (d2_mtp_next_req == tr.base_req && d2_mtp_next_pos == base_pos + nr) {
+          if (is_chain && d2_mtp_next_req == tr.base_req && d2_mtp_next_pos == base_pos + nr) {
             mnt = d2_mtp_next_tok;
             mnp = d2_mtp_next_p;
           }
           dflash2::on_window_begin(dflash2_sess, tr.base_req, dflash2_tap_buf, base_pos, nr, rtoks, rpos,
-                                   mnt, mnp, d2_mtp_next_rel);
+                                   mnt, mnp, d2_mtp_next_rel, is_chain);
         } else {
           dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
         }
@@ -138,6 +150,21 @@
       }
       ~Alias() { p.d_hdr = hdr; p.d_rows = rows; p.hyper = hyper; }
     } alias(*this);
+    struct AttachedCapGuard {
+      bool& cs;
+      bool& cl;
+      bool& lg;
+      bool old_cs, old_cl, old_lg;
+      bool active;
+      ~AttachedCapGuard() {
+        if (active) { cs = old_cs; cl = old_cl; lg = old_lg; }
+      }
+    } acg{cap_short, cap_long, cap_lang_guard, cap_short, cap_long, cap_lang_guard, E && E->cap_lang_guard_pass};
+    if (acg.active) {
+      cap_short = (E->cap_variant_offset == kShortKey);
+      cap_long = (E->cap_variant_offset == kLongKey);
+      cap_lang_guard = true;
+    }
     const int R = c.R;
     if (vx_s7_opt_on()) cap_bucket = R;
     step_timed = c.timed;
@@ -155,6 +182,15 @@
         if (l2_dev) { l2_layer = c.layer; if (c.layer != E->ple_layer) l2s(0); }
         sts(4 * c.layer); l2s(1);
         main_hc_attn(c.layer, E->L.at(c.layer), R);
+        if (dflash2_tap_buf && E->last_stage && dflash2_tap_cfg.attn_mix) {
+          const int gl = E->lb + c.layer;
+          const int tap_slot = dflash2_tap_cfg.slot_for_layer(gl);
+          if (tap_slot >= 0) {
+            dflash2::enqueue_tap_mixed(tap_slot, d_hdr, R, mixed, D.H, dflash2_tap_buf, dflash2_tap_max_rows, st);
+            if (dflash2_tap_cfg.is_last_tap_layer(gl) && dflash2_sess)
+              dflash2::enqueue_l45_signal(dflash2_sess, st);
+          }
+        }
         sts(4 * c.layer + 1); l2s(2);
         return true;
       case gpu::Step::Gdn:
@@ -178,11 +214,14 @@
       case gpu::Step::Moe:
         if (l2_dev) l2_layer = c.layer;
         main_moe(c.layer, E->L.at(c.layer), R);
-        if (dflash2_tap_buf && E->last_stage) {
+        if (dflash2_tap_buf && E->last_stage && !dflash2_tap_cfg.attn_mix) {
           const int gl = E->lb + c.layer;
-          dflash2::enqueue_tap_hc4_mean(gl, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
-          if (gl == 45 && dflash2_sess)
-            dflash2::enqueue_l45_signal(dflash2_sess, st);
+          const int tap_slot = dflash2_tap_cfg.slot_for_layer(gl);
+          if (tap_slot >= 0) {
+            dflash2::enqueue_tap_hc4_mean(tap_slot, d_hdr, R, hyper, D.H, D.HC, dflash2_tap_buf, dflash2_tap_max_rows, st);
+            if (dflash2_tap_cfg.is_last_tap_layer(gl) && dflash2_sess)
+              dflash2::enqueue_l45_signal(dflash2_sess, st);
+          }
         }
         return true;
       case gpu::Step::Head:
@@ -211,10 +250,11 @@
     if (!attached_window_live || !attached_window_done || paths.size() != attached_tree.requests.size())
       fail("spec: commit must follow a completed Tree window exactly once");
     int offset = 0;
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < paths.size(); ++i) {
       const auto& p = paths[i]; const auto& tr = attached_tree.requests[i];
       if (p.base_req != tr.base_req || p.rows.size() < static_cast<size_t>(tr.certain) ||
-          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= D.vocab)
+          p.rows.size() > static_cast<size_t>(tr.count) || p.next_token < 0 || p.next_token >= eff_v)
         fail("spec: invalid accepted path");
       const auto& base = E->reqs.at(static_cast<size_t>(p.base_req));
       if (base.pos + p.rows.size() > static_cast<size_t>(E->cfg.max_context)) fail("spec: accepted path exceeds context");
@@ -403,6 +443,7 @@
         if (stage->mtp) {
           VX_CK(cudaMemsetAsync(stage->mp.raw_keys + static_cast<size_t>(s) * 4 * stage->D.ix_dim, 0,
                                 sizeof(float) * 4 * stage->D.ix_dim, stage->st));
+          stage->set_mtp_rope_delta(s, 0);
         }
         stage->lsa_state.invalidate(stage->st);
       }
@@ -415,6 +456,7 @@
     if (mtp) {
       VX_CK(cudaMemsetAsync(mp.raw_keys + static_cast<size_t>(s) * 4 * D.ix_dim, 0,
                             sizeof(float) * 4 * D.ix_dim, st));
+      set_mtp_rope_delta(s, 0);
     }
     lsa_state.invalidate(st);
     side_reset_req(s);
@@ -502,7 +544,9 @@
   }
 
   std::vector<float> prefill_hch(int req, const std::vector<int32_t>& tokens,
-                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true) {
+                                std::vector<std::vector<float>>* all, bool allow_d2_taps = true,
+                                const std::vector<vision::VisionSpan>& vision_spans = {},
+                                size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     require_open();
     SReq& q = rq(req);
     if (tokens.empty()) return {};
@@ -514,7 +558,8 @@
     if (pp) VX_CK(cudaSetDevice(prepared_device));
     if (!pp && (!E->first_stage || !E->last_stage)) fail("spec: S4 prefill requires a whole target engine");
     if (tokens.size() > static_cast<size_t>(E->cfg.max_context - q.pos)) fail_request(req, "spec: prefill exceeds context");
-    for (int32_t t : tokens) if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token outside vocabulary");
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
+    for (int32_t t : tokens) if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside vocabulary ({})", t, eff_v);
     if (q.base_req < 0 || q.base_req >= static_cast<int>(E->reqs.size()) || !E->reqs[q.base_req].used)
       fail("spec: prefill base request is closed");
     if (mtp && q.n_mtp + static_cast<int>(q.pend.size()) != q.pos) fail("spec: MTP prefix does not cover target context");
@@ -551,7 +596,9 @@
     }
     std::vector<gpu::PfRequest> inputs(1);
     auto& input = inputs.front();
-    input.req = base_req; input.tokens = tokens; input.all_logits = all != nullptr;
+    input.req = base_req; input.tokens = tokens; input.vision_spans = vision_spans; input.all_logits = all != nullptr;
+    input.total_prompt_tokens = static_cast<int>(total_prompt_tokens);
+    input.prompt_token_offset = static_cast<int>(prompt_token_offset);
     size_t consumed = 0;
     uint64_t owner = 0, run = 0, buffer = 0;
     bool s4_drained = true;
@@ -569,6 +616,8 @@
       size_t d2_tapped_rows = 0;
       if (dflash2_sess && allow_d2_taps && !dflash2::tap_dump_enabled()) {
         input.hch.d2_taps_needed = true;
+        input.hch.d2_tap_attn_mix = dflash2_tap_cfg.attn_mix;
+        input.hch.d2_tap_layers = dflash2_tap_cfg.layers;
         input.hch.d2_tap_commit = [&](const void* d_tap_buf, int row_off, int count, int first_pos, int token_offset, void* stream) {
           if (!d_tap_buf || count <= 0) return;
           std::vector<int> dpos(static_cast<size_t>(count));
@@ -708,8 +757,12 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens, r.all_logits = (all != nullptr);
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans, r.all_logits = (all != nullptr);
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           r.hch.d2_taps_needed = input.hch.d2_taps_needed;
+          r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
+          r.hch.d2_tap_layers = input.hch.d2_tap_layers;
           if (mb && m_tp_active && k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
             auto& lm = lead_mb[k];
@@ -738,10 +791,14 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           const bool in_term_grp = (k >= pipeline->group(pipeline->n_groups() - 1).stage_begin);
           r.all_logits = in_term_grp && (all != nullptr);
           r.hch.d2_taps_needed = in_term_grp && input.hch.d2_taps_needed;
+          r.hch.d2_tap_attn_mix = input.hch.d2_tap_attn_mix;
+          r.hch.d2_tap_layers = input.hch.d2_tap_layers;
           if (term_tpep && in_term_grp && mb && m_tp_active &&
               k < controller_stages.size() && controller_stages[k] && controller_stages[k]->m_tp_active) {
             auto* stg = controller_stages[k];
@@ -776,7 +833,9 @@
             break;
           }
           gpu::PfRequest r;
-          r.req = base_req, r.tokens = tokens;
+          r.req = base_req, r.tokens = tokens, r.vision_spans = vision_spans;
+          r.total_prompt_tokens = input.total_prompt_tokens;
+          r.prompt_token_offset = input.prompt_token_offset;
           lead[k].push_back(std::move(r));
           per.push_back(&lead[k]);
         }
@@ -802,6 +861,14 @@
       if (input.logits.empty()) fail("spec: prefill did not produce final logits");
       std::vector<float> last = input.logits.back();
       if (all) *all = std::move(input.logits);
+      if (has_lang_guard_host() && req >= 0 && static_cast<size_t>(req) < h_lang_slot_on.size() &&
+          h_lang_slot_on[static_cast<size_t>(req)] != 0) {
+        const int32_t gcode = h_lang_slot_on[static_cast<size_t>(req)];
+        apply_lang_guard_logits(last.data(), last.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
+        if (all) {
+          for (auto& row_z : *all) apply_lang_guard_logits(row_z.data(), row_z.size(), h_lang_ban_bits, h_lang_soft_bits, gcode);
+        }
+      }
       static const bool logit_hash = [] { const char* s = std::getenv("VX_PF_LOGIT_HASH"); return s && std::atoi(s) > 0; }();
       if (logit_hash) {  // bit comparison of the S4 producers (one card / pipelined): FNV-1a over the last row's logits
         uint64_t h = 1469598103934665603ull;
@@ -813,6 +880,15 @@
         std::fprintf(stderr, "prefill logits: %zu tokens, %s, argmax %d, fnv1a %016llx\n", tokens.size(),
                      tpep ? "tp_ep S4" : (hybrid ? "hybrid S4" : (pp ? "pipelined S4" : "S4")),
                      static_cast<int>(std::max_element(last.begin(), last.end()) - last.begin()), static_cast<unsigned long long>(h));
+      }
+      if (!vision_spans.empty()) {
+        const int32_t md = E->slot_rope_delta_of(base_req);
+        if (mtp) set_mtp_rope_delta(req, md);
+        if (pp) {
+          for (auto* stage : controller_stages) {
+            if (stage && stage != this && stage->mtp) stage->set_mtp_rope_delta(req, md);
+          }
+        }
       }
       if (pp) {
         for (size_t k = 0; k + 1 < pipeline->n_stages(); ++k) {
@@ -929,7 +1005,9 @@
   }
 
   std::vector<float> prefill(int req, const std::vector<int32_t>& tokens, std::vector<std::vector<float>>* all = nullptr,
-                             PrefillRoute route = PrefillRoute::Existing) {
+                             PrefillRoute route = PrefillRoute::Existing,
+                             const std::vector<vision::VisionSpan>& vision_spans = {},
+                             size_t total_prompt_tokens = 0, size_t prompt_token_offset = 0) {
     struct PrefillStageGuard {
       Impl& self;
       explicit PrefillStageGuard(Impl& s) : self(s) { self.dflash2_in_prefill = true; set(true); }
@@ -954,6 +1032,11 @@
     const bool d2_s4_ok = (!dflash2_sess) ||
                           (d2_s4_env && !dflash2::tap_dump_enabled() &&
                            (!pipeline || pipeline->n_stages() == 1 || pipeline->is_tp_ep()));
+    if (!vision_spans.empty()) {
+      if (!s4_available || !E->cfg.prefill_allowed)
+        fail_resource(req, "spec: multimodal vision prefill requires S4 prefill to be enabled");
+      return prefill_hch(req, tokens, all, d2_s4_ok, vision_spans, total_prompt_tokens, prompt_token_offset);
+    }
     switch (route) {
       case PrefillRoute::Existing:
         if (s4_available) {
@@ -962,7 +1045,7 @@
             const int tp_short_max = (env_tp_short && *env_tp_short) ? std::max(0, std::atoi(env_tp_short)) : 256;
             const bool use_short_tp = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                       static_cast<int>(tokens.size()) <= tp_short_max;
-            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all);
+            if (!use_short_tp && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
             break;
           }
           const bool s3_short_ok = s3 && (pf_short_keep_ws_on() ? (!s3->all_vram_static() || s3->ws_lend_enabled() || rq(req).pos > 0)
@@ -988,21 +1071,22 @@
           const bool use_short_chain = !all && E->cfg.sel.mode == Mode::Default && !E->cfg.sel.require_batch_invariance &&
                                        (s3_short_ok || pp_short_ok) &&
                                        static_cast<int>(tokens.size()) <= short_limit;
-          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all);
+          if (!use_short_chain && d2_s4_ok) return prefill_hch(req, tokens, all, true, {}, total_prompt_tokens, prompt_token_offset);
         }
         break;
       case PrefillRoute::CertainChain: break;
       case PrefillRoute::S4:
         if (!s4_available || !E->cfg.prefill_allowed) fail_resource(req, "spec: explicit S4 prefill route is unavailable");
-        return prefill_hch(req, tokens, all, d2_s4_ok);
+        return prefill_hch(req, tokens, all, d2_s4_ok, {}, total_prompt_tokens, prompt_token_offset);
       default: fail_request(req, "spec: invalid prefill route");
     }
     SReq& q = rq(req);
     // Check that the whole feed fits the context and the vocabulary (no chunk commits before a later one is refused)
     if (q.pos + tokens.size() > static_cast<size_t>(E->cfg.max_context))
       fail_request(req, "spec: prefill of {} tokens at {} passes the context ({})", tokens.size(), q.pos, E->cfg.max_context);
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (int32_t t : tokens)
-      if (t < 0 || t >= D.vocab) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, D.vocab);
+      if (t < 0 || t >= eff_v) fail_request(req, "spec: prefill token {} outside the vocabulary ({})", t, eff_v);
     if (!tokens.empty()) {
       if (token_recycle_active()) token_recycle_.ingest_prompt(tokens.data(), tokens.size());
       if (pipeline && pw_overlap()) pw_require_idle();
@@ -1301,6 +1385,7 @@
   // pass 0 of the next window issued at commit time (Pass0 above). One pass only (rows <= Rmtp), else no.
   void issue_pass0(const std::vector<int>& rs, const std::vector<int32_t>& roots) {
     if (dflash2_sess && dflash2::mtp_hid_dump_enabled()) return;
+    if (standalone_dflash2_active()) return;
     std::vector<WRow> rows;
     std::vector<WReq> wr;
     Pass0 p;
@@ -1380,6 +1465,9 @@
                               sizeof(float) * D.vocab, cudaMemcpyDeviceToDevice, st));
       }
       r.ok = true;
+      if (!(vx_commit_fuse_on() && h_p0_creq && d_p0_creq && h_p0_cent && d_p0_cent)) {
+        sync_inflight_tp_commit();
+      }
       sd::CommitReq* hc_r = (vx_commit_fuse_on() && h_p0_creq) ? h_p0_creq : h_creq;
       sd::CommitEntry* hc_e = (vx_commit_fuse_on() && h_p0_cent) ? h_p0_cent : h_cent;
       hc_r[nq] = {rs[i], 1, nq, 0};
@@ -1448,86 +1536,394 @@
     const size_t N = rs.size();
     if (roots.size() != N || pols.size() != N || cfgs.size() != N || sts.size() != N || decs.size() != N)
       fail("spec: draft() input vector size mismatch (reqs={})", N);
+    const int eff_v = target_valid_vocab > 0 ? target_valid_vocab : D.vocab;
     for (size_t i = 0; i < N; ++i) {
-      if (roots[i] < 0 || roots[i] >= D.vocab)
-        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], D.vocab);
+      if (roots[i] < 0 || roots[i] >= eff_v)
+        fail_request(rs[i], "spec: draft root token {} outside vocabulary ({})", roots[i], eff_v);
       for (size_t j = i + 1; j < N; ++j)
         if (rs[i] == rs[j]) fail("spec: request {} duplicated in draft()", rs[i]);
+      rq(rs[i]).allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
     }
     std::vector<DraftTree> out(N);
-    if (dflash2_sess && dflash2::live_enabled() && !dflash2::is_dmtp(dflash2_sess) && !mtp && N == 1) {
-      const bool greedy_unshaped = (cfgs[0] == nullptr || cfgs[0]->greedy()) &&
-                                   (!cfgs[0] || (!cfgs[0]->grammar && cfgs[0]->repeat_penalty == 1.f &&
-                                                 cfgs[0]->presence_penalty == 0.f && cfgs[0]->frequency_penalty == 0.f &&
-                                                 cfgs[0]->dry_multiplier <= 0.f && cfgs[0]->logit_bias.empty()));
-      if (greedy_unshaped && pols[0].kind == ProposalMode::Deterministic && pols[0].max_nodes > 0) {
-        auto& sq = rq(rs[0]);
+    std::vector<uint8_t> d2_done(N, 0);
+    size_t d2_done_count = 0;
+    if (standalone_dflash2_active() && N >= 1) {
+      drop_pass0();
+      std::vector<dflash2::DraftReq> dreqs;
+      std::vector<size_t> dmap;
+      dreqs.reserve(N);
+      dmap.reserve(N);
+      const int max_win_total = std::max(0, std::min(Rm, Rw));
+      const int per_req_win = std::max(0, (max_win_total / static_cast<int>(N)) - 1);
+      bool any_grammar = false;
+      for (size_t i = 0; i < N; ++i) {
+        const bool has_gram = (cfgs[i] != nullptr && cfgs[i]->grammar != nullptr && sts[i] != nullptr);
+        const bool greedy_unshaped = (cfgs[i] == nullptr || cfgs[i]->greedy()) &&
+                                     (!cfgs[i] || (!cfgs[i]->grammar && cfgs[i]->repeat_penalty == 1.f &&
+                                                   cfgs[i]->presence_penalty == 0.f && cfgs[i]->frequency_penalty == 0.f &&
+                                                   cfgs[i]->dry_multiplier <= 0.f && cfgs[i]->logit_bias.empty()));
+        // Standalone DFlash2 emits ProposalMode::Deterministic draft chains, which both verify_tree()
+        // and the GPU device sampler verify 100% losslessly at any temperature (T>=0), penalty, or grammar.
+        if (pols[i].max_nodes <= 0)
+          continue;
+        auto& sq = rq(rs[i]);
         const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
-        const int max_win = std::max(0, std::min(Rm, Rw) - 1);
-        const int cap_base = std::min({static_cast<int>(pols[0].max_nodes), ctx_room, max_win});
-        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[0].burst_max_nodes)),
-                                        (max_win >= 15 ? 15 : max_win), ctx_room});
+        const int cap_base = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win});
+        const int cap_burst = std::min({std::max(cap_base, static_cast<int>(pols[i].burst_max_nodes)),
+                                        (per_req_win >= 15 ? 15 : per_req_win), ctx_room});
+        if (cap_base <= 0 && cap_burst <= 0) continue;
         dflash2::DraftReq dr{};
-        dr.req = rs[0];
-        dr.root_token = roots[0];
+        dr.req = rs[i];
+        dr.root_token = roots[i];
         dr.root_pos = sq.pos;
         dr.max_draft = cap_base;
         dr.burst_max_draft = cap_burst;
         dr.hist = sq.hist.empty() ? nullptr : sq.hist.data();
         dr.hist_len = static_cast<int>(sq.hist.size());
         dr.eos_token = E ? E->eos : -1;
-        dr.allow_suffix = suffix_draft_active();
-        dr.prose_now = pols[0].prose_now;
-        dr.greedy_unshaped = true;
-        std::vector<int32_t> chain;
-        std::vector<float> qvals;
-        double dms = 0.0;
-        if (dflash2::propose_chain(dflash2_sess, dr, chain, qvals, &dms)) {
-          draft_ms_sum += dms;
-          DraftTree t;
-          t.root_pos = sq.pos;
-          DraftNode root;
-          root.token = roots[0];
-          root.parent = -1;
-          root.depth = 0;
-          root.id = 0;
-          root.path_q = 1.0;
-          root.kind = ProposalMode::Deterministic;
-          root.expanded = !chain.empty();
-          t.nodes.push_back(std::move(root));
-          double pq = 1.0;
-          for (size_t k = 0; k < chain.size(); ++k) {
-            const int32_t parent_idx = static_cast<int32_t>(k);
-            const int32_t node_idx = static_cast<int32_t>(k + 1);
-            const float qk = (k < qvals.size() && qvals[k] > 0.f) ? qvals[k] : 0.99f;
-            pq *= static_cast<double>(qk);
-            t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
-            t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
-            t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
-            DraftNode nd;
-            nd.token = chain[k];
-            nd.parent = parent_idx;
-            nd.depth = node_idx;
-            nd.id = node_idx;
-            nd.path_q = pq;
-            nd.kind = ProposalMode::Deterministic;
-            nd.pruned = false;
-            nd.expanded = false;
-            t.nodes.push_back(std::move(nd));
-            t.inclusion.push_back(node_idx);
+        dr.allow_suffix = suffix_draft_active() && !has_gram;
+        dr.prose_now = pols[i].prose_now;
+        dr.greedy_unshaped = greedy_unshaped;
+        dr.has_grammar = has_gram;
+        dr.relaxed_now = (cfgs[i] != nullptr && cfgs[i]->relaxed()) &&
+                         (!cfgs[i]->relax_domain || pols[i].relax_r > 0.f);
+        if (has_gram) any_grammar = true;
+        dreqs.push_back(dr);
+        dmap.push_back(i);
+      }
+      if (!dreqs.empty()) {
+        // Pre-DFlash2 ~5 us CPU Suffix Bypass (100% lossless via target verify):
+        // Default mode (1) queries ONLY the current request's own history (cross_req=false) so repeated benchmark reps
+        // never leak cross-request outputs while true intra-request spans (structured/code/JSON/RAG) bypass DFlash2.
+        // Mode 2 (VX_DFLASH2_PRE_SUFFIX=2) opts in to cross-request pre-suffix lookup for template-heavy serving.
+        static const int pre_sfx_mode = [] {
+          const char* ev = std::getenv("VX_DFLASH2_PRE_SUFFIX");
+          if (!ev || !*ev) return 1;
+          const int v = std::atoi(ev);
+          return v <= 0 ? 0 : (v >= 2 ? 2 : 1);
+        }();
+        bool bypassed_by_suffix = false;
+        if (pre_sfx_mode > 0 && N == 1 && dreqs.size() == 1 && dreqs[0].allow_suffix && !dreqs[0].has_grammar) {
+          const size_t i0 = dmap[0];
+          auto& sq0 = rq(rs[i0]);
+          sq0.allow_cross_req_suffix = pols[i0].allow_cross_req_suffix;
+          const int cap_max = std::max(dreqs[0].max_draft, dreqs[0].burst_max_draft);
+          if (cap_max >= 4) {
+            shared_suffix_pool_.sync_slot_history(rs[i0], sq0.generation, sq0.hist, sq0.allow_cross_req_suffix);
+            const bool is_greedy = (cfgs[i0] == nullptr || cfgs[i0]->greedy());
+            const int min_m = is_greedy ? 5 : 6;
+            const int32_t root_tok = roots[i0];
+            const bool allow_cross = (pre_sfx_mode >= 2) && sq0.allow_cross_req_suffix && env_suffix_cross_req();
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i0], sq0.generation, sq0.hist, &root_tok, 1,
+                cap_max, eff_v, dreqs[0].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq0.allow_cross_req_suffix);
+            if (sm.len >= std::min(cap_max, 12) && sm.len >= 4) {
+              out[i0] = build_suffix_draft_tree(root_tok, sq0.pos, sm, 0.96);
+              if (ple_ahead_on()) ple_ahead_nodes(sq0, out[i0], 0);
+              bypassed_by_suffix = true;
+            }
           }
-          out[0] = std::move(t);
-          if (ple_ahead_on()) ple_ahead_nodes(sq, out[0], 0);
-          return out;
+        }
+        if (bypassed_by_suffix) return out;
+        std::vector<std::vector<int32_t>> btoks;
+        std::vector<std::vector<float>> bq;
+        std::vector<std::vector<int32_t>> btopi;
+        std::vector<dflash2::DmtpFreeSlotBranch> d2_branches;
+        std::vector<uint8_t> bhandled;
+        double dms = 0.0;
+        const int max_br0 = (N == 1 && dreqs.size() == 1 && !any_grammar) ? std::max(0, sc.max_save) : 0;
+        if (dflash2::propose_standalone_batch(dflash2_sess, dreqs, btoks, bq, bhandled, &dms,
+                                              any_grammar ? &btopi : nullptr,
+                                              max_br0 > 0 ? &d2_branches : nullptr,
+                                              max_win_total, max_br0)) {
+          for (size_t k = 0; k < dreqs.size(); ++k) {
+            if (k >= bhandled.size() || !bhandled[k]) continue;
+            const size_t i = dmap[k];
+            auto& sq = rq(rs[i]);
+            std::vector<int32_t> chain = btoks[k];
+            std::vector<float> qvals = bq[k];
+            if (dreqs[k].has_grammar && cfgs[i] && cfgs[i]->grammar && sts[i]) {
+              static const std::vector<int32_t> kEmptyTopi;
+              static const bool gram_jump_on = [] {
+                const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                return !s || !*s || std::atoi(s) != 0;
+              }();
+              const Grammar& gram = *cfgs[i]->grammar;
+              const auto& topi = (k < btopi.size()) ? btopi[k] : kEmptyTopi;
+              const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+              const int d2_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(cap_max),
+                  std::max(chain.size(), topi.size() / 16)));
+              const int m_pos = gram_jump_on ? cap_max : d2_pos;
+              std::vector<int32_t> gchain;
+              std::vector<float> gq;
+              gchain.reserve(static_cast<size_t>(m_pos));
+              gq.reserve(static_cast<size_t>(m_pos));
+              with_req_slot(rs[i], [&] {
+                uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+                double running_pq = 1.0;
+                for (int c = 0; c < m_pos; ) {
+                  if (c >= 7 && running_pq < 0.01) break;
+                  int32_t pick = -1;
+                  float pick_q = 0.99f;
+                  if (c < static_cast<int>(chain.size())) {
+                    const int32_t cand = chain[static_cast<size_t>(c)];
+                    if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                      pick = cand;
+                      pick_q = (c < static_cast<int>(qvals.size()) && qvals[static_cast<size_t>(c)] > 0.f)
+                                   ? qvals[static_cast<size_t>(c)]
+                                   : 0.99f;
+                    }
+                  }
+                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= topi.size()) {
+                    const size_t base = static_cast<size_t>(c) * 16;
+                    for (size_t j = 0; j < 16; ++j) {
+                      const int32_t cand = topi[base + j];
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                        pick = cand;
+                        pick_q = 0.75f;
+                        break;
+                      }
+                    }
+                  }
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                    ++c;
+                    if (dreqs[k].eos_token >= 0 && pick == dreqs[k].eos_token) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
+                  }
+                  if (gram_jump_on) {
+                    // O(1) DFA Jump-Forward: emit entire mandatory literal span (e.g. JSON key / tool boilerplate) losslessly.
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (dreqs[k].eos_token >= 0 && ft == dreqs[k].eos_token) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
+                  }
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= eff_v) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (dreqs[k].eos_token >= 0 && single == dreqs[k].eos_token) break;
+                  gs = gram.advance(gs, single);
+                }
+              });
+              if (N == 1 && !gchain.empty()) {
+                const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, false, 1.0f, m_pos);
+                if (g_keep < static_cast<int>(gchain.size())) {
+                  gchain.resize(static_cast<size_t>(g_keep));
+                  gq.resize(static_cast<size_t>(g_keep));
+                }
+              }
+              chain = std::move(gchain);
+              qvals = std::move(gq);
+            } else if (dreqs[k].allow_suffix && !dreqs[k].has_grammar) {
+              // v0.5.0 M1: O(1) 256K SharedSuffixPool extension (covers 64K prompts + cross-request pool, T>=0 lossless).
+              sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+              shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
+              const int cap_max = std::max(dreqs[k].max_draft, dreqs[k].burst_max_draft);
+              const bool eos_tail = (!chain.empty() && dreqs[k].eos_token >= 0 && chain.back() == dreqs[k].eos_token);
+              if (!eos_tail && static_cast<int>(chain.size()) < cap_max) {
+                std::vector<int32_t> tail_c;
+                tail_c.reserve(1u + chain.size());
+                tail_c.push_back(roots[i]);
+                tail_c.insert(tail_c.end(), chain.begin(), chain.end());
+                const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+                const int min_m = is_greedy ? 4 : 5;
+                const int rem = cap_max - static_cast<int>(chain.size());
+                const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
+                const SuffixMatch sm = shared_suffix_pool_.query(
+                    rs[i], sq.generation, sq.hist, tail_c.data(), static_cast<int>(tail_c.size()),
+                    rem, eff_v, dreqs[k].eos_token, min_m, allow_cross, /*adaptive_len=*/true,
+                    /*my_shareable=*/sq.allow_cross_req_suffix);
+                for (int j = 0; j < sm.len; ++j) {
+                  chain.push_back(sm.toks[static_cast<size_t>(j)]);
+                  qvals.push_back(0.90f);
+                }
+              }
+            }
+            DraftTree t;
+            t.root_pos = sq.pos;
+            DraftNode root;
+            root.token = roots[i];
+            root.parent = -1;
+            root.depth = 0;
+            root.id = 0;
+            root.path_q = 1.0;
+            root.kind = ProposalMode::Deterministic;
+            root.expanded = !chain.empty();
+            t.nodes.push_back(std::move(root));
+            double pq = 1.0;
+            for (size_t c = 0; c < chain.size(); ++c) {
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              const float qk = (c < qvals.size() && qvals[c] > 0.f) ? qvals[c] : 0.99f;
+              pq *= static_cast<double>(qk);
+              t.nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              t.nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              t.nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = chain[c];
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              nd.pruned = false;
+              nd.expanded = false;
+              t.nodes.push_back(std::move(nd));
+              t.inclusion.push_back(node_idx);
+            }
+            if (N == 1 && k == 0 && !d2_branches.empty() && !chain.empty()) {
+              const size_t chain_len = chain.size();
+              for (const auto& br : d2_branches) {
+                if (static_cast<int>(t.nodes.size()) >= max_win_total) break;
+                if (br.chain_ext_idx < 0 || static_cast<size_t>(br.chain_ext_idx) >= chain_len) continue;
+                if (br.token < 0 || br.token >= eff_v) continue;
+                const int32_t par_idx = br.chain_ext_idx;  // 0 = root (alt to T1), 1 = T1 (alt to T2), ...
+                bool dup = false;
+                for (int32_t c : t.nodes[static_cast<size_t>(par_idx)].children) {
+                  if (c >= 0 && static_cast<size_t>(c) < t.nodes.size() &&
+                      t.nodes[static_cast<size_t>(c)].token == br.token) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) continue;
+                const int32_t new_idx = static_cast<int32_t>(t.nodes.size());
+                const int32_t par_depth = t.nodes[static_cast<size_t>(par_idx)].depth;
+                t.nodes[static_cast<size_t>(par_idx)].expanded = true;
+                t.nodes[static_cast<size_t>(par_idx)].kind = ProposalMode::Deterministic;
+                t.nodes[static_cast<size_t>(par_idx)].children.push_back(new_idx);
+                t.nodes[static_cast<size_t>(par_idx)].order.push_back(new_idx);
+                DraftNode nd;
+                nd.token = br.token;
+                nd.parent = par_idx;
+                nd.depth = par_depth + 1;
+                nd.id = new_idx;
+                nd.path_q = static_cast<double>(br.path_q);
+                nd.kind = ProposalMode::Deterministic;
+                nd.pruned = false;
+                nd.expanded = false;
+                t.nodes.push_back(std::move(nd));
+                t.inclusion.push_back(new_idx);
+              }
+            }
+            out[i] = std::move(t);
+            if (ple_ahead_on()) ple_ahead_nodes(sq, out[i], 0);
+            d2_done[i] = 1;
+            ++d2_done_count;
+          }
+          if (d2_done_count > 0) draft_ms_sum += dms;
+          if (d2_done_count == N) return out;
         }
       }
     }
-    if (!mtp) {
+    if (!mtp || d2_done_count > 0) {
+      static const bool gram_jump_on = [] {
+        const char* s = std::getenv("VX_GRAMMAR_JUMP");
+        return !s || !*s || std::atoi(s) != 0;
+      }();
+      const bool allow_no_draft_jf =
+          gram_jump_on && E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance;
+      const int max_win_total = std::max(0, std::min(Rm, Rw));
+      const int per_req_win = (N > 0) ? std::max(0, (max_win_total / static_cast<int>(N)) - 1) : 0;
       for (size_t i = 0; i < N; ++i) {
-        out[i].root_pos = rq(rs[i]).pos;
+        if (d2_done[i]) continue;
+        auto& sq = rq(rs[i]);
+        out[i].root_pos = sq.pos;
         DraftNode root;
         root.token = roots[i];
+        root.parent = -1;
+        root.depth = 0;
+        root.id = 0;
+        root.path_q = 1.0;
+        root.kind = ProposalMode::Deterministic;
         out[i].nodes.push_back(root);
+        if (allow_no_draft_jf && cfgs[i] && cfgs[i]->grammar && sts[i] && pols[i].max_nodes > 0 && per_req_win > 0) {
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_jf = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_jf > 0) {
+            const Grammar& gram = *cfgs[i]->grammar;
+            with_req_slot(rs[i], [&] {
+              const uint64_t gs = advance(*sts[i], *cfgs[i], roots[i]).grammar_state;
+              const auto jf = gram.forced_tokens(gs, max_jf);
+              double pq = 1.0;
+              for (size_t c = 0; c < jf.size(); ++c) {
+                const int32_t ft = jf[c];
+                if (ft < 0 || ft >= eff_v) break;
+                const int32_t parent_idx = static_cast<int32_t>(c);
+                const int32_t node_idx = static_cast<int32_t>(c + 1);
+                pq *= 0.995;
+                out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+                out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+                DraftNode nd;
+                nd.token = ft;
+                nd.parent = parent_idx;
+                nd.depth = node_idx;
+                nd.id = node_idx;
+                nd.path_q = pq;
+                nd.kind = ProposalMode::Deterministic;
+                out[i].nodes.push_back(std::move(nd));
+                out[i].inclusion.push_back(node_idx);
+                if (E && E->eos >= 0 && ft == E->eos) break;
+              }
+            });
+          }
+        } else if (suffix_draft_active() && (!cfgs[i] || !cfgs[i]->grammar) && pols[i].max_nodes > 0 && per_req_win > 0) {
+          // v0.5.0 M1: Zero-VRAM Suffix Decoding 2.0 on --no-drafter (O(1) 256K SharedSuffixPool, T>=0 lossless).
+          sq.allow_cross_req_suffix = pols[i].allow_cross_req_suffix;
+          shared_suffix_pool_.sync_slot_history(rs[i], sq.generation, sq.hist, sq.allow_cross_req_suffix);
+          const int ctx_room = (E && E->cfg.max_context > 0) ? std::max<int>(0, E->cfg.max_context - 1 - sq.pos) : 15;
+          const int max_sfx = std::min({static_cast<int>(pols[i].max_nodes), ctx_room, per_req_win, 15});
+          if (max_sfx > 0) {
+            const bool is_greedy = (cfgs[i] == nullptr || cfgs[i]->greedy());
+            const int min_m = is_greedy ? 3 : 4;
+            const int32_t rt = roots[i];
+            const bool allow_cross = sq.allow_cross_req_suffix && env_suffix_cross_req();
+            const SuffixMatch sm = shared_suffix_pool_.query(
+                rs[i], sq.generation, sq.hist, &rt, 1, max_sfx, eff_v,
+                E ? E->eos : -1, min_m, allow_cross, /*adaptive_len=*/true,
+                /*my_shareable=*/sq.allow_cross_req_suffix);
+            double pq = 1.0;
+            for (int c = 0; c < sm.len; ++c) {
+              const int32_t st = sm.toks[static_cast<size_t>(c)];
+              if (st < 0 || st >= eff_v) break;
+              const int32_t parent_idx = static_cast<int32_t>(c);
+              const int32_t node_idx = static_cast<int32_t>(c + 1);
+              pq *= 0.90;
+              out[i].nodes[static_cast<size_t>(parent_idx)].children.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].order.push_back(node_idx);
+              out[i].nodes[static_cast<size_t>(parent_idx)].expanded = true;
+              DraftNode nd;
+              nd.token = st;
+              nd.parent = parent_idx;
+              nd.depth = node_idx;
+              nd.id = node_idx;
+              nd.path_q = pq;
+              nd.kind = ProposalMode::Deterministic;
+              out[i].nodes.push_back(std::move(nd));
+              out[i].inclusion.push_back(node_idx);
+              if (E && E->eos >= 0 && st == E->eos) break;
+            }
+          }
+        }
       }
       return out;
     }
@@ -1612,27 +2008,27 @@
       return !s || !*s || std::atoi(s) != 0;
     }();
     const char* s_bn = std::getenv("VX_MTP_BURST_NODES");
-    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -5;
+    const int env_burst_nodes = (s_bn && *s_bn) ? std::atoi(s_bn) : -7;
     const char* s_bpq = std::getenv("VX_MTP_BURST_PATH_Q");
     const double env_burst_pq = (s_bpq && *s_bpq) ? std::atof(s_bpq) : -1.0;
     const char* s_bqc = std::getenv("VX_MTP_BURST_QCONF");
     const double env_burst_qc = (s_bqc && *s_bqc) ? std::atof(s_bqc) : -1.0;
-    std::vector<TreePolicy> eff_pols = pols;
-    if (sc.l1_pw_auto) {
-      bool all_strict_greedy = (N > 0);
-      for (size_t i = 0; i < N; ++i) {
-        const bool is_greedy = (cfgs[i] == nullptr) || cfgs[i]->greedy();
-        const float rr = cfgs[i] ? cfgs[i]->relax_r : 0.f;
-        const bool prose_on = pols[i].prose_now && (!any_stage_tier || prose_v2_tier_on);
-        if (!is_greedy || rr > 0.f || prose_on) {
-          all_strict_greedy = false;
-          break;
-        }
+    const int max_cap_rows = buckets.empty()
+                                 ? std::min({Rm, Rw, E ? E->rows_cap : Rw})
+                                 : std::min({Rm, Rw, E ? E->rows_cap : Rw, buckets.back()});
+    static const std::shared_ptr<const DepthRule> offload_burst_rule = [] {
+      auto r = std::make_shared<DepthRule>(*DepthRule::default_16g());
+      if (r->win_ms.size() >= 8) {
+        // Keep R=4 base depths (1..3) identical; calibrate R=4->R=8 step + intra-R=8 rows (4..7)
+        // to S3 / PP-2 RAM offload bucket costs so burst_path_q (0.58) + burst_q_conf (0.75) govern extension.
+        r->win_ms[4] = 34.800;
+        r->win_ms[5] = 36.600;
+        r->win_ms[6] = 38.400;
+        r->win_ms[7] = 40.200;
       }
-      pw_strict_greedy_window = all_strict_greedy && pipeline && pipeline->n_stages() == 2 && pw_earlier_offload();
-    } else {
-      pw_strict_greedy_window = false;
-    }
+      return std::shared_ptr<const DepthRule>(std::move(r));
+    }();
+    std::vector<TreePolicy> eff_pols = pols;
     for (size_t i = 0; i < N; ++i) {
       auto& ep = eff_pols[i];
       if (any_stage_tier && !prose_v2_tier_on) ep.prose_now = false;
@@ -1661,30 +2057,39 @@
       static const int tpep_b16_nodes = [] { const char* s = std::getenv("VX_TPEP_BURST16_NODES"); return (s && *s) ? std::atoi(s) : 15; }();
       static const double tpep_b16_pq = [] { const char* s = std::getenv("VX_TPEP_BURST16_PQ"); return (s && *s) ? std::atof(s) : 0.65; }();
       static const float tpep_b16_qc = [] { const char* s = std::getenv("VX_TPEP_BURST16_QC"); return (s && *s) ? static_cast<float>(std::atof(s)) : 0.65f; }();
-      if (!batch_inv && tpep_b16_nodes > 7 && pipeline && pipeline->has_tp_ep() && !any_stage_tier &&
-          (pipe_all_vram || stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now &&
-          std::min(Rm, Rw) >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, tpep_b16_nodes);
+      if (!batch_inv && tpep_b16_nodes > 7 && !any_stage_tier &&
+          ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
+           (!pipeline && stage_fv >= 0.95)) &&
+          N == 1 && ep.chain() && !ep.prose_now &&
+          max_cap_rows >= 16 && ep.max_depth == 7 && ep.max_nodes == 7) {
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, tpep_b16_nodes);
         ep.burst_path_q = tpep_b16_pq;
         ep.burst_q_conf = tpep_b16_qc;
       }
-      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        const int32_t d = std::min<int32_t>(std::min(Rm, Rw) - 1, dyn_chain5);
+      if (!batch_inv && dyn_chain5 > 0 && !pw_overlap() && (stage_fv >= 0.95) && N == 1 && ep.chain() && !ep.prose_now && ep.row_scale <= 0.65 && max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
+        const int32_t d = std::min<int32_t>(max_cap_rows - 1, dyn_chain5);
         ep.max_depth = d;
         ep.max_nodes = d;
-      } else if (!batch_inv && env_burst_nodes != 0 && (env_burst_nodes > 0 || !pw_overlap()) &&
-                 N == 1 && ep.chain() && !ep.prose_now && !any_stage_tier &&
-                 stage_fv >= 0.58 && std::min(Rm, Rw) >= 6 && ep.max_depth == 3 && ep.max_nodes == 3) {
-        // Cost-Aware Dynamic Chain Expansion (R=4 -> R=8 Adaptive Burst Drafting):
-        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (and L1_PW treats 3-draft windows as full),
-        // and dynamically unlock R=8 burst up to 5 drafts only when cumulative confidence at depth 3 covers the bucket step cost.
-        ep.burst_max_nodes = std::min<int32_t>(std::min(Rm, Rw) - 1, std::abs(env_burst_nodes));
-        ep.burst_path_q = env_burst_pq > 0.0
-                              ? env_burst_pq
-                              : (pw_overlap() ? 0.78 : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv)));
-        ep.burst_q_conf = env_burst_qc > 0.0
-                              ? static_cast<float>(env_burst_qc)
-                              : (pw_overlap() ? 0.84f : 0.62f);
+      } else if (!batch_inv && env_burst_nodes != 0 &&
+                 N == 1 && ep.chain() && !any_stage_tier &&
+                 max_cap_rows >= 6 && ep.max_depth == 3 && ep.max_nodes == 3 &&
+                 (!ep.prose_now || stage_fv < 0.58 || pw_overlap())) {
+        // Cost-Aware Confidence-Gated Chain Expansion (chain3 -> chain7 in R=8 verify bucket):
+        // Keep base max_nodes=3 / max_depth=3 so low-confidence windows stay in R=4 (<= 3 drafts),
+        // and extend up to 7 drafts (clamped to max_cap_rows - 1) on S3 offload, PP-2 offload (l1_pw),
+        // and mid-VRAM regimes whenever cumulative MTP draft probability stays high (cum_p >= 0.58, step p >= 0.75).
+        const bool offload_regime = (stage_fv < 0.58) || pw_overlap();
+        ep.burst_max_nodes = std::min<int32_t>(max_cap_rows - 1, std::abs(env_burst_nodes));
+        if (offload_regime) {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (ep.prose_now ? 0.64 : 0.58);
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : (ep.prose_now ? 0.78f : 0.75f);
+        } else {
+          ep.burst_path_q = env_burst_pq > 0.0 ? env_burst_pq : (0.50 + 0.45 * std::max(0.0, 1.0 - stage_fv));
+          ep.burst_q_conf = env_burst_qc > 0.0 ? static_cast<float>(env_burst_qc) : 0.62f;
+        }
+        if (ep.burst_max_nodes > 3 && ep.depth_rule == DepthRule::default_16g()) {
+          ep.depth_rule = offload_burst_rule;
+        }
       }
       const double eff_code_qconf = (code_qconf >= 0.0)
                                         ? code_qconf
@@ -1714,7 +2119,9 @@
         const bool allow_conc34_spec = (env_conc_spec > 0) ||
                                        (env_conc_spec < 0 && !low_residency &&
                                         (pipe_all_vram || (!any_stage_tier && stage_fv >= conc_fv_min)));
-        const bool tpep_all_vram = pipeline && pipeline->has_tp_ep() && !any_stage_tier && (pipe_all_vram || stage_fv >= 0.95);
+        const bool tpep_all_vram = !any_stage_tier &&
+                                   ((pipeline && pipeline->has_tp_ep() && (pipe_all_vram || stage_fv >= 0.95)) ||
+                                    (!pipeline && stage_fv >= 0.999));
         if (!tpep_all_vram && (low_residency || n_active >= 3)) {
           if (low_residency) ep.row_scale *= static_cast<double>(n_active);
           const int32_t max_conc_spec = multi_spec_on ? 8 : 4;
@@ -1887,8 +2294,11 @@
       }
     }
     gmark(G_P0_COLLECT);
-    const bool d2_dmtp_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
-    const bool d2_dmtp_batch_on = mtp && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
+    const bool d2_runtime_ok = sc.allow_dflash2 && E &&
+                               (E->cfg.sel.mode == kern::Mode::Default || E->cfg.sel.lossless_preset) &&
+                               !E->cfg.sel.require_batch_invariance && !E->cfg.sel.verify;
+    const bool d2_dmtp_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && (N == 1) && (rs[0] == 0) && !(pw_mode() && N == 1);
+    const bool d2_dmtp_batch_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::is_dmtp(dflash2_sess) && !d2_dmtp_on &&
                                   (dflash2::dmtp_max_batch_slots(dflash2_sess) > 1) && !(pw_mode() && N == 1);
     d2_dmtp_bypass_next = false;
     const int cap_dmtp = [&]() -> int {
@@ -2068,7 +2478,7 @@
     std::vector<uint8_t> d2_tried(N, 0);
     std::vector<DraftTree> sfx_trees(N);
     std::vector<SuffixMatch> sfx_prev(N);
-    const bool d2_hybrid_on = mtp && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
+    const bool d2_hybrid_on = mtp && d2_runtime_ok && (dflash2_sess != nullptr) && dflash2::live_enabled() && !d2_dmtp_on && (N == 1) && !(pw_mode() && N == 1);
     const int d2_handoff_d = d2_hybrid_on ? dflash2::hybrid_handoff_depth() : 999;
     auto sfx_eligible = [&](size_t i) -> bool {
       return sfx_on && eff_pols[i].chain() && !host_q[i] && !dev_q[i] && !dev_det[i] && eff_pols[i].max_nodes > 0;
@@ -2146,7 +2556,10 @@
       const char* s = std::getenv("VX_DMTP_FORCE_T1");
       return s && *s && std::atoi(s) != 0;
     }();
-    if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && !host_q[0] && !dev_q[0] && !dev_det[0] &&
+    const bool dmtp_gram_ok = (cfgs[0] != nullptr && cfgs[0]->grammar != nullptr && sts[0] != nullptr &&
+                               pols[0].kind == ProposalMode::Deterministic);
+    if (d2_dmtp_on && !sfx_done[0] && eff_pols[0].chain() && (!host_q[0] || dmtp_gram_ok) && !dev_q[0] &&
+        (!dev_det[0] || dmtp_gram_ok) &&
         !rootq.empty() && rootq[0].ok && rootq[0].dmtp_hid_staged && cap_dmtp >= 2) {
       const DraftTree& bt = bs[0].tree();
       const int32_t eos_tok = E ? E->eos : -1;
@@ -2154,7 +2567,7 @@
       int32_t t1_tok = have_t1 ? bt.nodes[1].token : -1;
       float t1_p = have_t1 ? static_cast<float>(bt.nodes[1].path_q) : 0.0f;
       bool forced_t1 = false;
-      if (!have_t1 && dmtp_force_t1 && !rootq[0].tok.empty() && rootq[0].tok[0] >= 0) {
+      if (!have_t1 && !dmtp_gram_ok && dmtp_force_t1 && !rootq[0].tok.empty() && rootq[0].tok[0] >= 0) {
         t1_tok = rootq[0].tok[0];
         t1_p = rootq[0].p.empty() ? 0.5f : rootq[0].p[0];
         have_t1 = true;
@@ -2163,19 +2576,171 @@
       if (have_t1 && t1_tok != eos_tok) {
         const bool is_rel = (cfgs[0] != nullptr && cfgs[0]->relaxed());
         const float min_t1 = dflash2::dmtp_min_t1_p(dflash2_sess, is_rel);
-        if (t1_p < min_t1) {
+        if (!dmtp_gram_ok && t1_p < min_t1) {
           dflash2::note_dmtp_skip_low_t1(dflash2_sess);
         } else {
           std::vector<int32_t> ext_toks;
           std::vector<float> ext_q;
+          std::vector<dflash2::DmtpFreeSlotBranch> dmtp_branches;
+          std::vector<int32_t> dmtp_topi;
           double dms = 0.0;
+          const int max_ver_rows = std::min(Rm, Rw);
+          const int max_br = std::max(0, sc.max_save);
           if (dflash2::propose_dmtp_chain(dflash2_sess, rs[0], roots[0], rq(rs[0]).pos,
-                                          t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms)) {
+                                          t1_tok, t1_p, cap_dmtp, eos_tok, is_rel, ext_toks, ext_q, &dms,
+                                          dmtp_gram_ok ? nullptr : &dmtp_branches, max_ver_rows, max_br, &buckets,
+                                          dmtp_gram_ok ? &dmtp_topi : nullptr)) {
             draft_ms_sum += dms;
+            if (dmtp_gram_ok) {
+              static const bool gram_jump_on = [] {
+                const char* s = std::getenv("VX_GRAMMAR_JUMP");
+                return !s || !*s || std::atoi(s) != 0;
+              }();
+              const Grammar& gram = *cfgs[0]->grammar;
+              const int cap_ext = std::max(0, cap_dmtp - 1);
+              const int d2_pos = static_cast<int>(std::min<size_t>(
+                  static_cast<size_t>(cap_ext),
+                  std::max(ext_toks.size(), dmtp_topi.size() / 16)));
+              const int m_pos = gram_jump_on ? cap_ext : d2_pos;
+              std::vector<int32_t> gchain;
+              std::vector<float> gq;
+              gchain.reserve(static_cast<size_t>(m_pos));
+              gq.reserve(static_cast<size_t>(m_pos));
+              with_req_slot(rs[0], [&] {
+                uint64_t gs = advance(advance(*sts[0], *cfgs[0], roots[0]), *cfgs[0], t1_tok).grammar_state;
+                double running_pq = static_cast<double>(std::clamp(t1_p, 1e-6f, 1.0f));
+                for (int c = 0; c < m_pos; ) {
+                  if (c >= 6 && running_pq < 0.01) break;
+                  int32_t pick = -1;
+                  float pick_q = 0.99f;
+                  if (c < static_cast<int>(ext_toks.size())) {
+                    const int32_t cand = ext_toks[static_cast<size_t>(c)];
+                    if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                      pick = cand;
+                      pick_q = (c < static_cast<int>(ext_q.size()) && ext_q[static_cast<size_t>(c)] > 0.f)
+                                   ? ext_q[static_cast<size_t>(c)]
+                                   : 0.99f;
+                    }
+                  }
+                  if (pick < 0 && static_cast<size_t>(c + 1) * 16 <= dmtp_topi.size()) {
+                    const size_t base = static_cast<size_t>(c) * 16;
+                    for (size_t j = 0; j < 16; ++j) {
+                      const int32_t cand = dmtp_topi[base + j];
+                      if (cand >= 0 && cand < eff_v && gram.is_allowed(gs, cand)) {
+                        pick = cand;
+                        pick_q = 0.75f;
+                        break;
+                      }
+                    }
+                  }
+                  if (pick >= 0) {
+                    gchain.push_back(pick);
+                    gq.push_back(pick_q);
+                    running_pq *= static_cast<double>(std::clamp(pick_q, 1e-6f, 1.0f));
+                    ++c;
+                    if (eos_tok >= 0 && pick == eos_tok) break;
+                    gs = gram.advance(gs, pick);
+                    continue;
+                  }
+                  if (gram_jump_on) {
+                    const auto jf = gram.forced_tokens(gs, m_pos - c);
+                    if (jf.empty()) break;
+                    bool hit_eos = false;
+                    for (int32_t ft : jf) {
+                      if (ft < 0 || ft >= eff_v) { hit_eos = true; break; }
+                      gchain.push_back(ft);
+                      gq.push_back(0.995f);
+                      running_pq *= 0.995;
+                      ++c;
+                      if (eos_tok >= 0 && ft == eos_tok) { hit_eos = true; break; }
+                      gs = gram.advance(gs, ft);
+                    }
+                    if (hit_eos) break;
+                    continue;
+                  }
+                  const int32_t single = gram.unique_allowed_token(gs);
+                  if (single < 0 || single >= eff_v) break;
+                  gchain.push_back(single);
+                  gq.push_back(0.99f);
+                  running_pq *= 0.99;
+                  ++c;
+                  if (eos_tok >= 0 && single == eos_tok) break;
+                  gs = gram.advance(gs, single);
+                }
+              });
+              if (!gchain.empty()) {
+                const int g_keep = dflash2::select_grammar_cutoff(dflash2_sess, gq, true, t1_p, m_pos);
+                if (g_keep < static_cast<int>(gchain.size())) {
+                  gchain.resize(static_cast<size_t>(g_keep));
+                  gq.resize(static_cast<size_t>(g_keep));
+                }
+              }
+              ext_toks = std::move(gchain);
+              ext_q = std::move(gq);
+              dmtp_branches.clear();
+            }
             sfx_trees[0] = bt;
-            if (forced_t1) append_chain_suffix(sfx_trees[0], &t1_tok, 1);
+            if (forced_t1) {
+              append_chain_suffix(sfx_trees[0], &t1_tok, 1);
+            } else {
+              // Ensure any pending TreeBuilder leaf on bt (e.g. T1) is unpruned even when ext_toks is empty.
+              append_chain_suffix(sfx_trees[0], nullptr, 0);
+            }
             if (!ext_toks.empty())
               append_chain_suffix(sfx_trees[0], ext_toks.data(), static_cast<int>(ext_toks.size()));
+            // Attach Free-Slot Top-2 sibling branches (0.00 ms extra verify cost inside the already-chosen bucket).
+            if (!dmtp_branches.empty() && !ext_toks.empty()) {
+              std::vector<int32_t> chain_nodes;
+              chain_nodes.reserve(sfx_trees[0].nodes.size());
+              int32_t cur = 0;
+              chain_nodes.push_back(0);
+              while (true) {
+                int32_t nxt = -1;
+                for (int32_t c : sfx_trees[0].nodes[static_cast<size_t>(cur)].children) {
+                  if (c > 0 && static_cast<size_t>(c) < sfx_trees[0].nodes.size() &&
+                      !sfx_trees[0].nodes[static_cast<size_t>(c)].pruned) {
+                    nxt = c;
+                    break;
+                  }
+                }
+                if (nxt < 0) break;
+                chain_nodes.push_back(nxt);
+                cur = nxt;
+              }
+              for (const auto& br : dmtp_branches) {
+                if (static_cast<int>(sfx_trees[0].nodes.size()) >= max_ver_rows) break;
+                const size_t par_pos = static_cast<size_t>(1 + br.chain_ext_idx);
+                if (br.chain_ext_idx < 0 || par_pos >= chain_nodes.size()) continue;
+                if (br.token < 0 || br.token >= D.vocab) continue;
+                const int32_t par_idx = chain_nodes[par_pos];
+                bool dup = false;
+                for (int32_t c : sfx_trees[0].nodes[static_cast<size_t>(par_idx)].children) {
+                  if (c >= 0 && static_cast<size_t>(c) < sfx_trees[0].nodes.size() &&
+                      sfx_trees[0].nodes[static_cast<size_t>(c)].token == br.token) {
+                    dup = true;
+                    break;
+                  }
+                }
+                if (dup) continue;
+                const int32_t new_idx = static_cast<int32_t>(sfx_trees[0].nodes.size());
+                const int32_t par_depth = sfx_trees[0].nodes[static_cast<size_t>(par_idx)].depth;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].expanded = true;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].kind = ProposalMode::Deterministic;
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].children.push_back(new_idx);
+                sfx_trees[0].nodes[static_cast<size_t>(par_idx)].order.push_back(new_idx);
+                DraftNode nd;
+                nd.token = br.token;
+                nd.parent = par_idx;
+                nd.depth = par_depth + 1;
+                nd.id = new_idx;
+                nd.path_q = static_cast<double>(br.path_q);
+                nd.kind = ProposalMode::Deterministic;
+                nd.pruned = false;
+                nd.expanded = false;
+                sfx_trees[0].nodes.push_back(std::move(nd));
+                sfx_trees[0].inclusion.push_back(new_idx);
+              }
+            }
             sfx_done[0] = 1;
             if (ple_ahead_on()) {
               if (ple_seen[0] < sfx_trees[0].nodes.size()) ple_ahead_nodes(rq(rs[0]), sfx_trees[0], ple_seen[0]);
@@ -2242,7 +2807,18 @@
         br.root_pos = rq(rs[i]).pos;
         br.t1_token = t1_tok;
         br.t1_prob = t1_p;
-        br.cap = cap_i;
+        // Allow asymmetric joint knapsack reallocation across shared verify rows while keeping M_tot <= 8 (HALF_M MMA!)
+        if (N > 1) {
+          const int max_ver_tot = std::min(Rm, Rw);
+          const int asym_cap = std::max(cap_i, std::min({static_cast<int>(pols[i].max_nodes),
+                                                         static_cast<int>(pols[i].max_depth),
+                                                         max_ver_tot - 2 * static_cast<int>(N) + 1,
+                                                         (8 / static_cast<int>(N)) + 1,
+                                                         ctx_room}));
+          br.cap = asym_cap;
+        } else {
+          br.cap = cap_i;
+        }
         br.eos_token = eos_tok;
         br.is_relaxed = is_rel;
         breqs.push_back(br);
@@ -2256,13 +2832,58 @@
         std::vector<std::vector<float>> ext_q_all;
         std::vector<uint8_t> handled;
         double dms = 0.0;
-        if (dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms)) {
+        const int max_win_rows = std::min(Rm, Rw);
+        auto worst_mtp_rows = [&](size_t i) -> int {
+          if (sfx_done[i]) return static_cast<int>(sfx_trees[i].nodes.size());
+          if (bs[i].done()) return static_cast<int>(bs[i].tree().nodes.size());
+          const int ctx_room_i = (E && E->cfg.max_context > 0) ? std::max(0, E->cfg.max_context - 1 - rq(rs[i]).pos) : 7;
+          int lim_i = std::max<int>(eff_pols[i].max_nodes, eff_pols[i].burst_max_nodes);
+          if (sfx_eligible(i)) lim_i = std::max(lim_i, sfx_max_cap(i, true));
+          return 1 + std::max(0, std::min<int>({lim_i, ctx_room_i, max_win_rows - 1}));
+        };
+        int reserved_other = 0;
+        for (size_t i = 0; i < N; ++i) {
+          if (std::find(b_idx.begin(), b_idx.end(), i) == b_idx.end()) {
+            reserved_other += worst_mtp_rows(i);
+          }
+        }
+        const int batch_row_budget = max_win_rows - reserved_other;
+        if (batch_row_budget >= static_cast<int>(2 * breqs.size()) &&
+            dflash2::propose_dmtp_batch(dflash2_sess, breqs, ext_toks_all, ext_q_all, handled, &dms, batch_row_budget)) {
           draft_ms_sum += dms;
+          std::vector<int> breq_of(N, -1);
+          for (size_t k = 0; k < breqs.size(); ++k) breq_of[b_idx[k]] = static_cast<int>(k);
+          int total_est = 0;
+          for (size_t i = 0; i < N; ++i) {
+            const int k = breq_of[i];
+            if (k >= 0 && handled[static_cast<size_t>(k)]) {
+              const size_t ku = static_cast<size_t>(k);
+              total_est += static_cast<int>(bs[i].tree().nodes.size()) + (b_forced[ku] ? 1 : 0) +
+                           static_cast<int>(ext_toks_all[ku].size());
+            } else {
+              total_est += worst_mtp_rows(i);
+            }
+          }
+          while (total_est > max_win_rows) {
+            size_t best_k = breqs.size();
+            size_t best_len = 0;
+            for (size_t k = 0; k < breqs.size(); ++k) {
+              if (handled[k] && ext_toks_all[k].size() > best_len) {
+                best_len = ext_toks_all[k].size();
+                best_k = k;
+              }
+            }
+            if (best_k == breqs.size()) break;
+            ext_toks_all[best_k].pop_back();
+            if (ext_q_all[best_k].size() > ext_toks_all[best_k].size()) ext_q_all[best_k].pop_back();
+            --total_est;
+          }
           for (size_t k = 0; k < breqs.size(); ++k) {
             if (!handled[k]) continue;
             const size_t idx = b_idx[k];
             sfx_trees[idx] = bs[idx].tree();
             if (b_forced[k]) append_chain_suffix(sfx_trees[idx], &breqs[k].t1_token, 1);
+            else append_chain_suffix(sfx_trees[idx], nullptr, 0);
             if (!ext_toks_all[k].empty()) {
               append_chain_suffix(sfx_trees[idx], ext_toks_all[k].data(), static_cast<int>(ext_toks_all[k].size()));
             }
@@ -2902,20 +3523,6 @@
         if (E) E->record_lossy("relax");
       }
     }
-    if (sc.l1_pw_auto) {
-      bool all_strict_greedy = !items.empty();
-      for (const auto& item : items) {
-        const bool is_greedy = item.cfg ? item.cfg->greedy() : !item.want_logits;
-        const float eff_rr = item.relax_r >= 0.f ? item.relax_r : (item.cfg ? item.cfg->relax_r : 0.f);
-        if (!is_greedy || eff_rr > 0.f) {
-          all_strict_greedy = false;
-          break;
-        }
-      }
-      pw_strict_greedy_window = all_strict_greedy && pipeline && pipeline->n_stages() == 2 && pw_earlier_offload();
-    } else {
-      pw_strict_greedy_window = false;
-    }
     pw_suppress_window = pw_suppress_next;
     pw_suppress_next = false;
     for (const auto& vi : items)
@@ -3018,10 +3625,47 @@
       side_start_speculative(items[0].req, *items[0].tree);
     }
     if (!pipeline && dflash2_sess && dflash2_tap_buf) {
-      const bool is_multi = items.size() > 1;
-      dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      if (!dflash2_in_prefill && items.size() == 1 && n > 0 && n <= 16) {
+        const int base_req = items[0].req;
+        const int base_pos = rq(base_req).pos;
+        bool valid_single = true;
+        bool is_chain = true;
+        int32_t rtoks[16];
+        int rpos[16];
+        for (int j = 0; j < n; ++j) {
+          const auto& rw = rows[static_cast<size_t>(j)];
+          if (rw.req != base_req || rw.pos < base_pos) {
+            valid_single = false;
+            is_chain = false;
+            break;
+          }
+          if (rw.pos != base_pos + j || rw.parent != (j ? j - 1 : -1)) {
+            is_chain = false;
+          }
+          rtoks[j] = rw.token;
+          rpos[j] = rw.pos;
+        }
+        if (valid_single) {
+          int32_t mnt = -1;
+          float mnp = 0.0f;
+          if (is_chain && d2_mtp_next_req == base_req && d2_mtp_next_pos == base_pos + n) {
+            mnt = d2_mtp_next_tok;
+            mnp = d2_mtp_next_p;
+          }
+          dflash2::on_window_begin(dflash2_sess, base_req, dflash2_tap_buf, base_pos, n, rtoks, rpos,
+                                   mnt, mnp, d2_mtp_next_rel, is_chain);
+        } else {
+          dflash2::on_window_disarm(dflash2_sess, /*is_multi=*/false, /*skip_dmtp_multi=*/false);
+        }
+      } else {
+        const bool is_multi = !dflash2_in_prefill && items.size() > 1;
+        dflash2::on_window_disarm(dflash2_sess, is_multi, is_multi && d2_dmtp_bypass_next);
+      }
     }
     launch_main(R, n, &vo.ms);
+    if (dflash2_sess && !dflash2_in_prefill && vo.ms > 0.0) {
+      dflash2::observe_verify_ms(dflash2_sess, static_cast<int>(items.size()), R, vo.ms, n);
+    }
     const auto t_post = std::chrono::steady_clock::now();
     const auto after = read_stats(&sb);
     stats_after = after;
@@ -3094,10 +3738,99 @@
     }
     if (dev.empty()) return;
     if (l3_pairs() && l3_walk(items, dev, vo)) return;  // greedy relax without the full device-sampler build
+    // Bit-exact lazy greedy grammar walk: when every dev item is unpenalized greedy + grammar-only with a
+    // deterministic tree and every accepted + bonus node's unconstrained GPU argmax `h_out[row]` is already
+    // allowed by the grammar, no full-vocab mask, H2D transfer, deferred logit materialization, or ds_build is needed.
+    {
+      bool all_gg_elig = true;
+      for (size_t it : dev) {
+        const VerifyItem& vi = items[it];
+        if (!vi.cfg || !vi.st || !vi.tree) {
+          all_gg_elig = false;
+          break;
+        }
+        const SamplerConfig& c = *vi.cfg;
+        const bool has_pen = c.penalty_last_n != 0 &&
+                             (c.repeat_penalty != 1.f || c.presence_penalty != 0.f || c.frequency_penalty != 0.f);
+        if (!c.greedy() || c.relaxed() || !c.grammar || has_pen || c.dry_multiplier > 0.f || !c.logit_bias.empty() ||
+            static_cast<int>(vi.tree->nodes.size()) > ds_ncap) {
+          all_gg_elig = false;
+          break;
+        }
+        for (const auto& nv : vi.tree->nodes) {
+          if (nv.kind != ProposalMode::Deterministic) {
+            all_gg_elig = false;
+            break;
+          }
+        }
+        if (!all_gg_elig) break;
+      }
+      if (all_gg_elig) {
+        std::vector<WalkResult> fast_walks(dev.size());
+        bool all_fast_ok = true;
+        for (size_t di = 0; di < dev.size() && all_fast_ok; ++di) {
+          const size_t it = dev[di];
+          const VerifyItem& vi = items[it];
+          const DraftTree& t = *vi.tree;
+          const Grammar& gram = *vi.cfg->grammar;
+          with_req_slot(vi.req, [&] {
+            if (t.nodes.empty()) {
+              all_fast_ok = false;
+              return;
+            }
+            uint64_t gs = gram.advance(vi.st->grammar_state, t.nodes[0].token);
+            WalkResult wr{};
+            int32_t v = 0;
+            for (;;) {
+              const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
+                                  ? last_row_of[it][static_cast<size_t>(v)]
+                                  : -1;
+              if (row < 0 || h_pruned[row]) {
+                all_fast_ok = false;
+                return;
+              }
+              const int32_t am = vo.nodes[it][static_cast<size_t>(v)].argmax;
+              if (am < 0 || am >= D.vocab || !gram.is_allowed(gs, am)) {
+                all_fast_ok = false;
+                return;
+              }
+              int32_t acc = -1;
+              for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+                if (ch < 0 || static_cast<size_t>(ch) >= t.nodes.size()) continue;
+                const int ch_row = last_row_of[it][static_cast<size_t>(ch)];
+                if (!t.nodes[static_cast<size_t>(ch)].pruned && ch_row >= 0 && !h_pruned[ch_row] &&
+                    t.nodes[static_cast<size_t>(ch)].token == am) {
+                  acc = ch;
+                  break;
+                }
+              }
+              if (acc >= 0) {
+                wr.path.push_back(acc);
+                gs = gram.advance(gs, am);
+                v = acc;
+              } else {
+                wr.bonus = am;
+                wr.done = true;
+                wr.flags = 0;
+                break;
+              }
+            }
+            fast_walks[di] = std::move(wr);
+          });
+        }
+        if (all_fast_ok) {
+          for (size_t di = 0; di < dev.size(); ++di) {
+            vo.walk[dev[di]] = std::move(fast_walks[di]);
+          }
+          return;
+        }
+      }
+    }
     std::vector<ds::Params> params;
     std::vector<ds::BuildJob> jobs;
     std::vector<uint32_t> hm;
-    std::vector<int32_t> hpt(static_cast<size_t>(Rm) * kDsPen), hpc(static_cast<size_t>(Rm) * kDsPen);
+    std::vector<DsMaskCacheEntry> hm_dedup;
+    std::vector<int32_t> hpt, hpc;
     std::vector<ds::WNode> nodes;
     std::vector<int32_t> cand;
     std::vector<ds::WalkJob> wj;
@@ -3147,7 +3880,7 @@
           nodes.push_back(w);
           if (!w.pruned) {
             ds::BuildJob b{};
-            ds_row_in(c, sts[v], row, hm, hpt, hpc, b);
+            ds_row_in(c, sts[v], row, hm, hpt, hpc, b, &hm_dedup);
             b.row = row;
             b.param = static_cast<int32_t>(di);
             b.drafter = 0;
@@ -3162,8 +3895,10 @@
     if (!jobs.empty()) {
       VX_CK(cudaMemcpyAsync(ds_jobs, jobs.data(), sizeof(ds::BuildJob) * jobs.size(), cudaMemcpyHostToDevice, st));
     }
-    VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
-    VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    if (!hpt.empty()) {
+      VX_CK(cudaMemcpyAsync(ds_pt, hpt.data(), sizeof(int32_t) * hpt.size(), cudaMemcpyHostToDevice, st));
+      VX_CK(cudaMemcpyAsync(ds_pc, hpc.data(), sizeof(int32_t) * hpc.size(), cudaMemcpyHostToDevice, st));
+    }
     if (!hm.empty()) VX_CK(cudaMemcpyAsync(ds_masks, hm.data(), sizeof(uint32_t) * hm.size(), cudaMemcpyHostToDevice, st));
     VX_CK(cudaMemcpyAsync(ds_nodes, nodes.data(), sizeof(ds::WNode) * nodes.size(), cudaMemcpyHostToDevice, st));
     if (!cand.empty()) VX_CK(cudaMemcpyAsync(ds_cand, cand.data(), sizeof(int32_t) * cand.size(), cudaMemcpyHostToDevice, st));
@@ -3171,8 +3906,27 @@
     ensure_main_logits();
     VX_CK(cudaEventRecord(ev2, st));
     if (!jobs.empty()) {
-      ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
-                                                                              ds_te, ds::kMaxList);
+      bool sliced_ok = false;
+      if (E && E->cfg.sel.mode == kern::Mode::Default && !E->cfg.sel.require_batch_invariance &&
+          E->cfg.card.cc_major >= 8) {
+        bool any_elig = false;
+        for (const auto& jb : jobs) {
+          const auto& pp = params[static_cast<size_t>(jb.param)];
+          if (jb.mask < 0 && jb.pen_n == 0 && pp.temperature > 0.f &&
+              pp.top_k >= 0 && pp.top_k <= ds::kSlicedTopKMaxK) {
+            any_elig = true;
+            break;
+          }
+        }
+        sliced_ok = ds::try_launch_sliced_ds_build(
+            ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc,
+            ds_tdist, ds_tids, ds_te, ds::kMaxList,
+            static_cast<int>(jobs.size()), any_elig, st);
+      }
+      if (!sliced_ok) {
+        ds::ds_build<<<static_cast<int>(jobs.size()), ds::kBuildBlock, 0, st>>>(ds_jobs, ds_params, logits, D.vocab, ds_masks, ds_pt, ds_pc, ds_tdist, ds_tids,
+                                                                                ds_te, ds::kMaxList);
+      }
       VX_CK(cudaGetLastError());
     }
     ds::ds_walk<<<static_cast<int>(wj.size()), ds::kBlock, 0, st>>>(
@@ -3289,6 +4043,20 @@
     if (topo_ok && E) E->record_lossy("l1-relax-wave (opt-in)");
     return topo_ok;
   }
+  static float env_relax_max_pmax() {
+    static const float v = [] {
+      const char* s = std::getenv("VX_RELAX_MAX_PMAX");
+      return (s && *s) ? static_cast<float>(std::atof(s)) : 0.0f;
+    }();
+    return v;
+  }
+  static double env_relax_min_qdraft() {
+    static const double v = [] {
+      const char* s = std::getenv("VX_RELAX_MIN_QDRAFT");
+      return (s && *s) ? std::atof(s) : 0.0;
+    }();
+    return v;
+  }
   void l3_prebuild_tests(const std::vector<VerifyItem>& items, int R_bucket) {
     l3_graph_ready = false;
     if (l3_htests) l3_htests->n = 0;
@@ -3303,8 +4071,10 @@
     }
     if (dev.empty() || dev.size() > static_cast<size_t>(std::max(sc.max_req, 1))) return;
     const bool mtp3_ru = resolve_mtp3_runner_up();
+    const float r_max_pmax = env_relax_max_pmax();
     l3_pre_pair_of.assign(dev.size(), {});
     l3_htests->vocab = D.vocab;
+    l3_htests->want_pmax = ((l3_mode() != 3) && (r_max_pmax > 0.0f && r_max_pmax < 1.0f)) ? 1 : 0;
     int32_t n_tests = 0;
     for (size_t di = 0; di < dev.size(); ++di) {
       const size_t it = dev[di];
@@ -3338,10 +4108,151 @@
     if (!l3_dout) return false;
     for (size_t it : dev)
       if (!l3_eligible(*items[it].cfg)) return false;
+    const float relax_max_pmax = env_relax_max_pmax();
+    const double relax_min_qdraft = env_relax_min_qdraft();
+    const bool relax_cert_guard = (l3_mode() != 3) && (relax_max_pmax > 0.0f && relax_max_pmax < 1.0f);
+    const bool relax_q_guard = (l3_mode() != 3) && (relax_min_qdraft > 0.0);
     const auto t0 = std::chrono::steady_clock::now();
     const bool use_graph = l3_graph_ready && l3_pre_pair_of.size() == dev.size();
+    const bool relax_g_fast = resolve_l1_relax_g();
+    const bool active_wave_fast = relax_g_fast && l3_mode() != 3 && dev.size() == 1 &&
+                                  pw_x >= 0 && pw_y >= 0 && items[dev[0]].req == pw_win[pw_x].req;
+    if (!use_graph && l3_mode() != 3 && !active_wave_fast) {
+      const bool mtp3_ru_fast = resolve_mtp3_runner_up();
+      const int32_t special_start = special_token_floor;
+      const auto live_fast = [&](size_t it, int32_t c) {
+        if (c < 0 || static_cast<size_t>(c) >= last_row_of[it].size()) return false;
+        const int row = last_row_of[it][static_cast<size_t>(c)];
+        return !items[it].tree->nodes[static_cast<size_t>(c)].pruned && row >= 0 && !h_pruned[row];
+      };
+      bool fits_per_node = true;
+      for (size_t di = 0; di < dev.size() && fits_per_node; ++di) {
+        const size_t it = dev[di];
+        const VerifyItem& vi = items[it];
+        const double r_di = static_cast<double>(vi.relax_r >= 0.f ? vi.relax_r : vi.cfg->relax_r);
+        if (!(r_di > 0.0)) continue;
+        (void)resolve_l1_relax_wave(false);
+        const DraftTree& t = *vi.tree;
+        for (size_t vn = 0; vn < t.nodes.size(); ++vn) {
+          if (static_cast<int>(t.nodes[vn].order.size()) > l3::kMaxTests) {
+            int live_cnt = 0;
+            for (int32_t ch : t.nodes[vn].order) {
+              if (live_fast(it, ch) && t.nodes[static_cast<size_t>(ch)].token < special_start) ++live_cnt;
+            }
+            if (live_cnt > l3::kMaxTests) {
+              fits_per_node = false;
+              break;
+            }
+          }
+        }
+      }
+      if (fits_per_node) {
+        int32_t tot_pairs = 0;
+        unsigned long long tot_ranked = 0;
+        for (size_t di = 0; di < dev.size(); ++di) {
+          const size_t it = dev[di];
+          const VerifyItem& vi = items[it];
+          const DraftTree& t = *vi.tree;
+          const double r_di = static_cast<double>(vi.relax_r >= 0.f ? vi.relax_r : vi.cfg->relax_r);
+          const double node_scale = mtp3_ru_fast ? 0.65 : 1.0;
+          const double r_min = node_scale * r_di;
+          const double lnr_lo = (r_di > 0.0) ? (std::log(r_min) - 1e-9) : 0.0;
+          WalkResult& w = vo.walk[it];
+          w = WalkResult{};
+          bool masked_all = false;
+          int32_t v = 0;
+          for (;;) {
+            const int row = (v >= 0 && static_cast<size_t>(v) < last_row_of[it].size())
+                                ? last_row_of[it][static_cast<size_t>(v)]
+                                : -1;
+            if (row < 0) fail("spec: L3 walk reached node {} of request {} without a window row", v, vi.req);
+            const int32_t am = h_out[row];
+            if (am < 0 || am >= D.vocab) {
+              w.done = false;
+              w.flags = exec::kVerifyGrammarEnd;
+              masked_all = true;
+              break;
+            }
+            int32_t acc = -1;
+            for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+              if (live_fast(it, ch) && t.nodes[static_cast<size_t>(ch)].token == am) { acc = ch; break; }
+            }
+            if (acc < 0 && r_di > 0.0 && am < special_start && !t.nodes[static_cast<size_t>(v)].order.empty()) {
+              l3::Tests step_a{};
+              step_a.vocab = D.vocab;
+              step_a.want_pmax = relax_cert_guard ? 1 : 0;
+              int32_t step_ch[l3::kMaxTests];
+              for (int32_t ch : t.nodes[static_cast<size_t>(v)].order) {
+                if (!live_fast(it, ch)) continue;
+                const int32_t ch_tok = t.nodes[static_cast<size_t>(ch)].token;
+                if (ch_tok >= special_start) continue;
+                bool dup = false;
+                for (int d_i = 0; d_i < step_a.n; ++d_i) {
+                  if (step_ch[d_i] == ch) { dup = true; break; }
+                }
+                if (dup) continue;
+                step_ch[step_a.n] = ch;
+                step_a.t[step_a.n++] = l3::Test{row, ch_tok, am, 0, lnr_lo};
+              }
+              if (step_a.n > 0) {
+                if (main_logits_deferred) {
+                  run_tp_relax_tests(step_a);
+                } else {
+                  l3::relax_tests_kernel<<<step_a.n, l3::kBlock, 0, st>>>(logits, step_a, l3_dout);
+                  VX_CK(cudaGetLastError());
+                  VX_CK(cudaStreamSynchronize(st));
+                }
+                tot_pairs += step_a.n;
+                for (int k = 0; k < step_a.n; ++k) {
+                  if (l3_hout[k].above >= 0) ++tot_ranked;
+                }
+                for (int k = 0; k < step_a.n; ++k) {
+                  const l3::Out& o = l3_hout[k];
+                  if (!std::isfinite(o.zm)) fail("spec: L3 row {} has a non-finite argmax logit", row);
+                  if (!std::isfinite(o.zt)) continue;
+                  const double rel = std::exp(static_cast<double>(o.zt) - static_cast<double>(o.zm));
+                  if (!(rel >= r_min)) continue;
+                  if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+                  if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+                  if (relax_q_guard) {
+                    const int32_t ch_k = step_ch[k];
+                    const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+                    const double pq_c = t.nodes[static_cast<size_t>(ch_k)].path_q;
+                    const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+                    if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+                  }
+                  if ((rel >= r_di && o.above < 20) || (mtp3_ru_fast && o.above == 1 && rel >= r_min)) {
+                    acc = step_ch[k];
+                    ++w.relaxed;
+                    break;
+                  }
+                }
+              }
+            }
+            if (acc < 0) {
+              w.bonus = am;
+              break;
+            }
+            w.path.push_back(acc);
+            v = acc;
+          }
+          if (!masked_all) w.done = true;
+          l3_stats().relaxed += static_cast<unsigned long long>(w.relaxed);
+        }
+        {
+          L3Stats& s = l3_stats();
+          ++s.walks;
+          s.pairs += static_cast<unsigned long long>(tot_pairs);
+          s.ranked += tot_ranked;
+        }
+        vo.d2h_bytes += sizeof(l3::Out) * static_cast<size_t>(tot_pairs);
+        vo.sampler_gpu_ms = (tot_pairs > 0) ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() : 0.0;
+        return true;
+      }
+    }
     l3::Tests a{};
     a.vocab = D.vocab;
+    a.want_pmax = relax_cert_guard ? 1 : 0;
     std::vector<std::vector<int32_t>> pair_of(dev.size());  // [device item][child node] -> pair index, -1 = none
     std::vector<double> R(dev.size());
     const bool relax_g = resolve_l1_relax_g();
@@ -3445,6 +4356,13 @@
             const double r_min = (relax_wave2 ? std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) : (mtp3_ru_walk ? 0.65 : 1.0)) * R[di];
             if (!(rel >= r_min)) continue;
             if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
+            if (relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax) continue;
+            if (relax_q_guard) {
+              const double pq_v = t.nodes[static_cast<size_t>(v)].path_q;
+              const double pq_c = t.nodes[static_cast<size_t>(ch)].path_q;
+              const double q_draft = (pq_v > 1e-12 && pq_c > 0.0) ? (pq_c / pq_v) : 1.0;
+              if (q_draft < relax_min_qdraft && rel < 0.65) continue;
+            }
             if ((rel >= R[di] && o.above < 20) ||
                 (mtp3_ru_walk && o.above == 1 && rel >= r_min) ||
                 (relax_wave2 && o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
@@ -3462,9 +4380,11 @@
               const double r_min = std::min(rg_scale2, mtp3_ru_walk ? 0.65 : 1.0) * R[di];
               if (rel >= r_min) {
                 if (o.above < 0) fail("spec: L3 rank not counted for a pair that passes exp(z - zmax) >= R (row {})", row);
-                if ((rel >= R[di] && o.above < 20) ||
-                    (o.above == 1 && rel >= rg_scale2 * R[di]) ||
-                    (o.above <= rg_rank2 && rel >= rg_scale2 * R[di])) {
+                const bool cert_blocked = relax_cert_guard && o.pmax > 0.0f && o.pmax >= relax_max_pmax;
+                if (!cert_blocked &&
+                    ((rel >= R[di] && o.above < 20) ||
+                     (o.above == 1 && rel >= rg_scale2 * R[di]) ||
+                     (o.above <= rg_rank2 && rel >= rg_scale2 * R[di]))) {
                   w.bonus = pw_win[pw_y].g;
                   ++w.relaxed;
                   break;
@@ -3686,20 +4606,53 @@
         side_d2h_guard.active = true;
       }
       if (dflash2_sess && dflash2_tap_buf) {
-        for (size_t it = 0; it < accepted.size(); ++it) {
-          const auto& ai = accepted[it];
-          if (ai.rows.empty()) continue;
-          const int base_p = rq(items[it].req).pos;
-          std::vector<int> dpos(ai.rows.size());
-          std::vector<int32_t> dtoks(ai.rows.size());
-          for (size_t j = 0; j < ai.rows.size(); ++j) {
-            dpos[j] = base_p + static_cast<int>(j);
-            dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+        if (accepted.size() >= 2) {
+          std::vector<std::vector<int>> dpos_all(accepted.size());
+          std::vector<std::vector<int32_t>> dtoks_all(accepted.size());
+          std::vector<dflash2::CommitItem> citems;
+          citems.reserve(accepted.size());
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            auto& dpos = dpos_all[it];
+            auto& dtoks = dtoks_all[it];
+            dpos.resize(ai.rows.size());
+            dtoks.resize(ai.rows.size());
+            for (size_t j = 0; j < ai.rows.size(); ++j) {
+              dpos[j] = base_p + static_cast<int>(j);
+              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+            }
+            citems.push_back({items[it].req, ai.rows.data(), dpos.data(), dtoks.data(),
+                              static_cast<int>(ai.rows.size())});
           }
-          dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
-                             dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
-          if (it < finals.size())
-            dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          if (!citems.empty()) {
+            dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, citems.data(),
+                                     static_cast<int>(citems.size()), /*is_prefill=*/false, st);
+          }
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            if (it < finals.size())
+              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          }
+        } else {
+          for (size_t it = 0; it < accepted.size(); ++it) {
+            const auto& ai = accepted[it];
+            if (ai.rows.empty()) continue;
+            const int base_p = rq(items[it].req).pos;
+            std::vector<int> dpos(ai.rows.size());
+            std::vector<int32_t> dtoks(ai.rows.size());
+            for (size_t j = 0; j < ai.rows.size(); ++j) {
+              dpos[j] = base_p + static_cast<int>(j);
+              dtoks[j] = attached_rows[static_cast<size_t>(ai.rows[j])].token;
+            }
+            dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, ai.rows.data(),
+                               dpos.data(), dtoks.data(), static_cast<int>(ai.rows.size()), /*is_prefill=*/false, st);
+            if (it < finals.size())
+              dflash2::on_bonus_token(dflash2_sess, items[it].req, base_p + static_cast<int>(ai.rows.size()), finals[it]);
+          }
         }
       }
       if (side_hit) {
@@ -3709,7 +4662,7 @@
         sq.side_ready_pos = sq.pos + static_cast<int>(accepted[0].rows.size());
         sq.side_ready_tree = std::move(side_matched);
       }
-      commit_pipeline(accepted, true, side_hit);
+      commit_pipeline(accepted, true, side_hit, sc.commit_sync || !more);
       if (side_d2h_guard.active) {
         side_d2h_guard.active = false;
         side_wait_d2h();
@@ -3731,7 +4684,7 @@
       s3_async_after_live = true;
       s3_pre_started = true;
     }
-    const bool fuse_commit = vx_commit_fuse_on() && !gdn_state_fp16;
+    const bool fuse_commit = vx_commit_fuse_on();
     int off = 0;
     for (size_t it = 0; it < items.size(); ++it) {
       const auto& path = paths[it];
@@ -3759,7 +4712,8 @@
       const unsigned gx = static_cast<unsigned>(( std::max(D.conv_dim, D.HCH) + 255 ) / 256);
       const unsigned gy = static_cast<unsigned>(n_gdn + 1 + (mtp ? (Rm + 1) : 0));
       sd::commit_conv_ple_pend_kernel<<<dim3(gx, gy, nq), 256, 0, st>>>(
-          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride());
+          nq, d_creq, d_cent, E->d_slots, E->P, D, scr, mtp ? d_pend : nullptr, hyper, pend_stride(),
+          gdn_state_fp16 ? scr_gx_f16 : nullptr);
       ck();
     } else {
       if (gdn_state_fp16) {
@@ -3773,6 +4727,19 @@
       ck();
     }
     // MTP: the window's root and accepted rows become true steps (their next tokens are now known)
+    const bool batch_d2_commit = (dflash2_sess && dflash2_tap_buf && items.size() >= 2);
+    std::vector<std::vector<int>> batch_drows;
+    std::vector<std::vector<int>> batch_dpos;
+    std::vector<std::vector<int32_t>> batch_dtoks;
+    std::vector<dflash2::CommitItem> batch_citems;
+    std::vector<std::pair<int, int>> batch_bonus;
+    if (batch_d2_commit) {
+      batch_drows.resize(items.size());
+      batch_dpos.resize(items.size());
+      batch_dtoks.resize(items.size());
+      batch_citems.reserve(items.size());
+      batch_bonus.reserve(items.size());
+    }
     for (size_t it = 0; it < items.size(); ++it) {
       SReq& q = rq(items[it].req);
       const auto& path = paths[it];
@@ -3793,19 +4760,45 @@
         }
       }
       if (dflash2_sess && dflash2_tap_buf && !toks.empty()) {
-        std::vector<int> drows(toks.size()), dpos(toks.size());
-        for (size_t k = 0; k < toks.size(); ++k) {
-          const int node = k == 0 ? 0 : path[k - 1];
-          drows[k] = last_row_of[it][static_cast<size_t>(node)];
-          dpos[k] = q.pos + static_cast<int>(k);
+        if (batch_d2_commit) {
+          auto& drows = batch_drows[it];
+          auto& dpos = batch_dpos[it];
+          auto& dtoks = batch_dtoks[it];
+          drows.resize(toks.size());
+          dpos.resize(toks.size());
+          dtoks = toks;
+          for (size_t k = 0; k < toks.size(); ++k) {
+            const int node = k == 0 ? 0 : path[k - 1];
+            drows[k] = last_row_of[it][static_cast<size_t>(node)];
+            dpos[k] = q.pos + static_cast<int>(k);
+          }
+          batch_citems.push_back({items[it].req, drows.data(), dpos.data(), dtoks.data(),
+                                  static_cast<int>(toks.size())});
+          if (it < finals.size())
+            batch_bonus.push_back({static_cast<int>(it), q.pos + static_cast<int>(toks.size())});
+        } else {
+          std::vector<int> drows(toks.size()), dpos(toks.size());
+          for (size_t k = 0; k < toks.size(); ++k) {
+            const int node = k == 0 ? 0 : path[k - 1];
+            drows[k] = last_row_of[it][static_cast<size_t>(node)];
+            dpos[k] = q.pos + static_cast<int>(k);
+          }
+          dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, drows.data(),
+                             dpos.data(), toks.data(), static_cast<int>(toks.size()), /*is_prefill=*/false, st);
+          if (it < finals.size())
+            dflash2::on_bonus_token(dflash2_sess, items[it].req, q.pos + static_cast<int>(toks.size()), finals[it]);
         }
-        dflash2::on_commit(dflash2_sess, items[it].req, dflash2_tap_buf, drows.data(),
-                           dpos.data(), toks.data(), static_cast<int>(toks.size()), /*is_prefill=*/false, st);
-        if (it < finals.size())
-          dflash2::on_bonus_token(dflash2_sess, items[it].req, q.pos + static_cast<int>(toks.size()), finals[it]);
       }
       for (int32_t tk : toks) q.hist.push_back(tk);
       q.pos += static_cast<int>(toks.size());  // n_ctx published last
+    }
+    if (batch_d2_commit && !batch_citems.empty()) {
+      dflash2::on_commit_batch(dflash2_sess, dflash2_tap_buf, batch_citems.data(),
+                               static_cast<int>(batch_citems.size()), /*is_prefill=*/false, st);
+      for (const auto& bp : batch_bonus) {
+        dflash2::on_bonus_token(dflash2_sess, items[static_cast<size_t>(bp.first)].req, bp.second,
+                                finals[static_cast<size_t>(bp.first)]);
+      }
     }
     if (ple_ahead_on())  // the next window's root rows (its token is the final one) while the commit kernels run
       for (size_t it = 0; it < items.size(); ++it) {
@@ -3857,7 +4850,7 @@
     if (!more) gts.live = false;
   }
 
-  std::vector<float> step_certain(int req, int32_t token) {
+  std::vector<float> step_certain(int req, int32_t token, std::vector<float>* out_hidden = nullptr) {
     if (pipeline && pw_overlap()) pw_require_idle();
     SReq& q = rq(req);
     if (token < 0 || token >= D.vocab) fail_request(req, "spec: step_certain token {} outside vocabulary ({})", token, D.vocab);
@@ -3880,6 +4873,10 @@
     ensure_main_logits();
     std::vector<float> z(static_cast<size_t>(D.vocab));
     VX_CK(cudaMemcpyAsync(z.data(), logits, sizeof(float) * D.vocab, cudaMemcpyDeviceToHost, st));
+    if (out_hidden) {
+      out_hidden->resize(static_cast<size_t>(D.H));
+      VX_CK(cudaMemcpyAsync(out_hidden->data(), mixed, sizeof(float) * D.H, cudaMemcpyDeviceToHost, st));
+    }
     VX_CK(cudaStreamSynchronize(st));
     if (dflash2_sess) {
       if (dflash2_tap_buf) {
@@ -3918,7 +4915,7 @@
   void append(std::vector<uint8_t>& out, const T* dev, size_t n) const {
     const size_t at = out.size();
     out.resize(at + n * sizeof(T));
-    VX_CK(cudaMemcpy(out.data() + at, dev, n * sizeof(T), cudaMemcpyDeviceToHost));
+    VX_CK(cudaMemcpy(out.data() + at, dev, n * sizeof(T), cudaMemcpyDefault));
   }
   // ---- request-slot snapshots (SpecEngine::save_slot / load_slot) ----------------------------------------------------
   // One slot's device state in a fixed order. Build a read-only copy plan first, before a restore can write. S1 pools (GDN state,
@@ -3934,19 +4931,29 @@
       VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;    // K or V elements per page
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;  // pooled floats per page
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
       for (int ql = 0; ql < nq; ++ql)
         for (int pg = 0; pg < (n + D.page - 1) / D.page; ++pg) {
-          const int64_t base = static_cast<int64_t>(ql) * p.n_pages_total +
-                               static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
-          io(static_cast<uint8_t*>(p.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-          io(static_cast<uint8_t*>(p.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-          if (p.kv_mode == KvMode::Int8) {
-            io(p.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-            io(p.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql) * D.max_pages + pg])));
+          const bool rm = p.is_ram_page(pid);
+          const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+          const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+          const int64_t kv_base = static_cast<int64_t>(ql) * t_np + t_pid;
+          const int64_t pool_base = static_cast<int64_t>(ql) * p.n_pages_total + static_cast<int64_t>(pid);
+          const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, static_cast<uint64_t>(kv_base) * pe, pe);
+          io(p.k_tier_as<uint8_t>(rm) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+          io(p.v_tier_as<uint8_t>(rm) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+          if (sl.k_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.k_scale_tier(rm)) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
           }
-          io(p.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
+          if (sl.v_scale_bytes > 0) {
+            io(reinterpret_cast<uint8_t*>(p.v_scale_tier(rm)) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+          }
+          if (uint32_t* qp = p.k_qjl_tier(rm)) {
+            const uint64_t qoff = kv_qjl_span_bytes(p.kv_mode, static_cast<uint64_t>(kv_base) * pe);
+            const uint64_t qlen = kv_qjl_span_bytes(p.kv_mode, pe);
+            io(reinterpret_cast<uint8_t*>(qp) + qoff, static_cast<size_t>(qlen));
+          }
+          io(p.pooled + pool_base * static_cast<int64_t>(pp), pp * sizeof(float));
         }
     };
     const Pools& P = E->P;
@@ -3976,10 +4983,9 @@
       if (!nq || n <= 0) return 0;
       const size_t pe = static_cast<size_t>(D.page) * pd.kv_heads * pd.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      size_t per_pg = pe * kb + pe * vb + pp * sizeof(float);
-      if (p.kv_mode == KvMode::Int8) per_pg += 2 * (pe / kern::kKvQ8Group) * sizeof(__half);
+      const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, 0, pe);
+      const size_t qlen = p.k_qjl ? static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, pe)) : 0u;
+      const size_t per_pg = static_cast<size_t>(sl.k_bytes + sl.v_bytes + sl.k_scale_bytes + sl.v_scale_bytes) + qlen + pp * sizeof(float);
       const size_t npg = static_cast<size_t>((n + D.page - 1) / D.page);
       return static_cast<size_t>(nq) * npg * per_pg;
     };
@@ -4005,15 +5011,21 @@
       const Dims& md = m_tp_active ? D : D_full;
       const size_t pe = static_cast<size_t>(D.page) * md.kv_heads * md.hd;
       const size_t pp = static_cast<size_t>(D.page / D.ix_ratio) * D.ix_dim;
-      const size_t kb = static_cast<size_t>(kv_k_bytes(mp.kv_mode));
-      const size_t vb = static_cast<size_t>(kv_v_bytes(mp.kv_mode));
       for (int pg = 0; pg < (n_mtp + D.page - 1) / D.page; ++pg) {
         const int64_t base = static_cast<int64_t>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(pg)])));
-        io(static_cast<uint8_t*>(mp.k) + static_cast<size_t>(base) * pe * kb, pe * kb);
-        io(static_cast<uint8_t*>(mp.v) + static_cast<size_t>(base) * pe * vb, pe * vb);
-        if (mp.kv_mode == KvMode::Int8) {
-          io(mp.k_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
-          io(mp.v_scale + base * static_cast<int64_t>(pe / kern::kKvQ8Group), pe / kern::kKvQ8Group * sizeof(__half));
+        const KvSliceBytes sl = kv_slice_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe, pe);
+        io(static_cast<uint8_t*>(mp.k) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        io(static_cast<uint8_t*>(mp.v) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.k_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.k_scale) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          io(reinterpret_cast<uint8_t*>(mp.v_scale) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (mp.k_qjl) {
+          const uint64_t qoff = kv_qjl_span_bytes(mp.kv_mode, static_cast<uint64_t>(base) * pe);
+          const uint64_t qlen = kv_qjl_span_bytes(mp.kv_mode, pe);
+          io(reinterpret_cast<uint8_t*>(mp.k_qjl) + qoff, static_cast<size_t>(qlen));
         }
         io(mp.pooled + base * static_cast<int64_t>(pp), pp * sizeof(float));
       }
@@ -4028,6 +5040,7 @@
     const SReq& q = reqs.at(static_cast<size_t>(slot));
     SpecEngine::SlotSnapshot s;
     s.position = q.pos;
+    s.mrope_delta = E->slot_rope_delta_of(q.base_req);
     s.history = q.hist;
     s.n_mtp = mtp ? q.n_mtp : 0;
     if (mtp)
@@ -4036,7 +5049,7 @@
     s.bytes.resize(detail::slot_region_bytes(regions));
     size_t at = 0;
     for (const auto& region : regions) {
-      VX_CK(cudaMemcpy(s.bytes.data() + at, region.data, region.bytes, cudaMemcpyDeviceToHost));
+      VX_CK(cudaMemcpy(s.bytes.data() + at, region.data, region.bytes, cudaMemcpyDefault));
       at += region.bytes;
     }
     return s;
@@ -4068,7 +5081,7 @@
     drop_pass0();
     size_t at = 0;
     for (const auto& region : regions) {
-      VX_CK(cudaMemcpy(region.data, s.bytes.data() + at, region.bytes, cudaMemcpyHostToDevice));
+      VX_CK(cudaMemcpy(region.data, s.bytes.data() + at, region.bytes, cudaMemcpyDefault));
       at += region.bytes;
     }
     q = std::move(restored);
@@ -4076,6 +5089,8 @@
     r.last_eos = last_eos;
     q.pos = s.position;  // publish both positions after device state and host histories
     r.pos = s.position;
+    E->set_slot_rope_delta(q.base_req, s.mrope_delta);
+    if (mtp) set_mtp_rope_delta(slot, s.mrope_delta);
     if (dflash2_sess) {
       if (s.position == 0) dflash2::reset_req(dflash2_sess, slot);
       else dflash2::invalidate_req(dflash2_sess, slot);
@@ -4121,7 +5136,7 @@
     for (auto* stage : controller_stages) {
       stage->rq(slot);
       SpecEngine::SlotSnapshot local;
-      local.position = snapshot.position; local.history = snapshot.history;
+      local.position = snapshot.position; local.mrope_delta = snapshot.mrope_delta; local.history = snapshot.history;
       if (stage == this || stage->m_tp_active) { local.n_mtp = snapshot.n_mtp; local.pend = snapshot.pend; }
       detail::validate_slot_snapshot(local, stage->E->cfg.max_context, stage->D.vocab, stage->mtp, stage->pend_stride() - 1);
       const size_t bytes = stage->slot_expected_bytes(local.position, local.n_mtp, local.pend.size());
@@ -4166,18 +5181,26 @@
     std::vector<int32_t> bt(static_cast<size_t>(nq) * D.max_pages);
     VX_CK(cudaMemcpy(bt.data(), p.block_table + static_cast<size_t>(slot) * nq * D.max_pages, bt.size() * 4, cudaMemcpyDeviceToHost));
     const size_t row = static_cast<size_t>(kv_heads_override > 0 ? kv_heads_override : D.kv_heads) * D.hd;
-    const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
-    const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
     const int per_page = D.page / D.ix_ratio;
     for (int ql = 0; ql < nq; ++ql)
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-        append(out, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb);
-        append(out, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb);
-        if (p.kv_mode == KvMode::Int8) {
-          append(out, p.k_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
-          append(out, p.v_scale + idx / kern::kKvQ8Group, row / kern::kKvQ8Group);
+        const bool rm = p.is_ram_page(pid);
+        const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+        const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
+        const KvSliceBytes sl = kv_slice_bytes(p.kv_mode, idx, row);
+        append(out, p.k_tier_as<const uint8_t>(rm) + sl.k_off, static_cast<size_t>(sl.k_bytes));
+        append(out, p.v_tier_as<const uint8_t>(rm) + sl.v_off, static_cast<size_t>(sl.v_bytes));
+        if (sl.k_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.k_scale_tier(rm)) + sl.k_scale_off, static_cast<size_t>(sl.k_scale_bytes));
+        }
+        if (sl.v_scale_bytes > 0) {
+          append(out, reinterpret_cast<const uint8_t*>(p.v_scale_tier(rm)) + sl.v_scale_off, static_cast<size_t>(sl.v_scale_bytes));
+        }
+        if (const uint32_t* qp = p.k_qjl_tier(rm)) {
+          append(out, reinterpret_cast<const uint8_t*>(qp) + kv_qjl_span_bytes(p.kv_mode, idx),
+                 static_cast<size_t>(kv_qjl_span_bytes(p.kv_mode, row)));
         }
         if (t % D.ix_ratio == D.ix_ratio - 1)
           append(out, p.pooled + ((static_cast<int64_t>(ql) * p.n_pages_total + pid) * per_page + (t / D.ix_ratio) % per_page) * D.ix_dim,
@@ -4190,7 +5213,13 @@
 #include "spec/side_drafter.cuh"
 
 inline void SpecEngine::Impl::dflash2_alloc_tap() {
-  if (!dflash2::enabled() || dflash2_tap_buf) return;
+  if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_tap_buf) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int mr = std::max(max_rows_all, 64);
   const int hh = D.H > 0 ? D.H : 2560;
@@ -4200,12 +5229,52 @@ inline void SpecEngine::Impl::dflash2_alloc_tap() {
 }
 
 inline void SpecEngine::Impl::dflash2_init_session(const gguf::ModelFiles& mf, int max_ctx_hint) {
-  if (!dflash2::enabled() || dflash2_sess) return;
+  if (!sc.allow_dflash2 || !dflash2::enabled() || dflash2_sess) return;
+  if (E && ((E->cfg.sel.mode != kern::Mode::Default && !E->cfg.sel.lossless_preset) ||
+            E->cfg.sel.require_batch_invariance || E->cfg.sel.verify)) return;
+  if (const auto d2m = platform::env_utf8("VX_DFLASH2_MODEL");
+      d2m && !d2m->empty() && dflash2::checkpoint_is_dmtp(*d2m) && sc.drafter.empty()) {
+    return;
+  }
   const int dev = prepared_device >= 0 ? prepared_device : (E ? E->cfg.device : 0);
   const int hh = D.H > 0 ? D.H : 2560;
-  const int vc = D.vocab > 0 ? D.vocab : 248320;
+  const int vc = target_valid_vocab > 0 ? target_valid_vocab : (D.vocab > 0 ? D.vocab : 248320);
   const int mctx = max_ctx_hint > 0 ? max_ctx_hint : ((E && E->cfg.max_context > 0) ? E->cfg.max_context : 4096);
-  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx);
+  const int n_body_layers = (E && E->n_model_layers > 0) ? E->n_model_layers : 0;
+  const int ep_world = (sc.dflash2_ep_world > 1) ? sc.dflash2_ep_world
+                                                : ((E && E->cfg.ep_world > 0) ? E->cfg.ep_world : 1);
+  dflash2::ModelFootprintHint model_hint = sc.dflash2_model_hint;
+  if (model_hint.total_model_vram_bytes == 0 && E) {
+    const uint64_t world_div = static_cast<uint64_t>(ep_world);
+    const double layer_frac = (E->n_model_layers > 0 && E->le > E->lb)
+                                  ? std::clamp(static_cast<double>(E->le - E->lb) / static_cast<double>(E->n_model_layers),
+                                               0.05, 1.0)
+                                  : 1.0;
+    model_hint.dense_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.dense) * layer_frac) / world_div;
+    model_hint.routed_expert_bytes =
+        static_cast<uint64_t>(static_cast<double>(E->mb.bytes.routed_expert) * layer_frac) / world_div;
+    model_hint.total_model_vram_bytes = model_hint.dense_bytes + model_hint.routed_expert_bytes;
+  }
+  dflash2_sess = dflash2::create_session(mf, dev, hh, vc, std::max(1, max_req_slots), mctx, n_body_layers,
+                                         model_hint, ep_world, sc.dflash2_plan, sc.dflash2_tp_devices);
+  if (dflash2_sess) {
+    dflash2_tap_cfg = dflash2::session_tap_config(dflash2_sess);
+    if (!sc.lang_guard_ban_bits.empty() || !sc.lang_guard_en_soft_bits.empty()) {
+      dflash2::set_lang_guard_mask(dflash2_sess,
+                                   sc.lang_guard_ban_bits.empty() ? nullptr : sc.lang_guard_ban_bits.data(),
+                                   sc.lang_guard_ban_bits.size(),
+                                   sc.lang_guard_en_soft_bits.empty() ? nullptr : sc.lang_guard_en_soft_bits.data(),
+                                   sc.lang_guard_en_soft_bits.size());
+    }
+    if (E) {
+      const uint64_t exp_tot = model_hint.routed_expert_bytes;
+      const double cov = (exp_tot > 0 && E->expert_vram_bytes > 0)
+                             ? std::min(1.0, static_cast<double>(E->expert_vram_bytes) / static_cast<double>(exp_tot))
+                             : ((E->n_ram == 0) ? 1.0 : 0.45);
+      dflash2::set_offload_coverage(dflash2_sess, cov);
+    }
+  }
 }
 
 inline void SpecEngine::Impl::dflash2_release() {
@@ -4402,16 +5471,48 @@ struct PipelineCaller {
     if (std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s2") != cfg.tracks_off.end())
       fail("spec: pipeline Tree requires the S2 track");
     auto pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+    auto classify_pc = [](const multi::PipelineConfig& p) {
+      const auto gs = multi::derive_stage_groups(p.stages);
+      bool any_tp = false;
+      for (const auto& g : gs) if (g.is_tp_ep()) any_tp = true;
+      const bool tp_ep = (gs.size() == 1 && gs[0].is_tp_ep());
+      const bool hyb = (gs.size() > 1 && any_tp);
+      return std::make_tuple(gs, tp_ep, hyb);
+    };
+    auto [groups, is_tp_ep, is_hybrid] = classify_pc(pc);
+    {
+      bool replan = false;
+      const bool s3_off = std::find(cfg.tracks_off.begin(), cfg.tracks_off.end(), "s3") != cfg.tracks_off.end();
+      if (!is_tp_ep && !s3_off && sc.auto_max_rows && (cfg.max_rows > 64 || sc.max_rows > 64)) {
+        cfg.max_rows = std::min(cfg.max_rows, 64);
+        sc.max_rows = std::min(sc.max_rows, 64);
+        replan = true;
+      }
+      if (!dflash2::topology_allows_attach(true, pc.stages.size(), is_tp_ep)) {
+        if (sc.drafter.empty() && !sc.pp_fallback_drafter.empty()) {
+          sc.drafter = sc.pp_fallback_drafter;
+          if (sc.draft_vocab.empty() && !sc.pp_fallback_draft_vocab.empty()) {
+            sc.draft_vocab = sc.pp_fallback_draft_vocab;
+          }
+          std::printf("s2: final plan is %s (%zu stages; standalone DFlash2 cannot attach) -> restoring fallback MTP drafter %s\n",
+                      is_hybrid ? "hybrid" : "pp", pc.stages.size(), sc.drafter.c_str());
+          replan = true;
+        }
+        if (replan) {
+          // Monotonic convergence: once final topology fell back to PP/Hybrid, keep DFlash2 disabled for the replan.
+          sc.allow_dflash2 = false;
+        }
+      }
+      if (replan) {
+        pc = multi::pipeline_from_options(options, cfg, mf, mb, &sc);
+        std::tie(groups, is_tp_ep, is_hybrid) = classify_pc(pc);
+      }
+    }
     const int n_stages = static_cast<int>(pc.stages.size());
-    const auto groups = multi::derive_stage_groups(pc.stages);
     std::vector<size_t> group_of(static_cast<size_t>(n_stages), 0);
-    bool any_tp_group = false;
     for (size_t gi = 0; gi < groups.size(); ++gi) {
-      if (groups[gi].is_tp_ep()) any_tp_group = true;
       for (size_t k = groups[gi].stage_begin; k < groups[gi].stage_end; ++k) group_of[k] = gi;
     }
-    const bool is_tp_ep = (groups.size() == 1 && groups[0].is_tp_ep());
-    const bool is_hybrid = (groups.size() > 1 && any_tp_group);
     if (is_tp_ep) {
       sc.l1_pw = 0;
       sc.l1_pw_auto = false;
@@ -4441,6 +5542,10 @@ struct PipelineCaller {
       local.ep_rank = is_tp_rank ? static_cast<int>(static_cast<size_t>(k) - grp.stage_begin) : 0;
       local.ep_world = is_tp_rank ? static_cast<int>(grp.world()) : 1;
       SpecConfig stage_sc = sc;
+      const bool is_pure_pp_multi = (n_stages >= 2 && !is_tp_ep && !is_hybrid);
+      stage_sc.pp_lanes_budget = is_pure_pp_multi && SpecEngine::Impl::pp_lanes_env_on() &&
+                                 local.max_requests >= 2 && local.sel.mode == Mode::Default &&
+                                 !local.sel.require_batch_invariance;
       if (is_tp_rank) {
         if (std::find(local.tracks_off.begin(), local.tracks_off.end(), "s3") == local.tracks_off.end())
           local.tracks_off.push_back("s3");
@@ -4471,7 +5576,37 @@ struct PipelineCaller {
     }
     auto result = std::unique_ptr<SpecEngine>(new SpecEngine());
     result->impl_ = pc.stages.back().spec_stage->state;
-    if (result->impl_->local_begin == 0) {
+    if (result->impl_->local_begin == 0 && sc.allow_dflash2 &&
+        (cfg.sel.mode == kern::Mode::Default || cfg.sel.lossless_preset) &&
+        !cfg.sel.require_batch_invariance && !cfg.sel.verify) {
+      // Populate terminal TP+EP world, device set, and per-rank model footprint BEFORE MultiEngine attaches `E`
+      // so 2x/4x TP+EP ranks (e.g. 2x CMP 170HX) never fall back to unsharded ep_world=1 sizing.
+      const auto& term_grp = groups.back();
+      const int term_ep_world = term_grp.is_tp_ep() ? static_cast<int>(term_grp.world()) : 1;
+      auto& term_sc = result->impl_->sc;
+      term_sc.dflash2_ep_world = std::max(1, term_ep_world);
+      term_sc.dflash2_tp_devices.clear();
+      if (term_grp.is_tp_ep()) {
+        for (size_t si = term_grp.stage_begin; si < term_grp.stage_end && si < pc.stages.size(); ++si) {
+          term_sc.dflash2_tp_devices.push_back(pc.stages[si].device);
+        }
+      } else {
+        term_sc.dflash2_tp_devices.push_back(pc.stages.back().device);
+      }
+      if (term_sc.dflash2_model_hint.total_model_vram_bytes == 0) {
+        const uint64_t wdiv = static_cast<uint64_t>(term_sc.dflash2_ep_world);
+        const auto& last_stg = pc.stages.back();
+        const int n_total_l = std::max(1, mb.hp.n_layer);
+        const int lb_i = std::max(0, last_stg.layer_begin);
+        const int le_i = (last_stg.layer_end > lb_i && last_stg.layer_end <= n_total_l) ? last_stg.layer_end : n_total_l;
+        const double lfrac = std::clamp(static_cast<double>(le_i - lb_i) / static_cast<double>(n_total_l), 0.05, 1.0);
+        term_sc.dflash2_model_hint.dense_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.dense) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.routed_expert_bytes =
+            static_cast<uint64_t>(static_cast<double>(mb.bytes.routed_expert) * lfrac) / wdiv;
+        term_sc.dflash2_model_hint.total_model_vram_bytes =
+            term_sc.dflash2_model_hint.dense_bytes + term_sc.dflash2_model_hint.routed_expert_bytes;
+      }
       result->impl_->dflash2_alloc_tap();
       result->impl_->dflash2_init_session(mf, cfg.max_context);
     }
@@ -4655,6 +5790,7 @@ void SpecEngine::close() {
       }
     }
   }
+  impl_->sync_inflight_tp_commit_nothrow();
   impl_->side_stop_pool();
   if (pipeline_) pipeline_->close(); else impl_->close_engine();
   impl_->dflash2_release();
@@ -4667,7 +5803,68 @@ gpu::Engine& SpecEngine::base() { impl_->require_open();
   }
   return *impl_->eng;
 }
-bool SpecEngine::has_drafter() const { impl_->require_open(); return impl_->mtp || (impl_->dflash2_sess && dflash2::live_enabled()); }
+bool SpecEngine::has_dflash2() const {
+  impl_->require_open();
+  return impl_->sc.allow_dflash2 && impl_->dflash2_sess && dflash2::live_enabled() &&
+         impl_->E && (impl_->E->cfg.sel.mode == kern::Mode::Default || impl_->E->cfg.sel.lossless_preset) &&
+         !impl_->E->cfg.sel.require_batch_invariance && !impl_->E->cfg.sel.verify;
+}
+bool SpecEngine::has_dflash2_session() const {
+  impl_->require_open();
+  return impl_->dflash2_sess != nullptr;
+}
+int SpecEngine::effective_max_rows() const {
+  impl_->require_open();
+  return impl_->Rw;
+}
+std::string SpecEngine::effective_drafter_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.drafter : std::string{};
+}
+std::string SpecEngine::effective_draft_vocab_path() const {
+  impl_->require_open();
+  return impl_->mtp ? impl_->sc.draft_vocab : std::string{};
+}
+bool SpecEngine::has_drafter() const {
+  impl_->require_open();
+  return impl_->mtp || has_dflash2();
+}
+bool SpecEngine::has_native_mtp() const { impl_->require_open(); return impl_->mtp; }
+int SpecEngine::mtp_shard_count() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  if (!pipeline_ || !I.m_tp_active) return 1;
+  int n = 0;
+  for (auto* stage : I.controller_stages)
+    if (stage && stage->mtp && stage->m_tp_active) ++n;
+  return std::max(1, n);
+}
+int SpecEngine::mtp_shard_kv_heads() const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return (I.m_tp_active ? I.D : I.D_full).kv_heads;
+}
+bool SpecEngine::mtp_has_k_qjl() const {
+  if (!impl_) return false;
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return false;
+  if (I.mp.k_qjl != nullptr) return true;
+  if (pipeline_) {
+    for (const Impl* stg : I.controller_stages) {
+      if (stg && stg->mp.k_qjl != nullptr) return true;
+    }
+  }
+  return false;
+}
+int SpecEngine::mtp_committed_tokens(int req) const {
+  impl_->require_open();
+  const auto& I = *impl_;
+  if (!I.mtp) return 0;
+  return I.reqs.at(static_cast<size_t>(req)).n_mtp;
+}
 std::string SpecEngine::report() const { impl_->require_open();
   const auto& I = *impl_;
   std::string s = pipeline_ ? pipeline_->load_report() : I.eng->load_report();
@@ -4687,10 +5884,12 @@ std::string SpecEngine::report() const { impl_->require_open();
                            : (I.mtp_res_note.empty() ? std::string() : "; " + I.mtp_res_note));
   else s += "  MTP drafter: none\n";
   if (I.mtp) {
-    const auto* fingerprint = I.dmf->kv("vx.drafter.fingerprint");
+    const auto* fingerprint = (I.dmf && !I.dmf_embedded) ? I.dmf->kv("vx.drafter.fingerprint") : nullptr;
+    const std::string fp_str = fingerprint ? fingerprint->as_string()
+                                           : (!I.sc.drafter_fingerprint.empty() ? I.sc.drafter_fingerprint : std::string("none"));
     s += std::format("  MTP head rows {}/{}{}; VXD fingerprint {}; selection SHA256 {}\n", I.m_vocab_rows(), I.D.vocab,
                      I.m_tp_active ? std::format(" [TP-{} sharded: head {}x{}, exp {}, sh {}, hc_q8 {}]", I.m_tp_world, I.m_head.nrows, I.m_tp_world, I.m_exp_ep ? std::format("EP{}/{}", I.m_n_local_exp, I.D.n_expert) : std::format("TP-ff{}", I.m_exp_ff), I.m_sh_sharded ? 1 : 0, I.m_hc_q8_active ? 1 : 0) : std::string(),
-                     fingerprint ? fingerprint->as_string() : std::string("none"),
+                     fp_str,
                      I.m_vocab_sha256.empty() ? std::string("full") : I.m_vocab_sha256);
     s += std::format("  MTP head device allocation: head {} B + global-ID map {} B + compact logits {} B = {} B (allocator padding included)\n",
                      I.m_head_alloc_bytes, I.m_vocab_map_alloc_bytes, I.m_vocab_logits_alloc_bytes,
@@ -4698,7 +5897,36 @@ std::string SpecEngine::report() const { impl_->require_open();
   }
   return s;
 }
-int SpecEngine::open_request() { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->open_request(); }
+int SpecEngine::open_request() {
+  impl_->require_open();
+  impl_->sync_inflight_tp_commit();
+  VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  const int s = impl_->open_request();
+  if (s >= 0 && impl_->has_lang_guard_host()) set_slot_lang_guard_code(s, 0);
+  return s;
+}
+void SpecEngine::set_slot_lang_guard(int req, bool on) {
+  set_slot_lang_guard_code(req, on ? 1 : 0);
+}
+void SpecEngine::set_slot_lang_guard_code(int req, int32_t code) {
+  if (!impl_ || !impl_->has_lang_guard_host()) return;
+  impl_->require_open();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  for (Impl* stg : stgs) {
+    if (stg) {
+      stg->set_slot_lang_guard_code_local(req, code);
+      if (stg->E && stg->E->has_lang_guard_dev()) stg->E->set_slot_lang_guard_code(req, code);
+    }
+  }
+  if (I.dflash2_sess) dflash2::set_slot_lang_guard_code(I.dflash2_sess, req, code);
+  if (I.side_pool) I.side_pool->set_slot_lang_guard_code(req, code);
+}
 bool SpecEngine::has_inflight_overlap() const { return impl_ && (impl_->pw_has_inflight() || impl_->pp_has_inflight()); }
 void SpecEngine::suppress_next_overlap() {
   if (!impl_) return;
@@ -4717,6 +5945,13 @@ void SpecEngine::abort_inflight_overlap() {
   }
 }
 void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
+  if (impl_->suffix_draft_active() && req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() &&
+      impl_->reqs[static_cast<size_t>(req)].used) {
+    const auto& rq_c = impl_->reqs[static_cast<size_t>(req)];
+    if (rq_c.allow_cross_req_suffix) {
+      impl_->shared_suffix_pool_.sync_slot_history(req, rq_c.generation, rq_c.hist, /*shareable=*/true);
+    }
+  }
   const int base_req = (req >= 0 && static_cast<size_t>(req) < impl_->reqs.size() && impl_->reqs[static_cast<size_t>(req)].used)
                            ? impl_->reqs[static_cast<size_t>(req)].base_req
                            : -1;
@@ -4810,6 +6045,7 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
   }
   if (req >= 0 && req < static_cast<int>(impl_->reqs.size())) impl_->reqs[static_cast<size_t>(req)] = {};
   if (pipeline_) {
+    impl_->sync_inflight_tp_commit_nothrow();
     pipeline_->close_request(req);
     for (auto* stage : impl_->controller_stages) {
       if (!stage) continue;
@@ -4827,12 +6063,16 @@ void SpecEngine::close_request(int req) { impl_->require_open(); VX_CK(cudaSetDe
 }
 int SpecEngine::position(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).pos; }
 const std::vector<int32_t>& SpecEngine::history(int req) const { impl_->require_open(); return impl_->reqs.at(static_cast<size_t>(req)).hist; }
-std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route) {
+std::vector<float> SpecEngine::prefill(int req, const std::vector<int32_t>& tokens, PrefillRoute route,
+                                       const std::vector<vision::VisionSpan>& vision_spans,
+                                       size_t total_prompt_tokens, size_t prompt_token_offset) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
-  return impl_->prefill(req, tokens, nullptr, route);
+  return impl_->prefill(req, tokens, nullptr, route, vision_spans, total_prompt_tokens, prompt_token_offset);
 }
 std::vector<std::vector<float>> SpecEngine::prefill_logits(int req, const std::vector<int32_t>& tokens, PrefillRoute route) { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   std::vector<std::vector<float>> all;
   impl_->prefill(req, tokens, &all, route);
@@ -4859,6 +6099,7 @@ bool SpecEngine::pp_lanes_available() const {
 }
 void SpecEngine::pp_verify_launch(int lane, const std::vector<VerifyItem>& items) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device));
   impl_->pp_verify_launch(lane, items);
 }
@@ -4876,11 +6117,12 @@ void SpecEngine::pp_commit_lane(int lane, const std::vector<VerifyItem>& items, 
 void SpecEngine::pp_abort_lanes() {
   if (impl_) impl_->pp_abort_lanes();
 }
-std::vector<float> SpecEngine::step_certain(int req, int32_t token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token); }
-SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
-void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
+std::vector<float> SpecEngine::step_certain(int req, int32_t token, std::vector<float>* out_hidden) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->step_certain(req, token, out_hidden); }
+SpecEngine::SlotSnapshot SpecEngine::save_slot(int req) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); return impl_->save_slot(req); }
+void SpecEngine::load_slot(int req, const SlotSnapshot& s) { impl_->require_open(); impl_->sync_inflight_tp_commit(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->load_slot(req, s); }
 void SpecEngine::continue_slot(int req, int32_t first_token) { impl_->require_open(); VX_CK(cudaSetDevice(impl_->prepared_device >= 0 ? impl_->prepared_device : impl_->E->cfg.device)); impl_->continue_slot(req, first_token); }
 std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   struct DumpDevGuard {
     int dev;
@@ -4896,12 +6138,30 @@ std::vector<uint8_t> SpecEngine::dump_state(int req) const { impl_->require_open
   return result;
 }
 std::vector<uint8_t> SpecEngine::dump_mtp_state(int req) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   if (!I.mtp) return {};
-  return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
-                     (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  if (!pipeline_ || !I.m_tp_active) {
+    return I.dump_slot(I.mp, req, I.reqs.at(static_cast<size_t>(req)).n_mtp, 1, 0, false,
+                       (I.m_tp_active ? I.D : I.D_full).kv_heads);
+  }
+  struct DumpDevGuard {
+    int dev;
+    ~DumpDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_guard{I.prepared_device};
+  const int n_mtp = I.reqs.at(static_cast<size_t>(req)).n_mtp;
+  std::vector<uint8_t> result;
+  for (auto* stage : I.controller_stages) {
+    if (!stage || !stage->mtp || !stage->m_tp_active) continue;
+    VX_CK(cudaSetDevice(stage->E->cfg.device));
+    const auto part = stage->dump_slot(stage->mp, req, n_mtp, 1, 0, false, stage->D.kv_heads);
+    result.insert(result.end(), part.begin(), part.end());
+  }
+  VX_CK(cudaSetDevice(I.prepared_device));
+  return result;
 }
 std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   const auto& I = *impl_;
   struct DumpDevGuard {
     int dev;
@@ -4917,6 +6177,7 @@ std::vector<uint8_t> SpecEngine::dump_base_state(int base_req, int n_ctx) const 
   return result;
 }
 std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) const { impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   struct PartsDevGuard {
     int dev;
     ~PartsDevGuard() noexcept { if (dev >= 0) (void)cudaSetDevice(dev); }
@@ -4956,17 +6217,22 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       pl.name = std::format("L{} qsa{} pooled", l + I.E->lb, ql);
       const size_t kb = static_cast<size_t>(kv_k_bytes(p.kv_mode));
       const size_t vb = static_cast<size_t>(kv_v_bytes(p.kv_mode));
-      k.elem_bytes = static_cast<int>(kb);
-      v.elem_bytes = static_cast<int>(vb);
+      const size_t k_row_b = static_cast<size_t>(kv_k_span_bytes(p.kv_mode, row));
+      const size_t v_row_b = static_cast<size_t>(kv_v_span_bytes(p.kv_mode, row));
+      k.elem_bytes = (p.kv_mode == KvMode::Q4) ? 1 : static_cast<int>(kb);
+      v.elem_bytes = (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4) ? 1 : static_cast<int>(vb);
       for (int t = 0; t < n_ctx; ++t) {
         const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
+        const bool rm = p.is_ram_page(pid);
+        const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+        const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+        const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
         const size_t kat = k.bytes.size();
         const size_t vat = v.bytes.size();
-        k.bytes.resize(kat + row * kb);
-        v.bytes.resize(vat + row * vb);
-        VX_CK(cudaMemcpy(k.bytes.data() + kat, static_cast<const uint8_t*>(p.k) + idx * kb, row * kb, cudaMemcpyDeviceToHost));
-        VX_CK(cudaMemcpy(v.bytes.data() + vat, static_cast<const uint8_t*>(p.v) + idx * vb, row * vb, cudaMemcpyDeviceToHost));
+        k.bytes.resize(kat + k_row_b);
+        v.bytes.resize(vat + v_row_b);
+        VX_CK(cudaMemcpy(k.bytes.data() + kat, p.k_tier_as<const uint8_t>(rm) + kv_k_span_bytes(p.kv_mode, idx), k_row_b, cudaMemcpyDefault));
+        VX_CK(cudaMemcpy(v.bytes.data() + vat, p.v_tier_as<const uint8_t>(rm) + kv_v_span_bytes(p.kv_mode, idx), v_row_b, cudaMemcpyDefault));
         if (t % D.ix_ratio == D.ix_ratio - 1) {
           const size_t a2 = pl.bytes.size();
           pl.bytes.resize(a2 + sizeof(float) * D.ix_dim);
@@ -4978,22 +6244,25 @@ std::vector<SpecEngine::StatePart> SpecEngine::state_parts(int slot, int n_ctx) 
       out.push_back(std::move(k));
       out.push_back(std::move(v));
       out.push_back(std::move(pl));
-      if (p.kv_mode == KvMode::Int8) {  // the int8 codes' fp16 scales, one per 64 values
-        for (int part = 0; part < 2; ++part) {
-          StatePart sp;
-          sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
-          sp.elem_bytes = 2;
-          const size_t g = row / kern::kKvQ8Group;
-          for (int t = 0; t < n_ctx; ++t) {
-            const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
-            const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * p.n_pages_total + pid) * D.page + t % D.page)) * row;
-            const size_t at = sp.bytes.size();
-            sp.bytes.resize(at + g * sizeof(__half));
-            VX_CK(cudaMemcpy(sp.bytes.data() + at, (part == 0 ? p.k_scale : p.v_scale) + idx / kern::kKvQ8Group, g * sizeof(__half),
-                             cudaMemcpyDeviceToHost));
-          }
-          out.push_back(std::move(sp));
+      for (int part = 0; part < 2; ++part) {
+        const size_t sc_row_b = static_cast<size_t>(part == 0 ? kv_k_scale_span_bytes(p.kv_mode, row) : kv_v_scale_span_bytes(p.kv_mode, row));
+        if (sc_row_b == 0) continue;
+        StatePart sp;
+        sp.name = std::format("L{} qsa{} {} scale", l + I.E->lb, ql, part == 0 ? "K" : "V");
+        sp.elem_bytes = ((part == 0 && p.kv_mode == KvMode::Q4) || (part == 1 && (p.kv_mode == KvMode::Q4 || p.kv_mode == KvMode::K8V4))) ? 1 : 2;
+        for (int t = 0; t < n_ctx; ++t) {
+          const int pid = static_cast<int>(exec::kv_slot(static_cast<uint32_t>(bt[static_cast<size_t>(ql * D.max_pages + t / D.page)])));
+          const bool rm = p.is_ram_page(pid);
+          const int64_t t_np = rm ? p.n_ram_pages : p.vram_pages_stride();
+          const int64_t t_pid = rm ? (static_cast<int64_t>(pid) - p.vram_pages_stride()) : static_cast<int64_t>(pid);
+          const size_t idx = static_cast<size_t>(((static_cast<int64_t>(ql) * t_np + t_pid) * D.page + t % D.page)) * row;
+          const size_t at = sp.bytes.size();
+          sp.bytes.resize(at + sc_row_b);
+          const uint64_t sc_off = (part == 0) ? kv_k_scale_span_bytes(p.kv_mode, idx) : kv_v_scale_span_bytes(p.kv_mode, idx);
+          const uint8_t* src_sc = reinterpret_cast<const uint8_t*>(part == 0 ? p.k_scale_tier(rm) : p.v_scale_tier(rm)) + static_cast<size_t>(sc_off);
+          VX_CK(cudaMemcpy(sp.bytes.data() + at, src_sc, sc_row_b, cudaMemcpyDefault));
         }
+        out.push_back(std::move(sp));
       }
       take(std::format("L{} qsa{} raw ring", l + I.E->lb, ql), p.raw_keys + (static_cast<size_t>(slot) * I.n_qsa + ql) * 4 * D.ix_dim,
            sizeof(float) * 4 * D.ix_dim, 4);
@@ -5128,6 +6397,7 @@ int SpecEngine::kv_pages_needed(int req, size_t cur_len, size_t add_len) const {
 
 SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
   struct DevRestore {
@@ -5141,6 +6411,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     fail("spec: invalid prefix checkpoint position {}", q.pos);
   PrefixCheckpoint cp;
   cp.position = q.pos;
+  cp.mrope_delta = I.E->slot_rope_delta_of(q.base_req);
   cp.history = q.hist;
   if (I.mtp) {
     cp.n_mtp = q.n_mtp;
@@ -5159,6 +6430,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
       }
     }
   } retained_guard;
+  retained_guard.retained.reserve(stgs.size());
   const char* s_rad = std::getenv("VX_RADIX_GDN_FP16");
   const bool rad_explicit_on = s_rad && *s_rad && std::atoi(s_rad) != 0;
   const bool rad_explicit_off = s_rad && *s_rad && std::atoi(s_rad) == 0;
@@ -5173,8 +6445,10 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
     StagePrefixState sp;
     if (stg->n_qsa > 0 && n_pages > 0 && stg->E->kv_pool.enabled) {
       sp.kv_pages = stg->E->get_request_kv_pages(base_req, n_pages);
+      // VX-14: copy page list into rollback guard BEFORE incrementing refcounts so bad_alloc cannot leak refs.
+      retained_guard.retained.emplace_back(stg, std::vector<int32_t>{});
+      retained_guard.retained.back().second = sp.kv_pages;
       stg->E->retain_kv_pages(sp.kv_pages);
-      retained_guard.retained.push_back({stg, sp.kv_pages});
     }
     const Pools& P = stg->E->P;
     const size_t ns = static_cast<size_t>(stg->n_gdn) * stg->D.v_heads * stg->D.kd * stg->D.vd;
@@ -5246,6 +6520,7 @@ SpecEngine::PrefixCheckpoint SpecEngine::save_prefix_checkpoint(int req) {
 
 void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   auto& I = *impl_;
   const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
   struct DevRestore {
@@ -5257,8 +6532,9 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
   if (cp.position < 0 || cp.position > I.E->cfg.max_context ||
       static_cast<int>(cp.history.size()) != cp.position)
     fail("spec: invalid prefix checkpoint position {}", cp.position);
+  const int eff_v = I.target_valid_vocab > 0 ? I.target_valid_vocab : I.D.vocab;
   for (int32_t tok : cp.history) {
-    if (tok < 0 || tok >= I.D.vocab) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, I.D.vocab);
+    if (tok < 0 || tok >= eff_v) fail("spec: prefix checkpoint token {} outside vocabulary ({})", tok, eff_v);
   }
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   if (cp.stages.size() != stgs.size())
@@ -5284,8 +6560,17 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
       fail("spec: prefix checkpoint stage {} raw_keys size {} != expected {}", si, sp.raw_keys.size(), nr);
     if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
       const int need_pages = (cp.position + stg->D.page - 1) / stg->D.page;
-      if (static_cast<int>(sp.kv_pages.size()) != need_pages)
+      if (cp.on_host) {
+        const size_t want_pg_b = stg->E->kv_page_host_bytes();
+        if (sp.kv_num_pages != need_pages || sp.kv_page_bytes != want_pg_b ||
+            sp.kv_host_bytes.size() != static_cast<size_t>(need_pages) * want_pg_b) {
+          fail("spec: host prefix checkpoint stage {} KV mismatch (pages {}/{}, pg_b {}/{}, bytes {}/{})",
+               si, sp.kv_num_pages, need_pages, sp.kv_page_bytes, want_pg_b,
+               sp.kv_host_bytes.size(), static_cast<size_t>(need_pages) * want_pg_b);
+        }
+      } else if (static_cast<int>(sp.kv_pages.size()) != need_pages) {
         fail("spec: prefix checkpoint stage {} KV page count {} != expected {}", si, sp.kv_pages.size(), need_pages);
+      }
     }
   }
   std::vector<Impl*> mstgs;
@@ -5321,8 +6606,17 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     const int base_req = sq.base_req;
     auto& br = stg->E->reqs.at(static_cast<size_t>(base_req));
     if (stg->n_qsa > 0 && stg->E->kv_pool.enabled) {
-      stg->E->install_request_kv_pages(base_req, sp.kv_pages, cp.position);
-      VX_CK(cudaStreamSynchronize(stg->E->st));
+      if (cp.on_host) {
+        const int need_pages = (cp.position + stg->D.page - 1) / stg->D.page;
+        if (need_pages > 0) {
+          stg->E->kv_upload_pages_into_slot(base_req, sp.kv_host_bytes.data(), need_pages, cp.position);
+        } else {
+          stg->E->kv_release_slot(base_req, 0);
+        }
+      } else {
+        stg->E->install_request_kv_pages(base_req, sp.kv_pages, cp.position);
+        VX_CK(cudaStreamSynchronize(stg->E->st));
+      }
     } else {
       stg->E->set_request_position(base_req, cp.position, last_eos, cp.history);
     }
@@ -5367,6 +6661,8 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
     br.hist = cp.history;
     br.last_eos = last_eos;
     br.pos = cp.position;
+    stg->E->set_slot_rope_delta(base_req, cp.mrope_delta);
+    if (stg->mtp) stg->set_mtp_rope_delta(req, cp.mrope_delta);
     stg->lsa_state.invalidate(stg->st);
   }
   if (I.mtp) {
@@ -5387,7 +6683,7 @@ void SpecEngine::restore_prefix_checkpoint(int req, const PrefixCheckpoint& cp) 
 }
 
 void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
-  if (!impl_) return;
+  if (!impl_ || cp.on_host) return;
   auto& I = *impl_;
   const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
   for (size_t si = 0; si < cp.stages.size() && si < stgs.size(); ++si) {
@@ -5396,6 +6692,328 @@ void SpecEngine::release_prefix_checkpoint(const PrefixCheckpoint& cp) {
       stg->E->release_kv_pages(cp.stages[si].kv_pages);
     }
   }
+}
+
+uint64_t SpecEngine::prefix_checkpoint_demoted_bytes(const PrefixCheckpoint& cp) const {
+  uint64_t total = cp.host_bytes();
+  if (!impl_ || cp.on_host) return total;
+  const auto& I = *impl_;
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{const_cast<Impl*>(&I)};
+  const size_t n = std::min(cp.stages.size(), stgs.size());
+  for (size_t si = 0; si < n; ++si) {
+    const Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    if (stg && stg->E && stg->E->kv_pool.enabled && stg->n_qsa > 0 && !sp.kv_pages.empty()) {
+      total += static_cast<uint64_t>(sp.kv_pages.size()) * static_cast<uint64_t>(stg->E->kv_page_host_bytes());
+    }
+  }
+  return total;
+}
+
+bool SpecEngine::demote_prefix_checkpoint(PrefixCheckpoint& cp) {
+  if (!impl_ || cp.on_host) return false;
+  impl_->require_open();
+  impl_->sync_inflight_tp_commit();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  if (cp.stages.size() != stgs.size()) return false;
+  // Phase 1: Download all stage KV pages to temporary host buffers before mutating any VRAM refcounts.
+  std::vector<std::vector<uint8_t>> host_bufs(stgs.size());
+  std::vector<uint32_t> pg_bytes(stgs.size(), 0);
+  bool any_pages = false;
+  for (size_t si = 0; si < stgs.size(); ++si) {
+    Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    if (!stg || !stg->E || !stg->E->kv_pool.enabled || stg->n_qsa <= 0 || sp.kv_pages.empty()) continue;
+    const size_t pb = stg->E->kv_page_host_bytes();
+    if (pb == 0) continue;
+    host_bufs[si].resize(sp.kv_pages.size() * pb);
+    pg_bytes[si] = static_cast<uint32_t>(pb);
+    stg->E->kv_download_pages(sp.kv_pages, host_bufs[si].data());
+    any_pages = true;
+  }
+  // Phase 2: Commit host buffers and release VRAM page refcounts.
+  for (size_t si = 0; si < stgs.size(); ++si) {
+    Impl* stg = stgs[si];
+    auto& sp = cp.stages[si];
+    if (!sp.kv_pages.empty() && stg && stg->E && stg->E->kv_pool.enabled) {
+      sp.kv_num_pages = static_cast<int32_t>(sp.kv_pages.size());
+      sp.kv_page_bytes = pg_bytes[si];
+      sp.kv_host_bytes = std::move(host_bufs[si]);
+      stg->E->release_kv_pages(sp.kv_pages);
+      sp.kv_pages.clear();
+      sp.kv_pages.shrink_to_fit();
+    }
+  }
+  cp.on_host = true;
+  return any_pages;
+}
+
+uint64_t SpecEngine::prefix_compat_hash() const {
+  if (!impl_) return 0;
+  auto& I = *impl_;
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](const void* p, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(p);
+    for (size_t i = 0; i < n; ++i) {
+      h ^= static_cast<uint64_t>(b[i]);
+      h *= 1099511628211ULL;
+    }
+  };
+  auto mix_u64 = [&](uint64_t v) { mix(&v, sizeof(v)); };
+  mix_u64(0x5658504658303034ULL);  // "VXPFX004"
+  mix_u64(static_cast<uint64_t>(I.D.vocab));
+  mix_u64(static_cast<uint64_t>(I.D.H));
+  mix_u64(static_cast<uint64_t>(I.D.page));
+  mix_u64(static_cast<uint64_t>(I.D.q_heads));
+  mix_u64(static_cast<uint64_t>(I.D.kv_heads));
+  mix_u64(static_cast<uint64_t>(I.D.hd));
+  mix_u64(static_cast<uint64_t>(I.D.v_heads));
+  mix_u64(static_cast<uint64_t>(I.D.kd));
+  mix_u64(static_cast<uint64_t>(I.D.vd));
+  mix_u64(static_cast<uint64_t>(I.D.conv_dim));
+  mix_u64(static_cast<uint64_t>(I.mtp ? 1u : 0u));
+  mix_u64(static_cast<uint64_t>(kern::fast_fp32_math_env_on() ? 1u : 0u));
+  mix_u64(static_cast<uint64_t>(stgs.size()));
+  const bool pf_hi_dense64 = gpu::pf_hi_dense64_env_on();
+  for (Impl* stg : stgs) {
+    if (!stg || !stg->E) continue;
+    const auto& E = *stg->E;
+    mix_u64(static_cast<uint64_t>(stg->n_qsa));
+    mix_u64(static_cast<uint64_t>(stg->n_gdn));
+    mix_u64(static_cast<uint64_t>(E.P.kv_mode));
+    mix_u64(static_cast<uint64_t>(E.P.k_qjl != nullptr ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.kv_page_host_bytes()));
+    mix_u64(static_cast<uint64_t>(E.ple_layer >= 0 ? 1u : 0u));
+    mix_u64(static_cast<uint64_t>(E.lb));
+    mix_u64(static_cast<uint64_t>(E.le));
+    mix_u64(static_cast<uint64_t>(E.L.size()));
+    mix_u64(static_cast<uint64_t>(stg->D.n_expert));
+    mix_u64(static_cast<uint64_t>(stg->D.n_used));
+    // Per-stage MTP drafter identity (full content hash for external drafters, plus embedded/config metadata)
+    mix_u64(static_cast<uint64_t>(stg->mtp ? 1u : 0u));
+    if (stg->mtp) {
+      mix_u64(static_cast<uint64_t>(stg->dmf_embedded ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.mtp_joint_norm ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.draft_with_main_head ? 1u : 0u));
+      mix_u64(static_cast<uint64_t>(stg->sc.drafter_fingerprint.size()));
+      if (!stg->sc.drafter_fingerprint.empty()) {
+        mix(stg->sc.drafter_fingerprint.data(), stg->sc.drafter_fingerprint.size());
+      }
+      if (!stg->dmf_embedded && stg->dmf) {
+        uint64_t dh = 0;
+        {
+          std::lock_guard lk(stg->pfx_drafter_hash_mu);
+          if (stg->pfx_drafter_content_hash == 0) {
+            stg->pfx_drafter_content_hash = gguf::hash_model_files_content(*stg->dmf);
+          }
+          dh = stg->pfx_drafter_content_hash;
+        }
+        mix_u64(dh);
+      }
+    }
+    // Compute-affecting runtime precision, requantization, GDN state, routing, TP/EP, and prefill/Dense-R/Far settings
+    mix_u64(static_cast<uint64_t>(E.cfg.sel.mode));
+    const bool eff_pf_hilo = gpu::pf_resolve_hilo(E.cfg.sel, E.cfg.card.cc_major, E.cfg.card.cc_minor, /*throw_on_invalid=*/false);
+    mix_u64(gpu::pf_compute_env_compat_hash(E.cfg.sel, E.pf_r_gemm_on, E.pf_r_max_rows, pf_hi_dense64,
+                                            E.cfg.card.cc_major, E.cfg.card.cc_minor));
+    const uint64_t flags =
+        (E.cfg.sel.require_batch_invariance ? 1ULL : 0ULL) |
+        (E.cfg.sel.lossless_preset ? 2ULL : 0ULL) |
+        (E.cfg.sel.fast_preset ? 4ULL : 0ULL) |
+        (E.hc_q8_active ? 8ULL : 0ULL) |
+        (stg->gdn_state_fp16 ? 16ULL : 0ULL) |
+        (E.P.gdn_state_f16 != nullptr ? 32ULL : 0ULL) |
+        (E.tp_dense_active ? 64ULL : 0ULL) |
+        (eff_pf_hilo ? 128ULL : 0ULL) |
+        (E.cfg.prefill_allowed ? 256ULL : 0ULL) |
+        (E.pf_r_gemm_on ? 512ULL : 0ULL) |
+        (pf_hi_dense64 ? 1024ULL : 0ULL);
+    mix_u64(flags);
+    mix_u64(static_cast<uint64_t>(E.applied_dense_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.applied_head_rq_fmt));
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_dense_rq.size()));
+    if (!E.cfg.auto_dense_rq.empty()) mix(E.cfg.auto_dense_rq.data(), E.cfg.auto_dense_rq.size());
+    mix_u64(static_cast<uint64_t>(E.cfg.auto_head_rq.size()));
+    if (!E.cfg.auto_head_rq.empty()) mix(E.cfg.auto_head_rq.data(), E.cfg.auto_head_rq.size());
+    uint32_t tau_bits = 0;
+    std::memcpy(&tau_bits, &E.cfg.sel.route_tau, sizeof(tau_bits));
+    mix_u64(static_cast<uint64_t>(tau_bits));
+    mix_u64(static_cast<uint64_t>(E.tp_world));
+    mix_u64(static_cast<uint64_t>(E.tp_rank));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_world));
+    mix_u64(static_cast<uint64_t>(E.cfg.ep_rank));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_topk)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_far_near)));
+    mix_u64(static_cast<uint64_t>(static_cast<int64_t>(E.cfg.sel.pf_lastdead)));
+    auto mix_sorted_vec = [&](const std::vector<std::string>& vec) {
+      std::vector<std::string> sorted = vec;
+      std::sort(sorted.begin(), sorted.end());
+      mix_u64(static_cast<uint64_t>(sorted.size()));
+      for (const auto& s : sorted) {
+        mix_u64(static_cast<uint64_t>(s.size()));
+        if (!s.empty()) mix(s.data(), s.size());
+      }
+    };
+    mix_sorted_vec(E.cfg.sel.opt_in);
+    mix_sorted_vec(E.cfg.sel.disable);
+    mix_sorted_vec(E.cfg.tracks_off);
+  }
+  const auto ads = lora_adapters();
+  mix_u64(static_cast<uint64_t>(ads.size()));
+  for (const auto& ad : ads) {
+    mix_u64(static_cast<uint64_t>(ad.name.size()));
+    mix(ad.name.data(), ad.name.size());
+    uint32_t alpha_bits = 0, scale_bits = 0;
+    std::memcpy(&alpha_bits, &ad.alpha, sizeof(alpha_bits));
+    std::memcpy(&scale_bits, &ad.scale, sizeof(scale_bits));
+    mix_u64((static_cast<uint64_t>(alpha_bits) << 32) | static_cast<uint64_t>(scale_bits));
+    mix_u64(static_cast<uint64_t>(ad.n_pairs));
+    mix_u64(ad.content_hash);
+  }
+  return h ? h : 1ULL;
+}
+
+std::vector<uint8_t> SpecEngine::serialize_prefix_checkpoint(const PrefixCheckpoint& cp) {
+  impl_->require_open();
+  impl_->sync_inflight_tp_commit();
+  auto& I = *impl_;
+  const int orig_dev = I.prepared_device >= 0 ? I.prepared_device : I.E->cfg.device;
+  struct DevRestore {
+    int dev;
+    ~DevRestore() { if (dev >= 0) (void)cudaSetDevice(dev); }
+  } dev_restore{orig_dev};
+  const std::vector<Impl*> stgs = pipeline_ ? I.controller_stages : std::vector<Impl*>{&I};
+  if (cp.stages.size() != stgs.size()) fail("spec: serialize_prefix_checkpoint stage count mismatch");
+
+  std::vector<uint8_t> out;
+  auto wr = [&](const void* p, size_t n) {
+    if (n == 0) return;
+    const size_t at = out.size();
+    out.resize(at + n);
+    std::memcpy(out.data() + at, p, n);
+  };
+  auto wr_u32 = [&](uint32_t v) { wr(&v, sizeof(v)); };
+  auto wr_i32 = [&](int32_t v) { wr(&v, sizeof(v)); };
+  auto wr_u64 = [&](uint64_t v) { wr(&v, sizeof(v)); };
+
+  wr_u32(0x56584350u);  // "VXCP"
+  wr_u32(1u);
+  wr_i32(cp.position);
+  wr_i32(cp.mrope_delta);
+  wr_i32(cp.n_mtp);
+  wr_u32(static_cast<uint32_t>(cp.history.size()));
+  wr(cp.history.data(), cp.history.size() * sizeof(int32_t));
+  wr_u32(static_cast<uint32_t>(cp.pend.size()));
+  for (const auto& a : cp.pend) wr(a.data(), 3 * sizeof(int32_t));
+  wr_u64(static_cast<uint64_t>(cp.mtp_bytes.size()));
+  wr(cp.mtp_bytes.data(), cp.mtp_bytes.size());
+  wr_u32(static_cast<uint32_t>(cp.stages.size()));
+
+  for (size_t si = 0; si < cp.stages.size(); ++si) {
+    Impl* stg = stgs[si];
+    const auto& sp = cp.stages[si];
+    wr_u32(sp.gdn_fp16 ? 1u : 0u);
+    if (cp.on_host) {
+      wr_i32(sp.kv_num_pages);
+      wr_u32(sp.kv_page_bytes);
+      wr_u64(static_cast<uint64_t>(sp.kv_host_bytes.size()));
+      wr(sp.kv_host_bytes.data(), sp.kv_host_bytes.size());
+    } else if (stg && stg->E && stg->E->kv_pool.enabled && stg->n_qsa > 0 && !sp.kv_pages.empty()) {
+      const size_t pb = stg->E->kv_page_host_bytes();
+      std::vector<uint8_t> tmp(sp.kv_pages.size() * pb);
+      stg->E->kv_download_pages(sp.kv_pages, tmp.data());
+      wr_i32(static_cast<int32_t>(sp.kv_pages.size()));
+      wr_u32(static_cast<uint32_t>(pb));
+      wr_u64(static_cast<uint64_t>(tmp.size()));
+      wr(tmp.data(), tmp.size());
+    } else {
+      wr_i32(0);
+      wr_u32(0);
+      wr_u64(0);
+    }
+    wr_u64(static_cast<uint64_t>(sp.gdn_state.size()));
+    wr(sp.gdn_state.data(), sp.gdn_state.size());
+    wr_u64(static_cast<uint64_t>(sp.gdn_conv.size()));
+    wr(sp.gdn_conv.data(), sp.gdn_conv.size() * sizeof(float));
+    wr_u64(static_cast<uint64_t>(sp.ple_hist.size()));
+    wr(sp.ple_hist.data(), sp.ple_hist.size() * sizeof(float));
+    wr_u64(static_cast<uint64_t>(sp.raw_keys.size()));
+    wr(sp.raw_keys.data(), sp.raw_keys.size() * sizeof(float));
+  }
+  return out;
+}
+
+SpecEngine::PrefixCheckpoint SpecEngine::deserialize_prefix_checkpoint(const uint8_t* data, size_t n) const {
+  if (!data || n < 32) fail("spec: deserialize_prefix_checkpoint truncated input");
+  size_t off = 0;
+  auto rd = [&](void* dst, size_t len) {
+    if (len > n - off) fail("spec: deserialize_prefix_checkpoint unexpected EOF");
+    if (len > 0) std::memcpy(dst, data + off, len);
+    off += len;
+  };
+  auto rd_u32 = [&]() { uint32_t v = 0; rd(&v, sizeof(v)); return v; };
+  auto rd_i32 = [&]() { int32_t v = 0; rd(&v, sizeof(v)); return v; };
+  auto rd_u64 = [&]() { uint64_t v = 0; rd(&v, sizeof(v)); return v; };
+
+  const uint32_t magic = rd_u32();
+  const uint32_t ver = rd_u32();
+  if (magic != 0x56584350u || ver != 1u) fail("spec: deserialize_prefix_checkpoint invalid header");
+
+  PrefixCheckpoint cp;
+  cp.on_host = true;
+  cp.position = rd_i32();
+  cp.mrope_delta = rd_i32();
+  cp.n_mtp = rd_i32();
+  const uint32_t nh = rd_u32();
+  if (nh > (1u << 22)) fail("spec: deserialize_prefix_checkpoint history too large");
+  cp.history.resize(nh);
+  rd(cp.history.data(), static_cast<size_t>(nh) * sizeof(int32_t));
+  const uint32_t np = rd_u32();
+  if (np > 1024u) fail("spec: deserialize_prefix_checkpoint pend too large");
+  cp.pend.resize(np);
+  for (uint32_t i = 0; i < np; ++i) rd(cp.pend[i].data(), 3 * sizeof(int32_t));
+  const uint64_t mtp_b = rd_u64();
+  if (mtp_b > n - off) fail("spec: deserialize_prefix_checkpoint mtp_bytes invalid");
+  cp.mtp_bytes.resize(static_cast<size_t>(mtp_b));
+  rd(cp.mtp_bytes.data(), static_cast<size_t>(mtp_b));
+  const uint32_t ns = rd_u32();
+  if (ns == 0 || ns > 64u) fail("spec: deserialize_prefix_checkpoint invalid stage count");
+  cp.stages.resize(ns);
+  for (uint32_t si = 0; si < ns; ++si) {
+    auto& sp = cp.stages[si];
+    sp.gdn_fp16 = (rd_u32() != 0);
+    sp.kv_num_pages = rd_i32();
+    sp.kv_page_bytes = rd_u32();
+    const uint64_t kv_b = rd_u64();
+    if (kv_b > n - off) fail("spec: deserialize_prefix_checkpoint kv_host_bytes invalid");
+    sp.kv_host_bytes.resize(static_cast<size_t>(kv_b));
+    rd(sp.kv_host_bytes.data(), static_cast<size_t>(kv_b));
+    const uint64_t gs_b = rd_u64();
+    if (gs_b > n - off) fail("spec: deserialize_prefix_checkpoint gdn_state invalid");
+    sp.gdn_state.resize(static_cast<size_t>(gs_b));
+    rd(sp.gdn_state.data(), static_cast<size_t>(gs_b));
+    const uint64_t gc_n = rd_u64();
+    if (gc_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint gdn_conv invalid");
+    sp.gdn_conv.resize(static_cast<size_t>(gc_n));
+    rd(sp.gdn_conv.data(), static_cast<size_t>(gc_n) * sizeof(float));
+    const uint64_t ph_n = rd_u64();
+    if (ph_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint ple_hist invalid");
+    sp.ple_hist.resize(static_cast<size_t>(ph_n));
+    rd(sp.ple_hist.data(), static_cast<size_t>(ph_n) * sizeof(float));
+    const uint64_t rk_n = rd_u64();
+    if (rk_n > (n - off) / sizeof(float)) fail("spec: deserialize_prefix_checkpoint raw_keys invalid");
+    sp.raw_keys.resize(static_cast<size_t>(rk_n));
+    rd(sp.raw_keys.data(), static_cast<size_t>(rk_n) * sizeof(float));
+  }
+  if (off != n) fail("spec: deserialize_prefix_checkpoint trailing bytes");
+  return cp;
 }
 
 void SpecEngine::set_kv_evict_callback(std::function<int(int)> cb) {
@@ -5411,17 +7029,87 @@ void SpecEngine::set_kv_evict_callback(std::function<int(int)> cb) {
 
 uint64_t SpecEngine::release_prefill_workspace() {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   if (pipeline_) return pipeline_->release_prefill_workspace();
   return impl_->eng ? impl_->eng->release_prefill_workspace() : 0;
 }
 
 void SpecEngine::acquire_prefill_workspace() {
   impl_->require_open();
+  impl_->sync_inflight_tp_commit();
   if (pipeline_) {
     pipeline_->acquire_prefill_workspace();
     return;
   }
   if (impl_->eng) impl_->eng->acquire_prefill_workspace();
+}
+
+bool SpecEngine::set_lora_scale(const std::string& name_or_idx, float scale) {
+  impl_->require_open();
+  if (pipeline_) {
+    const size_t ns = pipeline_->n_stages();
+    if (ns == 0) return false;
+    // Snapshot original per-stage scales for the resolved adapter before mutating any stage.
+    std::vector<int> resolved_idx(ns, -1);
+    std::vector<float> prev_scales(ns, 0.0f);
+    for (size_t k = 0; k < ns; ++k) {
+      const auto ads = pipeline_->stage(k).lora_adapters();
+      if (ads.empty()) return false;
+      int ti = -1;
+      char* end = nullptr;
+      const long parsed = std::strtol(name_or_idx.c_str(), &end, 10);
+      if (end && end != name_or_idx.c_str() && *end == '\0' && parsed >= 0 &&
+          static_cast<size_t>(parsed) < ads.size()) {
+        ti = static_cast<int>(parsed);
+      } else {
+        for (size_t i = 0; i < ads.size(); ++i) {
+          if (ads[i].name == name_or_idx || ads[i].path == name_or_idx) {
+            ti = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (ti < 0) return false;
+      resolved_idx[k] = ti;
+      prev_scales[k] = ads[static_cast<size_t>(ti)].scale;
+    }
+    auto rollback_stages = [&](size_t upto_inclusive) {
+      bool all_ok = true;
+      for (size_t j = 0; j <= upto_inclusive && j < ns; ++j) {
+        bool rb = false;
+        try {
+          rb = pipeline_->stage(j).set_lora_scale(std::to_string(resolved_idx[j]), prev_scales[j]);
+        } catch (...) {
+          rb = false;
+        }
+        if (!rb) all_ok = false;
+      }
+      if (!all_ok) {
+        throw DeviceFaultError(-1, "spec: LoRA scale rollback failed across pipeline stages");
+      }
+    };
+    for (size_t k = 0; k < ns; ++k) {
+      bool ok = false;
+      try {
+        ok = pipeline_->stage(k).set_lora_scale(std::to_string(resolved_idx[k]), scale);
+      } catch (...) {
+        rollback_stages(k);
+        throw;
+      }
+      if (!ok) {
+        rollback_stages(k);
+        return false;
+      }
+    }
+    return true;
+  }
+  return impl_->eng ? impl_->eng->set_lora_scale(name_or_idx, scale) : false;
+}
+
+std::vector<lora::AdapterInfo> SpecEngine::lora_adapters() const {
+  if (!impl_) return {};
+  if (pipeline_ && pipeline_->n_stages() > 0) return pipeline_->stage(0).lora_adapters();
+  return impl_->eng ? impl_->eng->lora_adapters() : std::vector<lora::AdapterInfo>{};
 }
 
 

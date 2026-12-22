@@ -13,21 +13,23 @@ fi
 
 BUILD_DIR="${1:-build-verify}"
 ARCH_PACK="${2:-}"
-CUDA_ARCH="${3:-native}"
+CUDA_ARCH="${3:-}"
 DFLASH2="${4:-ON}"
 
 EXTRA_ARGS=()
 if [ -n "${ARCH_PACK}" ]; then
   EXTRA_ARGS+=("-DCX_ARCH_PACK=${ARCH_PACK}")
 fi
+if [ -n "${CUDA_ARCH}" ]; then
+  EXTRA_ARGS+=("-DCX_CUDA_ARCH=${CUDA_ARCH}")
+fi
 if command -v ninja >/dev/null 2>&1; then
   EXTRA_ARGS+=("-G" "Ninja")
 fi
 
-echo "[cx_verify] Configuring build=${BUILD_DIR} pack=${ARCH_PACK:-<fork-default>} arch=${CUDA_ARCH} dflash2=${DFLASH2}"
+echo "[cx_verify] Configuring build=${BUILD_DIR} pack=${ARCH_PACK:-<fork-default>} arch=${CUDA_ARCH:-<fork-default>} dflash2=${DFLASH2}"
 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCX_CUDA_ARCH="${CUDA_ARCH}" \
   -DCX_ENABLE_DFLASH2="${DFLASH2}" \
   "${EXTRA_ARGS[@]}"
 

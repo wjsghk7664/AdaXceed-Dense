@@ -23,9 +23,13 @@ inline constexpr uint32_t kKvTypeFp8E4M3 = 25;  // FP8 (e4m3) KV store (hardware
 inline constexpr int kKvQ8Group = 64;       // values per scale
 inline constexpr int kKvQ8ScaleBytes = 2;   // fp16 scale per group (ledger: StateConfig::kv_group_scale_bytes)
 
-__device__ __forceinline__ uint16_t kvq8_scale_bits(float amax) { return __half_as_ushort(__float2half_rn(amax / 127.0f)); }
+__device__ __forceinline__ uint16_t kvq8_scale_bits(float amax) {
+  if (!isfinite(amax) || amax <= 0.f) return 0u;
+  const float sc = fminf(amax * (1.0f / 127.0f), 65504.0f);
+  return __half_as_ushort(__float2half_rn(sc));
+}
 __device__ __forceinline__ int8_t kvq8_code(float x, float s) {
-  if (!(s > 0.f)) return 0;
+  if (!isfinite(x) || !isfinite(s) || !(s > 0.f)) return 0;
   int q = __float2int_rn(x / s);
   q = q < -127 ? -127 : (q > 127 ? 127 : q);
   return static_cast<int8_t>(q);
@@ -47,27 +51,100 @@ __device__ __forceinline__ void kvq8_store_row(int8_t* codes, __half* scales, in
 }
 // value e (any element) as float
 __device__ __forceinline__ float kvq8_get(const int8_t* codes, const __half* scales, int64_t e) {
-  return static_cast<float>(codes[e]) * __half2float(scales[e >> 6]);
+  const float s_raw = __half2float(scales[e >> 6]);
+  const float s = isfinite(s_raw) ? s_raw : 0.0f;
+  return static_cast<float>(codes[e]) * s;
 }
 // 8 consecutive values from e (e % 8 == 0: one group, 8-byte aligned) as floats
 __device__ __forceinline__ void kvq8_load8(const int8_t* codes, const __half* scales, int64_t e, float (&f)[8]) {
   const uint2 c = __ldg(reinterpret_cast<const uint2*>(codes + e));
-  const float s = __half2float(__ldg(scales + (e >> 6)));
+  const float s_raw = __half2float(__ldg(scales + (e >> 6)));
+  const float s = isfinite(s_raw) ? s_raw : 0.0f;
 #pragma unroll
   for (int k = 0; k < 4; ++k) {
     f[k] = static_cast<float>(static_cast<int8_t>(c.x >> (8 * k))) * s;
     f[4 + k] = static_cast<float>(static_cast<int8_t>(c.y >> (8 * k))) * s;
   }
 }
+// Fast zero-cancellation int8x8 -> 4 half2 words (IEEE-754 exact: 7-bit int8 * 11-bit fp16 scale <= 18 bits):
+// raw = 1024 + (q + 128), h_int = raw - 1152 = exact q in [-128..127], out = h_int * scale.
+__device__ __forceinline__ uint4 kvq8_u2_to_half8(uint32_t w0, uint32_t w1, __half scale) {
+  const uint16_t sb = __half_as_ushort(scale);
+  const __half s_clean = ((sb & 0x7c00u) == 0x7c00u) ? __ushort_as_half(0u) : scale;
+  const __half2 sc2 = __halves2half2(s_clean, s_clean);
+  const uint32_t c1152 = 0x64806480u;
+  const __half2 h1152 = *reinterpret_cast<const __half2*>(&c1152);
+  auto dec2 = [&](uint32_t ux, uint32_t sel) -> uint32_t {
+    const uint32_t raw = __byte_perm(ux, 0x64646464u, sel);
+    const __half2 h = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&raw), h1152), sc2);
+    return *reinterpret_cast<const uint32_t*>(&h);
+  };
+  const uint32_t u0 = w0 ^ 0x80808080u;
+  const uint32_t u1 = w1 ^ 0x80808080u;
+  return make_uint4(dec2(u0, 0x4140u), dec2(u0, 0x4342u), dec2(u1, 0x4140u), dec2(u1, 0x4342u));
+}
+
 // 8 consecutive values from e as 4 half2 words (fp16(code * s)) - used by the fp16 tensor-core attention paths
 __device__ __forceinline__ uint4 kvq8_half8(const int8_t* codes, const __half* scales, int64_t e) {
-  float f[8];
-  kvq8_load8(codes, scales, e, f);
-  auto pair = [&](int k) {
-    return static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f[2 * k]))) |
-           (static_cast<uint32_t>(__half_as_ushort(__float2half_rn(f[2 * k + 1]))) << 16);
-  };
-  return make_uint4(pair(0), pair(1), pair(2), pair(3));
+  const uint2 c = __ldg(reinterpret_cast<const uint2*>(codes + e));
+  const __half s = __ldg(scales + (e >> 6));
+  return kvq8_u2_to_half8(c.x, c.y, s);
+}
+
+// Quantize a lane's 8 query dims into a 64-element (8-lane subgroup) symmetric int8 vector + fp32 subgroup scale
+// for vectorized __dp4a INT8 KV attention (replaces 96 fp32 qv regs with 36 regs and removes I2F/FMUL from the K loop).
+__device__ __forceinline__ void kvq8_quant_q_sub64(const float (&qf)[8], int2& q_i8, float& q_scale) {
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(qf[i]));
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 8));
+  const float s = (isfinite(amax) && amax > 0.0f) ? (amax * (1.0f / 127.0f)) : 0.0f;
+  const float inv = s > 0.0f ? (1.0f / s) : 0.0f;
+  q_scale = s;
+  uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    int q0 = s > 0.0f ? __float2int_rn(qf[i] * inv) : 0;
+    q0 = q0 < -127 ? -127 : (q0 > 127 ? 127 : q0);
+    w0 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) << (8 * i));
+    int q1 = s > 0.0f ? __float2int_rn(qf[4 + i] * inv) : 0;
+    q1 = q1 < -127 ? -127 : (q1 > 127 ? 127 : q1);
+    w1 |= (static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << (8 * i));
+  }
+  q_i8.x = static_cast<int>(w0);
+  q_i8.y = static_cast<int>(w1);
+}
+
+// Load raw 8 int8 K codes + fp32 subgroup scale without per-element I2F/FMUL dequantization.
+__device__ __forceinline__ void kvq8_load8_raw(const int8_t* codes, const __half* scales, int64_t e,
+                                               uint2& k_raw, float& k_scale) {
+  k_raw = __ldg(reinterpret_cast<const uint2*>(codes + e));
+  const float s_raw = __half2float(__ldg(scales + (e >> 6)));
+  k_scale = isfinite(s_raw) ? s_raw : 0.0f;
+}
+
+// Warp-level 256-dim dot product via __dp4a over four 64-element (8-lane) scale groups.
+__device__ __forceinline__ float kvq8_dot_dp4a_sub64(int2 q_i8, float q_scale, uint2 k_raw, float k_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+  int dot = __dp4a(q_i8.x, static_cast<int>(k_raw.x), 0);
+  dot = __dp4a(q_i8.y, static_cast<int>(k_raw.y), dot);
+#else
+  int dot = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    dot += static_cast<int>(static_cast<int8_t>((q_i8.x >> (8 * i)) & 0xff)) *
+           static_cast<int>(static_cast<int8_t>((k_raw.x >> (8 * i)) & 0xff));
+    dot += static_cast<int>(static_cast<int8_t>((q_i8.y >> (8 * i)) & 0xff)) *
+           static_cast<int>(static_cast<int8_t>((k_raw.y >> (8 * i)) & 0xff));
+  }
+#endif
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o, 8);
+  float gsum = static_cast<float>(dot) * (q_scale * k_scale);
+  gsum += __shfl_xor_sync(0xffffffffu, gsum, 8);
+  gsum += __shfl_xor_sync(0xffffffffu, gsum, 16);
+  return gsum;
 }
 
 // FP8 (e4m3) KV conversion & cache helpers (hardware cvt on sm_89+, exact software e4m3 on sm_70)
@@ -95,10 +172,13 @@ __device__ __forceinline__ uint32_t kvfp8_unpack2(uint16_t packed) {
 #endif
 }
 
-__device__ __forceinline__ uint16_t kvfp8_scale_bits(float amax) { return __half_as_ushort(__float2half_rn(amax / 448.0f)); }
+__device__ __forceinline__ uint16_t kvfp8_scale_bits(float amax) {
+  if (!isfinite(amax) || amax <= 0.f) return 0u;
+  return __half_as_ushort(__float2half_rn(fminf(amax * (1.0f / 448.0f), 65504.0f)));
+}
 
 __device__ __forceinline__ uint8_t kvfp8_code(float x, float s) {
-  if (!(s > 0.f)) return 0u;
+  if (!isfinite(x) || !isfinite(s) || !(s > 0.f)) return 0u;
   return static_cast<uint8_t>(kvfp8_pack2(x / s, 0.0f) & 0xffu);
 }
 
@@ -117,12 +197,15 @@ __device__ __forceinline__ void kvfp8_store_row(uint8_t* codes, __half* scales, 
 
 __device__ __forceinline__ float kvfp8_get(const uint8_t* codes, const __half* scales, int64_t e) {
   const uint32_t u = kvfp8_unpack2(static_cast<uint16_t>(codes[e]));
-  return __half2float(__ushort_as_half(static_cast<uint16_t>(u & 0xffffu))) * __half2float(scales[e >> 6]);
+  const float s_raw = __half2float(scales[e >> 6]);
+  const float s = isfinite(s_raw) ? s_raw : 0.0f;
+  return __half2float(__ushort_as_half(static_cast<uint16_t>(u & 0xffffu))) * s;
 }
 
 __device__ __forceinline__ void kvfp8_load8(const uint8_t* codes, const __half* scales, int64_t e, float (&f)[8]) {
   const uint2 c = __ldg(reinterpret_cast<const uint2*>(codes + e));
-  const float s = __half2float(__ldg(scales + (e >> 6)));
+  const float s_raw = __half2float(__ldg(scales + (e >> 6)));
+  const float s = isfinite(s_raw) ? s_raw : 0.0f;
   auto unpack2_f = [&](uint16_t pk, float& o0, float& o1) {
     const uint32_t u = kvfp8_unpack2(pk);
     const float2 p = __half22float2(*reinterpret_cast<const __half2*>(&u));

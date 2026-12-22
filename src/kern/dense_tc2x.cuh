@@ -593,7 +593,10 @@ inline void tx_init_ep_device() {
   if (sm_out <= tc2_max_blk_smem()) (void)tc2v3::tc2_prepare<T_Q6_K, 1, EP>(sm_out);
 }
 
-inline void tx_init_device() {
+void tx_init_device() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return;
+#else
   static std::mutex mu;
   static std::vector<int> devs;
   int dev = 0;
@@ -606,6 +609,7 @@ inline void tx_init_device() {
   }
   tx_init_ep_device<EpStore>();
   tx_init_ep_device<EpInject>();
+#endif
 }
 
 template <int F>
@@ -664,25 +668,37 @@ inline int tx_cc() {
 }
 inline bool tx_is_sm70() { return tx_cc() == 70; }
 inline bool tx_has_tc() { return tx_cc() >= 70; }
-inline bool tx_on() {
+bool tx_on() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return false;
+#else
   const char* e = std::getenv("VX_TC2_EXT");
   if (e && *e) return e[0] != '0' && tx_has_tc();
   return tx_is_sm70();
+#endif
 }
-inline bool l2_txq_on() {
+bool l2_txq_on() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return false;
+#else
   const char* e = std::getenv("VX_L2_TXQ");
   if (e && *e) return e[0] != '0' && tx_has_tc();
   return tx_is_sm70();
+#endif
 }
 inline bool tx_r16_on() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return false;
+#else
   static const int env = [] {
     const char* e = std::getenv("VX_TC2_R16");
     return (e && *e) ? (e[0] != '0' ? 1 : 0) : -1;
   }();
   if (env >= 0) return env != 0 && tx_has_tc();
   return tx_is_sm70();
+#endif
 }
-inline bool tx_winner(int type, int K, int M, int R) {
+bool tx_winner(int type, int K, int M, int R) {
   if (R == 16) {
     if (!tx_on() || !tx_r16_on()) return false;
     if (type != T_Q4_K && type != T_Q5_K && type != T_Q6_K && type != T_IQ4_XS) return false;
@@ -741,7 +757,11 @@ inline int tx_tp4_q6k_mode(int K, int M, int R) {
   return 0;
 }
 template <class EP>
-inline bool tx_dispatch(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
+inline bool tx_dispatch_tpl(int type, const GemvArgs& a, int R, const EP& ep, cudaStream_t st) {
+#if defined(CX_ARCH_PACK_AMPERE)
+  (void)type; (void)a; (void)R; (void)ep; (void)st;
+  return false;
+#else
   if ((!tx_on() && !l2_txq_on()) || a.ncols % 256 != 0) return false;
   if constexpr (!std::is_same_v<EP, EpStore>) {
     if (R > 8) return false;
@@ -792,6 +812,7 @@ inline bool tx_dispatch(int type, const GemvArgs& a, int R, const EP& ep, cudaSt
     }
   }
   return true;
+#endif
 }
 
 }  // namespace vx::kern::dense::tc2x

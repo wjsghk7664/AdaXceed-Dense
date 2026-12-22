@@ -15,6 +15,7 @@
 #include <string>
 #include <thread>
 
+#include "core/cuda_arch_compat.h"
 #include "probe/probe.h"
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -87,7 +88,25 @@ struct Nvml {
   }
   bool load() {
 #if defined(_WIN32)
-    lib = LoadLibraryA("nvml.dll");
+    auto load_nvml_w = []() -> HMODULE {
+      if (HMODULE h = LoadLibraryW(L"nvml.dll")) return h;
+      wchar_t sys_dir[MAX_PATH] = {};
+      if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+        if (HMODULE h = LoadLibraryW((std::wstring(sys_dir) + L"\\nvml.dll").c_str())) return h;
+      }
+      for (const wchar_t* env_k : {L"ProgramW6432", L"ProgramFiles"}) {
+        DWORD need = GetEnvironmentVariableW(env_k, nullptr, 0);
+        if (need == 0) continue;
+        std::wstring base(static_cast<size_t>(need), L'\0');
+        const DWORD got = GetEnvironmentVariableW(env_k, base.data(), need);
+        if (got > 0 && got < need) {
+          base.resize(static_cast<size_t>(got));
+          if (HMODULE h = LoadLibraryW((base + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str())) return h;
+        }
+      }
+      return nullptr;
+    };
+    lib = load_nvml_w();
 #else
     lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -215,32 +234,8 @@ std::string arch_mismatch_message(int cc_major, int cc_minor) {
 
 bool compiled_arch_list_supports(int cc_major, int cc_minor) {
 #if defined(VX_COMPILED_CUDA_ARCHS)
-  const std::string csv(VX_COMPILED_CUDA_ARCHS);
-  if (csv.empty()) return true;
-  const int cc = cc_major * 10 + cc_minor;
-  size_t pos = 0;
-  bool parsed_any = false;
-  while (pos <= csv.size()) {
-    const size_t nxt = csv.find_first_of(",;", pos);
-    const std::string item = csv.substr(pos, nxt == std::string::npos ? std::string::npos : (nxt - pos));
-    pos = nxt == std::string::npos ? (csv.size() + 1) : (nxt + 1);
-    if (item.empty()) continue;
-    size_t dg = 0;
-    while (dg < item.size() && item[dg] >= '0' && item[dg] <= '9') ++dg;
-    if (dg == 0) continue;
-    parsed_any = true;
-    const int num = std::stoi(item.substr(0, dg));
-    const std::string rest = item.substr(dg);
-    if (rest.find("virtual") != std::string::npos) {
-      if (cc >= num) return true;  // PTX virtual target JITs forward to >= num
-    } else if (rest.find("real") != std::string::npos) {
-      if (cc == num) return true;
-    } else {
-      // Bare arch token includes both sm_XX and compute_XX PTX
-      if (cc >= num) return true;
-    }
-  }
-  return !parsed_any;
+  return core::cuda_arch_list_supports(cc_major, cc_minor, /*min_arch=*/0, VX_COMPILED_CUDA_ARCHS,
+                                       /*empty_means_supported=*/true);
 #else
   (void)cc_major;
   (void)cc_minor;
@@ -364,9 +359,37 @@ void wakeup_hbm_d2d(void* d1, const void* d0, size_t copy_bytes, cudaStream_t st
 struct ScopedCudaDevice {
   int saved = -1;
   bool have = false;
-  ScopedCudaDevice() { have = (cudaGetDevice(&saved) == cudaSuccess); if (!have) (void)cudaGetLastError(); }
+  static bool thread_has_active_cuda_ctx() {
+    using CuCtxGetCurrentFn = int (*)(void**);
+    static CuCtxGetCurrentFn fn = []() -> CuCtxGetCurrentFn {
+#if defined(_WIN32)
+      HMODULE h = GetModuleHandleW(L"nvcuda.dll");
+      if (!h) return nullptr;
+      return reinterpret_cast<CuCtxGetCurrentFn>(reinterpret_cast<void*>(GetProcAddress(h, "cuCtxGetCurrent")));
+#else
+      void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+      if (!h) return nullptr;
+      auto p = reinterpret_cast<CuCtxGetCurrentFn>(dlsym(h, "cuCtxGetCurrent"));
+      dlclose(h);
+      return p;
+#endif
+    }();
+    if (!fn) return false;
+    void* ctx = nullptr;
+    return fn(&ctx) == 0 && ctx != nullptr;
+  }
+  ScopedCudaDevice() {
+    if (thread_has_active_cuda_ctx()) {
+      have = (cudaGetDevice(&saved) == cudaSuccess);
+      if (!have) (void)cudaGetLastError();
+    }
+  }
   ~ScopedCudaDevice() {
-    if (have && cudaSetDevice(saved) != cudaSuccess) (void)cudaGetLastError();
+    if (have) {
+      int cur = -1;
+      const bool same = (cudaGetDevice(&cur) == cudaSuccess && cur == saved);
+      if (!same && cudaSetDevice(saved) != cudaSuccess) (void)cudaGetLastError();
+    }
   }
 };
 
@@ -433,48 +456,72 @@ LinkMeasure measure_link(const GpuInfo& g, const platform::CpuInfo& ci, const Op
   if (dev_ok && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
       cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
     // PCIe ASPM L0s/L1 wakeup transfer before timing
-    cudaMemcpyAsync(dev, host, std::min<size_t>(link_bytes, 16ull << 20), cudaMemcpyHostToDevice, st);
-    cudaStreamSynchronize(st);
-    auto timed = [&](bool h2d) {
-      const int reps = 4;
-      cudaMemcpyAsync(h2d ? dev : host, h2d ? host : dev, link_bytes,
-                      h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, st);
-      cudaEventRecord(e0, st);
-      for (int k = 0; k < reps; ++k)
-        cudaMemcpyAsync(h2d ? dev : host, h2d ? host : dev, link_bytes,
-                        h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, st);
-      cudaEventRecord(e1, st);
-      cudaEventSynchronize(e1);
-      float ms = 0;
-      cudaEventElapsedTime(&ms, e0, e1);
-      return ms > 0 ? static_cast<double>(link_bytes) * reps / (ms * 1e-3) / 1e9 : 0.0;
-    };
-    lm.h2d_gbs = timed(true);
-    lm.d2h_gbs = timed(false);
-    const size_t half = hbm_bytes / 2;
-    if (half > 0) {
-      void* d0 = dev;
-      void* d1 = static_cast<char*>(dev) + half;
-      // Explicit >= 60 ms HBM wakeup loop so an idle P8 GPU (e.g. V100 405 MHz HBM) ramps to P0 (877 MHz) before timing.
-      wakeup_hbm_d2d(d1, d0, half, st, e0, e1);
-      constexpr int hbm_reps = 2;
-      cudaMemcpyAsync(d1, d0, half, cudaMemcpyDeviceToDevice, st);
-      cudaEventRecord(e0, st);
-      for (int k = 0; k < hbm_reps; ++k)
-        cudaMemcpyAsync(d1, d0, half, cudaMemcpyDeviceToDevice, st);
-      cudaEventRecord(e1, st);
-      cudaEventSynchronize(e1);
-      float ms_hbm = 0.0f;
-      cudaEventElapsedTime(&ms_hbm, e0, e1);
-      if (ms_hbm > 0.0f)
-        lm.hbm_gbs = 2.0 * static_cast<double>(half) * hbm_reps / (ms_hbm * 1e-3) / 1e9;
+    if (cudaMemcpyAsync(dev, host, std::min<size_t>(link_bytes, 16ull << 20), cudaMemcpyHostToDevice, st) == cudaSuccess &&
+        cudaStreamSynchronize(st) == cudaSuccess) {
+      auto timed = [&](bool h2d) -> double {
+        const int reps = 4;
+        const auto kind = h2d ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
+        void* dst = h2d ? dev : host;
+        const void* src = h2d ? host : dev;
+        if (cudaMemcpyAsync(dst, src, link_bytes, kind, st) != cudaSuccess ||
+            cudaEventRecord(e0, st) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return 0.0;
+        }
+        for (int k = 0; k < reps; ++k) {
+          if (cudaMemcpyAsync(dst, src, link_bytes, kind, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0.0;
+          }
+        }
+        float ms = 0;
+        if (cudaEventRecord(e1, st) != cudaSuccess || cudaEventSynchronize(e1) != cudaSuccess ||
+            cudaEventElapsedTime(&ms, e0, e1) != cudaSuccess) {
+          (void)cudaGetLastError();
+          return 0.0;
+        }
+        return ms > 0 ? static_cast<double>(link_bytes) * reps / (ms * 1e-3) / 1e9 : 0.0;
+      };
+      lm.h2d_gbs = timed(true);
+      lm.d2h_gbs = timed(false);
+      const size_t half = hbm_bytes / 2;
+      if (half > 0) {
+        void* d0 = dev;
+        void* d1 = static_cast<char*>(dev) + half;
+        // Explicit >= 60 ms HBM wakeup loop so an idle P8 GPU (e.g. V100 405 MHz HBM) ramps to P0 (877 MHz) before timing.
+        wakeup_hbm_d2d(d1, d0, half, st, e0, e1);
+        constexpr int hbm_reps = 2;
+        bool hbm_ok = (cudaMemcpyAsync(d1, d0, half, cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                       cudaEventRecord(e0, st) == cudaSuccess);
+        for (int k = 0; hbm_ok && k < hbm_reps; ++k)
+          hbm_ok = (cudaMemcpyAsync(d1, d0, half, cudaMemcpyDeviceToDevice, st) == cudaSuccess);
+        float ms_hbm = 0.0f;
+        if (hbm_ok && cudaEventRecord(e1, st) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+            cudaEventElapsedTime(&ms_hbm, e0, e1) == cudaSuccess && ms_hbm > 0.0f) {
+          lm.hbm_gbs = 2.0 * static_cast<double>(half) * hbm_reps / (ms_hbm * 1e-3) / 1e9;
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
+      const int n_small = 200;
+      if (cudaMemcpy(dev, host, 4096, cudaMemcpyHostToDevice) == cudaSuccess) {
+        const uint64_t t0 = platform::now_ns();
+        bool small_ok = true;
+        for (int k = 0; k < n_small; ++k) {
+          if (cudaMemcpy(dev, host, 4096, cudaMemcpyHostToDevice) != cudaSuccess) {
+            small_ok = false;
+            (void)cudaGetLastError();
+            break;
+          }
+        }
+        if (small_ok) lm.small_copy_us = static_cast<double>(platform::now_ns() - t0) * 1e-3 / n_small;
+      } else {
+        (void)cudaGetLastError();
+      }
+      measure_mapped_handshake(lm, st);
+    } else {
+      (void)cudaGetLastError();
     }
-    const int n_small = 200;
-    cudaMemcpy(dev, host, 4096, cudaMemcpyHostToDevice);
-    const uint64_t t0 = platform::now_ns();
-    for (int k = 0; k < n_small; ++k) cudaMemcpy(dev, host, 4096, cudaMemcpyHostToDevice);
-    lm.small_copy_us = static_cast<double>(platform::now_ns() - t0) * 1e-3 / n_small;
-    measure_mapped_handshake(lm, st);
   }
   if (e0) cudaEventDestroy(e0);
   if (e1) cudaEventDestroy(e1);
@@ -564,6 +611,9 @@ void probe_gpus(Result& r, const Options& o) {
         const cudaError_t me = cudaMemGetInfo(&fr, &tot);
         if (me == cudaSuccess) {
           g.vram_free = fr;
+          if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(tot);
+          }
           have_free = true;
         } else {
           (void)cudaGetLastError();
@@ -596,19 +646,35 @@ void probe_gpus(Result& r, const Options& o) {
                    arch_mismatch_message(g.cc_major, g.cc_minor);
       }
     }
+    bool nvml_mem_failed = false;
     if (nvml_h) {
-      if (!dev_set && nvml.memory_info) {
+      if (nvml.memory_info) {
         NvmlMemory mem{};
         if (nvml.memory_info(nvml_h, &mem) == 0) {
-          g.vram_free = mem.free;
-          have_free = true;
+          if (!dev_set) {
+            g.vram_free = mem.free;
+            have_free = true;
+          } else {
+#if defined(_WIN32)
+            // Keep Windows WDDM free VRAM consistent between measure_links=true and measure_links=false:
+            // bound cudaMemGetInfo against NVML physical free so desktop occupancy is never undercounted.
+            if (mem.free > 0 && static_cast<uint64_t>(mem.free) < g.vram_free) {
+              g.vram_free = static_cast<uint64_t>(mem.free);
+            }
+#endif
+          }
+          if (mem.total > 0 && static_cast<uint64_t>(mem.total) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(mem.total);
+          }
+        } else if (!dev_set) {
+          nvml_mem_failed = true;
         }
       }
       unsigned v = 0;
-      if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0) g.pcie_gen = static_cast<int>(v);
-      if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0) g.pcie_width = static_cast<int>(v);
-      if (nvml.max_gen && nvml.max_gen(nvml_h, &v) == 0) g.pcie_gen_max = static_cast<int>(v);
-      if (nvml.max_width && nvml.max_width(nvml_h, &v) == 0) g.pcie_width_max = static_cast<int>(v);
+      if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen = static_cast<int>(v);
+      if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0 && v > 0) g.pcie_width = static_cast<int>(v);
+      if (nvml.max_gen && nvml.max_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen_max = static_cast<int>(v);
+      if (nvml.max_width && nvml.max_width(nvml_h, &v) == 0 && v > 0) g.pcie_width_max = static_cast<int>(v);
       if (o.measure_links && dev_selected && dev_set && g.error.empty() && g.vram_free >= (16ull << 20) &&
           g.pcie_gen > 0 && g.pcie_gen_max > 0 && g.pcie_gen < g.pcie_gen_max) {
         void *wh = nullptr, *wd = nullptr;
@@ -619,12 +685,12 @@ void probe_gpus(Result& r, const Options& o) {
           }
           cudaFreeHost(wh);
         }
-        if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0) g.pcie_gen = static_cast<int>(v);
-        if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0) g.pcie_width = static_cast<int>(v);
+        if (nvml.cur_gen && nvml.cur_gen(nvml_h, &v) == 0 && v > 0) g.pcie_gen = static_cast<int>(v);
+        if (nvml.cur_width && nvml.cur_width(nvml_h, &v) == 0 && v > 0) g.pcie_width = static_cast<int>(v);
       }
-      if (nvml.power_limit && nvml.power_limit(nvml_h, &v) == 0) g.power_limit_w = v / 1000.0;
-      if (nvml.max_clock && nvml.max_clock(nvml_h, 1, &v) == 0) g.sm_clock_max_mhz = static_cast<int>(v);
-      if (nvml.max_clock && nvml.max_clock(nvml_h, 2, &v) == 0) g.mem_clock_max_mhz = static_cast<int>(v);
+      if (nvml.power_limit && nvml.power_limit(nvml_h, &v) == 0 && v > 0) g.power_limit_w = v / 1000.0;
+      if (nvml.max_clock && nvml.max_clock(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_max_mhz = static_cast<int>(v);
+      if (nvml.max_clock && nvml.max_clock(nvml_h, 2, &v) == 0 && v > 0) g.mem_clock_max_mhz = static_cast<int>(v);
       if (nvml.clock_info && nvml.clock_info(nvml_h, 1, &v) == 0 && v > 0) g.sm_clock_cur_mhz = static_cast<int>(v);
       int cur = -1, pend = -1;
       if (nvml.driver_model && nvml.driver_model(nvml_h, &cur, &pend) == 0)
@@ -635,9 +701,10 @@ void probe_gpus(Result& r, const Options& o) {
       g.driver_model = p.tccDriver ? "TCC" : "WDDM";
     }
 #endif
-    if (!have_free && !o.measure_links && !have_nvml && dev_selected && g.error.empty()) {
-      // Fallback ONLY when NVML itself is unavailable (e.g. WSL2 / Jetson iGPU) AND d is in the requested device set:
-      // never create CUDA contexts on unselected GPUs or when NVML is loaded on multi-GPU hosts.
+    if (!have_free && !o.measure_links && (!have_nvml || !nvml_h || nvml_mem_failed) && dev_selected && g.error.empty()) {
+      // Fallback ONLY when NVML itself or per-device NVML memory telemetry is unavailable (e.g. WSL2 / Jetson iGPU /
+      // unlocked CMP 170HX patched drivers) AND d is in the requested device set: never create CUDA contexts on
+      // unselected GPUs or when NVML works normally on multi-GPU hosts.
       const cudaError_t se = cudaSetDevice(d);
       if (se == cudaSuccess) {
         dev_set = true;
@@ -646,6 +713,9 @@ void probe_gpus(Result& r, const Options& o) {
         const cudaError_t me = cudaMemGetInfo(&fr, &tot);
         if (me == cudaSuccess) {
           g.vram_free = fr;
+          if (tot > 0 && static_cast<uint64_t>(tot) > g.vram_total) {
+            g.vram_total = static_cast<uint64_t>(tot);
+          }
           have_free = true;
         } else {
           (void)cudaGetLastError();
@@ -747,37 +817,51 @@ void measure_device_bandwidth(int dev, double& h2d_gbs, double& d2h_gbs, double&
       cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
     void* d0 = dev_buf;
     void* d1 = static_cast<char*>(dev_buf) + hbm_bytes;
-    cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(e0, st);
-    cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st);
-    cudaEventRecord(e1, st);
-    cudaEventSynchronize(e1);
-    float ms_h2d = 0.0f;
-    cudaEventElapsedTime(&ms_h2d, e0, e1);
-    if (ms_h2d > 0.0f) h2d_gbs = static_cast<double>(link_bytes) * 2.0 / (ms_h2d * 1e-3) / 1e9;
-
-    cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st);
-    cudaEventRecord(e0, st);
-    cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st);
-    cudaEventRecord(e1, st);
-    cudaEventSynchronize(e1);
-    float ms_d2h = 0.0f;
-    cudaEventElapsedTime(&ms_d2h, e0, e1);
-    if (ms_d2h > 0.0f) d2h_gbs = static_cast<double>(link_bytes) * 2.0 / (ms_d2h * 1e-3) / 1e9;
-
-    cudaMemsetAsync(d0, 1, hbm_bytes, st);
-    wakeup_hbm_d2d(d1, d0, hbm_bytes, st, e0, e1);
-    cudaMemcpyAsync(d1, d0, hbm_bytes, cudaMemcpyDeviceToDevice, st);
-    cudaEventRecord(e0, st);
-    for (int i = 0; i < 4; ++i)
-      cudaMemcpyAsync(d1, d0, hbm_bytes, cudaMemcpyDeviceToDevice, st);
-    cudaEventRecord(e1, st);
-    cudaEventSynchronize(e1);
-    float ms_hbm = 0.0f;
-    cudaEventElapsedTime(&ms_hbm, e0, e1);
-    if (ms_hbm > 0.0f) hbm_gbs = 2.0 * static_cast<double>(hbm_bytes) * 4.0 / (ms_hbm * 1e-3) / 1e9;
+    {
+      float ms_h2d = 0.0f;
+      if (cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+          cudaEventRecord(e0, st) == cudaSuccess &&
+          cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+          cudaMemcpyAsync(d0, host, link_bytes, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+          cudaEventRecord(e1, st) == cudaSuccess &&
+          cudaEventSynchronize(e1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_h2d, e0, e1) == cudaSuccess && ms_h2d > 0.0f) {
+        h2d_gbs = static_cast<double>(link_bytes) * 2.0 / (ms_h2d * 1e-3) / 1e9;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    {
+      float ms_d2h = 0.0f;
+      if (cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+          cudaEventRecord(e0, st) == cudaSuccess &&
+          cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+          cudaMemcpyAsync(host, d0, link_bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+          cudaEventRecord(e1, st) == cudaSuccess &&
+          cudaEventSynchronize(e1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_d2h, e0, e1) == cudaSuccess && ms_d2h > 0.0f) {
+        d2h_gbs = static_cast<double>(link_bytes) * 2.0 / (ms_d2h * 1e-3) / 1e9;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    {
+      bool hbm_ok = (cudaMemsetAsync(d0, 1, hbm_bytes, st) == cudaSuccess);
+      if (hbm_ok) {
+        wakeup_hbm_d2d(d1, d0, hbm_bytes, st, e0, e1);
+        hbm_ok = (cudaMemcpyAsync(d1, d0, hbm_bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess &&
+                  cudaEventRecord(e0, st) == cudaSuccess);
+        for (int i = 0; hbm_ok && i < 4; ++i)
+          hbm_ok = (cudaMemcpyAsync(d1, d0, hbm_bytes, cudaMemcpyDeviceToDevice, st) == cudaSuccess);
+      }
+      float ms_hbm = 0.0f;
+      if (hbm_ok && cudaEventRecord(e1, st) == cudaSuccess && cudaEventSynchronize(e1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_hbm, e0, e1) == cudaSuccess && ms_hbm > 0.0f) {
+        hbm_gbs = 2.0 * static_cast<double>(hbm_bytes) * 4.0 / (ms_hbm * 1e-3) / 1e9;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
   }
   if (e0) cudaEventDestroy(e0);
   if (e1) cudaEventDestroy(e1);
@@ -816,36 +900,54 @@ void measure_concurrent_bandwidth(const std::vector<int>& devs, std::vector<doub
   }
   std::vector<double> u_gbs(n, 0.0);
   if (ok) {
-    for (size_t i = 0; i < n; ++i) {
-      cudaSetDevice(udevs[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
+    bool step_ok = true;
+    for (size_t i = 0; step_ok && i < n; ++i) {
+      if (cudaSetDevice(udevs[i]) != cudaSuccess ||
+          cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess) {
+        step_ok = false;
+      }
     }
-    for (size_t i = 0; i < n; ++i) {
-      cudaSetDevice(udevs[i]);
-      cudaStreamSynchronize(streams[i]);
+    for (size_t i = 0; step_ok && i < n; ++i) {
+      if (cudaSetDevice(udevs[i]) != cudaSuccess || cudaStreamSynchronize(streams[i]) != cudaSuccess) {
+        step_ok = false;
+      }
     }
-    for (size_t i = 0; i < n; ++i) {
-      cudaSetDevice(udevs[i]);
-      cudaEventRecord(e0[i], streams[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
-      cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]);
-      cudaEventRecord(e1[i], streams[i]);
+    for (size_t i = 0; step_ok && i < n; ++i) {
+      if (cudaSetDevice(udevs[i]) != cudaSuccess ||
+          cudaEventRecord(e0[i], streams[i]) != cudaSuccess ||
+          cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess ||
+          cudaMemcpyAsync(d_bufs[i], hosts[i], link_bytes, cudaMemcpyHostToDevice, streams[i]) != cudaSuccess ||
+          cudaEventRecord(e1[i], streams[i]) != cudaSuccess) {
+        step_ok = false;
+      }
     }
-    for (size_t i = 0; i < n; ++i) {
-      cudaSetDevice(udevs[i]);
-      cudaEventSynchronize(e1[i]);
-      float ms = 0.0f;
-      cudaEventElapsedTime(&ms, e0[i], e1[i]);
-      if (ms > 0.0f) u_gbs[i] = static_cast<double>(link_bytes) * 2.0 / (ms * 1e-3) / 1e9;
+    if (step_ok) {
+      for (size_t i = 0; i < n; ++i) {
+        float ms = 0.0f;
+        if (cudaSetDevice(udevs[i]) == cudaSuccess &&
+            cudaEventSynchronize(e1[i]) == cudaSuccess &&
+            cudaEventElapsedTime(&ms, e0[i], e1[i]) == cudaSuccess && ms > 0.0f) {
+          u_gbs[i] = static_cast<double>(link_bytes) * 2.0 / (ms * 1e-3) / 1e9;
+        } else {
+          (void)cudaGetLastError();
+        }
+      }
+    } else {
+      (void)cudaGetLastError();
     }
+  } else {
+    (void)cudaGetLastError();
   }
   for (size_t i = 0; i < n; ++i) {
-    cudaSetDevice(udevs[i]);
-    if (e0[i]) cudaEventDestroy(e0[i]);
-    if (e1[i]) cudaEventDestroy(e1[i]);
-    if (streams[i]) cudaStreamDestroy(streams[i]);
-    if (d_bufs[i]) cudaFree(d_bufs[i]);
-    if (hosts[i]) cudaFreeHost(hosts[i]);
+    if (!e0[i] && !e1[i] && !streams[i] && !d_bufs[i] && !hosts[i]) continue;
+    if (cudaSetDevice(udevs[i]) == cudaSuccess) {
+      if (e0[i]) (void)cudaEventDestroy(e0[i]);
+      if (e1[i]) (void)cudaEventDestroy(e1[i]);
+      if (streams[i]) (void)cudaStreamDestroy(streams[i]);
+      if (d_bufs[i]) (void)cudaFree(d_bufs[i]);
+      if (hosts[i]) (void)cudaFreeHost(hosts[i]);
+    }
+    (void)cudaGetLastError();
   }
   for (size_t k = 0; k < devs.size(); ++k) {
     auto it = std::find(udevs.begin(), udevs.end(), devs[k]);
@@ -941,64 +1043,71 @@ void measure_p2p_pair_bandwidth(int dev_a, int dev_b, bool p2p_ok, double& uni_g
              cudaEventCreate(&eb0) != cudaSuccess || cudaEventCreate(&eb1) != cudaSuccess))
     ok = false;
   if (ok) {
-    cudaSetDevice(dev_a);
-    cudaMemsetAsync(da, 1, bytes, sa);
-    cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa);
-    cudaEventRecord(ea0, sa);
-    cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa);
-    cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa);
-    cudaEventRecord(ea1, sa);
-    cudaEventSynchronize(ea1);
-    float ms_uni = 0.0f;
-    cudaEventElapsedTime(&ms_uni, ea0, ea1);
-    if (ms_uni > 0.0f) uni_gbs = static_cast<double>(bytes) * 2.0 / (ms_uni * 1e-3) / 1e9;
-
-    cudaSetDevice(dev_b);
-    cudaMemsetAsync(db, 2, bytes, sb);
-    cudaStreamSynchronize(sb);
-
-    cudaSetDevice(dev_a);
-    cudaEventRecord(ea0, sa);
-    cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa);
-    cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa);
-    cudaEventRecord(ea1, sa);
-
-    cudaSetDevice(dev_b);
-    cudaEventRecord(eb0, sb);
-    cudaMemcpyPeerAsync(da, dev_a, db, dev_b, bytes, sb);
-    cudaMemcpyPeerAsync(da, dev_a, db, dev_b, bytes, sb);
-    cudaEventRecord(eb1, sb);
-
-    cudaSetDevice(dev_a);
-    cudaEventSynchronize(ea1);
-    float ms_a = 0.0f;
-    cudaEventElapsedTime(&ms_a, ea0, ea1);
-    cudaSetDevice(dev_b);
-    cudaEventSynchronize(eb1);
-    float ms_b = 0.0f;
-    cudaEventElapsedTime(&ms_b, eb0, eb1);
-    const float ms_bi = std::max(ms_a, ms_b);
-    // Simultaneous 2*bytes A->B plus 2*bytes B->A = 4*bytes total bidirectional payload.
-    if (ms_bi > 0.0f) bi_gbs = static_cast<double>(bytes) * 4.0 / (ms_bi * 1e-3) / 1e9;
-  }
-  cudaSetDevice(dev_a);
-  if (ea0) cudaEventDestroy(ea0);
-  if (ea1) cudaEventDestroy(ea1);
-  if (sa) cudaStreamDestroy(sa);
-  if (da) cudaFree(da);
-  if (enabled_ab) {
-    (void)cudaDeviceDisablePeerAccess(dev_b);
+    {
+      float ms_uni = 0.0f;
+      if (cudaSetDevice(dev_a) == cudaSuccess &&
+          cudaMemsetAsync(da, 1, bytes, sa) == cudaSuccess &&
+          cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa) == cudaSuccess &&
+          cudaEventRecord(ea0, sa) == cudaSuccess &&
+          cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa) == cudaSuccess &&
+          cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa) == cudaSuccess &&
+          cudaEventRecord(ea1, sa) == cudaSuccess &&
+          cudaEventSynchronize(ea1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_uni, ea0, ea1) == cudaSuccess && ms_uni > 0.0f) {
+        uni_gbs = static_cast<double>(bytes) * 2.0 / (ms_uni * 1e-3) / 1e9;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+    {
+      float ms_a = 0.0f, ms_b = 0.0f;
+      const bool bi_ok =
+          cudaSetDevice(dev_b) == cudaSuccess &&
+          cudaMemsetAsync(db, 2, bytes, sb) == cudaSuccess &&
+          cudaStreamSynchronize(sb) == cudaSuccess &&
+          cudaSetDevice(dev_a) == cudaSuccess &&
+          cudaEventRecord(ea0, sa) == cudaSuccess &&
+          cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa) == cudaSuccess &&
+          cudaMemcpyPeerAsync(db, dev_b, da, dev_a, bytes, sa) == cudaSuccess &&
+          cudaEventRecord(ea1, sa) == cudaSuccess &&
+          cudaSetDevice(dev_b) == cudaSuccess &&
+          cudaEventRecord(eb0, sb) == cudaSuccess &&
+          cudaMemcpyPeerAsync(da, dev_a, db, dev_b, bytes, sb) == cudaSuccess &&
+          cudaMemcpyPeerAsync(da, dev_a, db, dev_b, bytes, sb) == cudaSuccess &&
+          cudaEventRecord(eb1, sb) == cudaSuccess &&
+          cudaSetDevice(dev_a) == cudaSuccess &&
+          cudaEventSynchronize(ea1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_a, ea0, ea1) == cudaSuccess &&
+          cudaSetDevice(dev_b) == cudaSuccess &&
+          cudaEventSynchronize(eb1) == cudaSuccess &&
+          cudaEventElapsedTime(&ms_b, eb0, eb1) == cudaSuccess;
+      if (bi_ok) {
+        const float ms_bi = std::max(ms_a, ms_b);
+        // Simultaneous 2*bytes A->B plus 2*bytes B->A = 4*bytes total bidirectional payload.
+        if (ms_bi > 0.0f) bi_gbs = static_cast<double>(bytes) * 4.0 / (ms_bi * 1e-3) / 1e9;
+      } else {
+        (void)cudaGetLastError();
+      }
+    }
+  } else {
     (void)cudaGetLastError();
   }
-  cudaSetDevice(dev_b);
-  if (eb0) cudaEventDestroy(eb0);
-  if (eb1) cudaEventDestroy(eb1);
-  if (sb) cudaStreamDestroy(sb);
-  if (db) cudaFree(db);
-  if (enabled_ba) {
-    (void)cudaDeviceDisablePeerAccess(dev_a);
-    (void)cudaGetLastError();
+  if (cudaSetDevice(dev_a) == cudaSuccess) {
+    if (ea0) (void)cudaEventDestroy(ea0);
+    if (ea1) (void)cudaEventDestroy(ea1);
+    if (sa) (void)cudaStreamDestroy(sa);
+    if (da) (void)cudaFree(da);
+    if (enabled_ab) (void)cudaDeviceDisablePeerAccess(dev_b);
   }
+  (void)cudaGetLastError();
+  if (cudaSetDevice(dev_b) == cudaSuccess) {
+    if (eb0) (void)cudaEventDestroy(eb0);
+    if (eb1) (void)cudaEventDestroy(eb1);
+    if (sb) (void)cudaStreamDestroy(sb);
+    if (db) (void)cudaFree(db);
+    if (enabled_ba) (void)cudaDeviceDisablePeerAccess(dev_a);
+  }
+  (void)cudaGetLastError();
 }
 
 }  // namespace
@@ -1122,7 +1231,15 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
         // islands is never misclassified as an active NVLink pair.
         const bool bw_proves_nvlink = (p.p2p_bi_gbs >= 40.0 || p.p2p_uni_gbs >= 28.0);
         const bool direct_nvl = direct_nvlink_pair(i, j);
-        p.nvlink_active = out.has_nvlink[i] && out.has_nvlink[j] && p.p2p_supported && (direct_nvl || bw_proves_nvlink);
+        // When NVML cannot open one of the devices (e.g. restricted container), strictly super-PCIe-Gen4-x16 P2P
+        // bandwidth (>= 60 GB/s bi or >= 35 GB/s uni) still proves active NVLink (e.g. A100 SXM4 NVLink 3.0).
+        const bool nvml_missing_nvl = (!handles[i] || !handles[j]) && (p.p2p_bi_gbs >= 60.0 || p.p2p_uni_gbs >= 35.0);
+        p.nvlink_active = p.p2p_supported &&
+                          ((out.has_nvlink[i] && out.has_nvlink[j] && (direct_nvl || bw_proves_nvlink)) || nvml_missing_nvl);
+        if (nvml_missing_nvl) {
+          out.has_nvlink[i] = true;
+          out.has_nvlink[j] = true;
+        }
         p.nvlink_lanes = p.nvlink_active ? std::min(nvlink_lanes[i], nvlink_lanes[j]) : 0;
         if (p.nvlink_active) {
           p.topo = PairTopo::NvLink;
@@ -1225,6 +1342,72 @@ MultiGpuProbe probe_multi_topology(const std::vector<int>& devs, const std::vect
     out.topo_notes[i] = note;
   }
   return out;
+}
+
+bool all_pairs_nvlink(const std::vector<int>& devs) {
+  const size_t n = devs.size();
+  if (n < 2) return false;
+  Nvml nvml;
+  if (!nvml.load() || !nvml.by_pci || !nvml.nvlink_state || !nvml.nvlink_remote_pci) return false;
+  auto canon_pci = [](std::string id) {
+    id = normalize_pci_bus_id(std::move(id));
+    for (char& ch : id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return id;
+  };
+  std::vector<std::string> self_pci(n);
+  std::vector<std::set<std::string>> nvlink_peers(n);
+  for (size_t i = 0; i < n; ++i) {
+    char bus_buf[64] = {};
+    if (cudaDeviceGetPCIBusId(bus_buf, sizeof(bus_buf), devs[i]) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
+    self_pci[i] = canon_pci(bus_buf);
+    nvmlDevice_t h = nullptr;
+    if (self_pci[i].empty() ||
+        (nvml.by_pci(self_pci[i].c_str(), &h) != 0 && nvml.by_pci(bus_buf, &h) != 0) || !h)
+      return false;
+    int lanes = 0;
+    for (unsigned link = 0; link < 18; ++link) {
+      int active = 0;
+      if (nvml.nvlink_state(h, link, &active) == 0 && active != 0) {
+        ++lanes;
+        NvmlPciInfo rinfo{};
+        if (nvml.nvlink_remote_pci(h, link, &rinfo) == 0) {
+          rinfo.bus_id[sizeof(rinfo.bus_id) - 1] = '\0';
+          rinfo.bus_id_legacy[sizeof(rinfo.bus_id_legacy) - 1] = '\0';
+          std::string rbus = rinfo.bus_id[0] ? std::string(rinfo.bus_id)
+                                             : std::string(rinfo.bus_id_legacy);
+          if (rbus.empty() && (rinfo.domain || rinfo.bus || rinfo.device)) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%04x:%02x:%02x.0", rinfo.domain, rinfo.bus, rinfo.device);
+            rbus = buf;
+          }
+          rbus = canon_pci(std::move(rbus));
+          if (!rbus.empty()) nvlink_peers[i].insert(std::move(rbus));
+        }
+      }
+    }
+    if (lanes == 0) return false;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    for (size_t j = i + 1; j < n; ++j) {
+      const int da = devs[i], db = devs[j];
+      if (da == db) continue;
+      int ok_ab = 0, ok_ba = 0, nat_ab = 0, nat_ba = 0;
+      if (cudaDeviceCanAccessPeer(&ok_ab, da, db) != cudaSuccess || !ok_ab ||
+          cudaDeviceCanAccessPeer(&ok_ba, db, da) != cudaSuccess || !ok_ba ||
+          cudaDeviceGetP2PAttribute(&nat_ab, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess || !nat_ab ||
+          cudaDeviceGetP2PAttribute(&nat_ba, cudaDevP2PAttrNativeAtomicSupported, db, da) != cudaSuccess || !nat_ba) {
+        (void)cudaGetLastError();
+        return false;
+      }
+      const bool direct_nvl =
+          nvlink_peers[i].count(self_pci[j]) != 0 || nvlink_peers[j].count(self_pci[i]) != 0;
+      if (!direct_nvl) return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace vx::probe

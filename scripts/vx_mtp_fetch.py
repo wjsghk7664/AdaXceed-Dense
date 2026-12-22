@@ -99,6 +99,23 @@ def _validated_port(parsed: urllib.parse.SplitResult, url: str, label: str) -> O
     return port
 
 
+def is_official_hf_origin(url: str) -> bool:
+    if not url:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if port is not None and port != 443:
+        return False
+    return (parsed.hostname or "").lower() == "huggingface.co"
+
+
 def is_loopback_base_url(base_url: str) -> bool:
     if not base_url:
         return False
@@ -250,10 +267,11 @@ _HTTP_OPENER = _build_safe_opener()
 
 
 def http_get(url: str, start: Optional[int] = None, end_excl: Optional[int] = None,
-             token: Optional[str] = None, retries: int = 8):
+             token: Optional[str] = None, retries: int = 8,
+             allow_mirror_token: bool = False):
     validate_fetch_url(url, "request URL")
     headers = {"User-Agent": "voltaxceed-mtp-fetch/1.0"}
-    if token:
+    if token and (is_official_hf_origin(url) or allow_mirror_token):
         headers["Authorization"] = f"Bearer {token}"
     if start is not None and end_excl is not None:
         headers["Range"] = f"bytes={start}-{end_excl - 1}"
@@ -296,10 +314,10 @@ def read_exact(r, n: int, what: str) -> bytes:
 
 
 def fetch_shard_header(base_url: str, repo: str, rev: str, shard: str,
-                       token: Optional[str]) -> Tuple[int, dict]:
+                       token: Optional[str], allow_mirror_token: bool = False) -> Tuple[int, dict]:
     shard = validate_shard_path(shard)
     url = hf_url(base_url, repo, rev, shard)
-    with http_get(url, 0, 8, token) as r:
+    with http_get(url, 0, 8, token, allow_mirror_token=allow_mirror_token) as r:
         if r.status == 200:
             raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
         if r.status != 206:
@@ -309,7 +327,7 @@ def fetch_shard_header(base_url: str, repo: str, rev: str, shard: str,
     (hdr_len,) = struct.unpack("<Q", raw8)
     if hdr_len == 0 or hdr_len > 64 * 1024 * 1024:
         raise NonRetryableFetchError(f"implausible safetensors header length {hdr_len} in {shard}")
-    with http_get(url, 8, 8 + hdr_len, token) as r:
+    with http_get(url, 8, 8 + hdr_len, token, allow_mirror_token=allow_mirror_token) as r:
         if r.status == 200:
             raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
         if r.status != 206:
@@ -630,7 +648,8 @@ def load_known_sha256(out: Path, repo: str, rev: str, enforce_pinned: bool) -> D
     return known
 
 
-def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional[str]) -> str:
+def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional[str],
+                 expected_sha256: Optional[str] = None, allow_mirror_token: bool = False) -> str:
     expected = end_excl - start
     if expected < 0:
         raise NonRetryableFetchError(f"negative byte range [{start}, {end_excl}) for {dst.name}")
@@ -639,9 +658,14 @@ def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional
         raise NonRetryableFetchError(f"refusing symlink temporary file {tmp_raw}")
     tmp = resolve_confined_file(dst.parent, tmp_raw.name, tmp_raw.name)
     if expected == 0:
+        got_empty = hashlib.sha256().hexdigest()
+        if expected_sha256 is not None and got_empty.lower() != expected_sha256.lower():
+            if tmp.exists():
+                tmp.unlink()
+            raise NonRetryableFetchError(f"downloaded {dst.name} sha256 {got_empty} != expected sha256 {expected_sha256}")
         tmp.write_bytes(b"")
         os.replace(tmp, dst)
-        return hashlib.sha256().hexdigest()
+        return got_empty
     done = tmp.stat().st_size if tmp.exists() else 0
     if done > expected:
         tmp.unlink()
@@ -659,7 +683,7 @@ def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional
     attempt = 0
     while done < expected:
         try:
-            with http_get(url, start + done, end_excl, token, retries=1) as r:
+            with http_get(url, start + done, end_excl, token, retries=1, allow_mirror_token=allow_mirror_token) as r:
                 if r.status == 200:
                     raise NonRetryableFetchError("server ignored Range header (HTTP 200); aborting partial range fetch")
                 if r.status != 206:
@@ -716,8 +740,13 @@ def stream_range(url: str, start: int, end_excl: int, dst: Path, token: Optional
             mode = "ab"
     if done != expected:
         raise RuntimeError(f"short read on {dst.name}: {done} != {expected}")
+    digest = h.hexdigest()
+    if expected_sha256 is not None and digest.lower() != expected_sha256.lower():
+        if tmp.exists():
+            tmp.unlink()
+        raise NonRetryableFetchError(f"downloaded {dst.name} sha256 {digest} != expected sha256 {expected_sha256}")
     os.replace(tmp, dst)
-    return h.hexdigest()
+    return digest
 
 
 def main() -> int:
@@ -761,7 +790,7 @@ def main() -> int:
         return verify_shards_dir(Path(args.verify_shards), args.repo, args.rev, args.prefix, enforce_pinned)
 
     if args.verify_manifest:
-        custom_ok = bool(args.skip_pinned_hash_check or loopback)
+        custom_ok = bool(args.skip_pinned_hash_check or (args.allow_custom_manifest_hashes and loopback))
         return verify_manifest_dir(
             Path(args.verify_manifest),
             custom_hashes_ok=custom_ok,
@@ -796,18 +825,27 @@ def main() -> int:
         ap.error("--part must satisfy 0 <= k < n")
 
     no_token = args.no_hf_token or os.environ.get("VX_NO_HF_TOKEN", "") == "1"
-    token = None if no_token else (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"))
+    official_hf = is_official_hf_origin(args.base_url)
+    if no_token:
+        token = None
+        using_mirror_token = False
+    elif official_hf:
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        using_mirror_token = False
+    else:
+        # Never send Hugging Face credentials to a custom mirror; require a dedicated mirror token if auth is needed.
+        token = os.environ.get("VX_MTP_MIRROR_TOKEN") or None
+        using_mirror_token = bool(token)
     out = Path(out_arg)
     out.mkdir(parents=True, exist_ok=True)
 
-    custom_hashes_ok = bool(loopback and (args.allow_custom_manifest_hashes or args.skip_pinned_hash_check
-                                          or os.environ.get("VX_MTP_BASE_URL", "") != ""))
+    custom_hashes_ok = bool(loopback and (args.allow_custom_manifest_hashes or args.skip_pinned_hash_check))
     enforce_pinned = is_pinned_target(args.repo, args.rev) and not custom_hashes_ok
 
     idx_url = hf_url(args.base_url, args.repo, args.rev, "model.safetensors.index.json")
     print(f"[index] {idx_url}", flush=True)
     max_index_bytes = 64 * 1024 * 1024
-    with http_get(idx_url, token=token) as r:
+    with http_get(idx_url, token=token, allow_mirror_token=using_mirror_token) as r:
         raw_idx = r.read(max_index_bytes + 1)
         if len(raw_idx) > max_index_bytes:
             raise NonRetryableFetchError(f"model.safetensors.index.json exceeds {max_index_bytes} bytes limit")
@@ -832,7 +870,7 @@ def main() -> int:
     shards = sorted({s for _, s in wanted})
     headers: Dict[str, Tuple[int, dict]] = {}
     for s in shards:
-        headers[s] = fetch_shard_header(args.base_url, args.repo, args.rev, s, token)
+        headers[s] = fetch_shard_header(args.base_url, args.repo, args.rev, s, token, allow_mirror_token=using_mirror_token)
 
     manifest: List[dict] = []
     seen_files = set()
@@ -906,11 +944,10 @@ def main() -> int:
             dst.unlink()
         url = hf_url(args.base_url, args.repo, args.rev, m["shard"])
         ts = time.time()
-        h = stream_range(url, m["byte_start"], m["byte_end"], dst, token)
-        if expected_sha is not None and h.lower() != expected_sha:
-            if dst.exists():
-                dst.unlink()
-            raise NonRetryableFetchError(f"downloaded {m['name']} sha256 {h} != expected sha256 {expected_sha}")
+        h = stream_range(
+            url, m["byte_start"], m["byte_end"], dst, token,
+            expected_sha256=expected_sha, allow_mirror_token=using_mirror_token,
+        )
         dt = max(1e-3, time.time() - ts)
         m["sha256"] = h
         with print_lock:

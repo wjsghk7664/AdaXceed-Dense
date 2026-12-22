@@ -10,6 +10,8 @@
 // for reports only. An entry's precision grade is determined by its reference-check measurement (Verdict), not how the
 // kernel was built; an entry nobody has checked is Unverified and stays out of every selection but a verification run.
 #include <cstdint>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -110,6 +112,17 @@ struct Verdict {
   double flips_per_1k = -1;        // -1 = not measured
 };
 
+struct ModePreset {
+  Mode mode = Mode::Default;
+  bool fast_preset = false;     // --mode fast (bundles pf_hi, pf_far, pf_lastdead, relax; individually overridable)
+  bool lossless_alias = false;  // --mode lossless (Mode::Exact + kcheck_compat lossless formats on Ampere/sm_80+)
+};
+
+// Parse mode string ("exact" | "lossless" | "reproducible" | "default" | "fast").
+ModePreset parse_mode_preset(std::string_view raw, std::string_view label = "--mode");
+// Resolve effective mode string: explicit CLI value > VX_MODE env var > fallback.
+std::string resolve_mode_string(const std::optional<std::string>& cli_mode, std::string_view fallback = "default");
+
 struct Selection {
   Mode mode = Mode::Exact;
   std::vector<std::string> opt_in;  // lossy features the user switched on (Entry::feature)
@@ -119,9 +132,53 @@ struct Selection {
   // (op, format) use one bit class per mode
   std::vector<std::string> disable;
   bool require_batch_invariance = false;  // Default with s3:repro=1 keeps Default lossy policy, but requires batch-invariant R arithmetic
+  bool fast_preset = false;               // --mode fast bundle enabled (individually overridable via --disable / --no-relax / --pf-*)
+  bool lossless_preset = false;           // --mode lossless: Mode::Exact with kcheck-verified lossless format-completeness fallback (FITQ/NL4/etc.)
+  float route_tau = 0.0f;                 // --route-tau F / VX_ROUTE_TAU (0 = off; dynamic gate drop w_k < tau * sum(w))
+  int pf_far_topk = -1;                   // --pf-far-topk N (-1 = env/default, 0 = force off, >0 = explicit far top-k)
+  int pf_far_near = -1;                   // --pf-far-near N (-1 = env/default, >=0 = explicit protected tail tokens)
+  int pf_lastdead = -1;                   // --pf-lastdead 0|1 (-1 = env/preset, 0 = force off, 1 = force on)
   bool has_opt_in(std::string_view feat) const;
   bool has_disable(std::string_view feat, bool include_wildcards = true) const;
 };
+
+// Shared eligibility for explicit load-time dense / lm_head requantization (VX_DENSE_RQ / VX_HEAD_RQ),
+// used uniformly by both VRAM budget planning (vram_budget.cpp) and weight loading (engine_impl.cuh).
+inline bool explicit_rq_mode_allowed(const Selection& sel) {
+  return sel.mode == Mode::Default && !sel.require_batch_invariance;
+}
+inline bool explicit_dense_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("dense_rq");
+}
+inline bool explicit_head_rq_allowed(const Selection& sel) {
+  return explicit_rq_mode_allowed(sel) && !sel.has_disable("head_rq");
+}
+
+inline constexpr bool pf_arch_pack_is_ampere() {
+#if defined(CX_ARCH_PACK_AMPERE)
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Automatic pf_hi (single-limb FP16 / INT8 IMMA) promotion in Mode::Default on Ampere+ (sm_80+: A100, CMP 170HX,
+// RTX 30xx/40xx/50xx, H100, B200). Strictly preserves 2-limb hilo prefill in Mode::Exact, Mode::Reproducible,
+// require_batch_invariance, --verify, --disable pf_hi, VX_PF_HILO=1, VX_PF_HI=0, and on sm_70 / pre-Ampere GPUs.
+inline bool pf_hi_auto_default(int cc_major, int cc_minor, const Selection& sel) {
+  if constexpr (!pf_arch_pack_is_ampere()) {
+    (void)cc_major; (void)cc_minor; (void)sel;
+    return false;
+  }
+  if (sel.mode != Mode::Default || sel.require_batch_invariance || sel.verify) return false;
+  if (sel.has_disable("pf_hi") || sel.has_disable("all") || sel.has_disable("*")) return false;
+  if (const char* eh = std::getenv("VX_PF_HILO"); eh && *eh && std::atoi(eh) != 0) return false;
+  if (const char* ei = std::getenv("VX_PF_HI"); ei && *ei && std::atoi(ei) == 0) return false;
+  return (cc_major * 10 + cc_minor) >= 80;
+}
+
+// Apply parsed ModePreset to Selection (sets mode / fast_preset / lossless_preset and injects un-disabled fast bundle opt-ins).
+void apply_mode_preset(Selection& sel, const ModePreset& preset);
 
 inline constexpr uint32_t kAnyFormat = 0xffffffffu;
 // The KV store (op "kv") is graded per (K, V) element-type pair: format = kKvTag | K type << 8 | V type, with

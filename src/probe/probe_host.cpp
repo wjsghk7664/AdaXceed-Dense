@@ -391,7 +391,7 @@ Result probe_host(const Options& o) {
 #ifdef VX_VERSION_STR
   r.engine_version = VX_VERSION_STR;
 #else
-  r.engine_version = "0.1.6";
+  r.engine_version = "0.1.7";
 #endif
   r.os = platform::os_name();
   r.host = platform::hostname();
@@ -529,7 +529,25 @@ void probe_gpus_driver_fallback(Result& r, const Options& o) {
 
   // Optional NVML for PCIe gen/width, power limit, driver model
 #if defined(_WIN32)
-  LibGuard nvml_guard{LoadLibraryA("nvml.dll")};
+  auto load_nvml_w = []() -> HMODULE {
+    if (HMODULE h = LoadLibraryW(L"nvml.dll")) return h;
+    wchar_t sys_dir[MAX_PATH] = {};
+    if (GetSystemDirectoryW(sys_dir, MAX_PATH) > 0) {
+      if (HMODULE h = LoadLibraryW((std::wstring(sys_dir) + L"\\nvml.dll").c_str())) return h;
+    }
+    for (const wchar_t* env_k : {L"ProgramW6432", L"ProgramFiles"}) {
+      DWORD need = GetEnvironmentVariableW(env_k, nullptr, 0);
+      if (need == 0) continue;
+      std::wstring base(static_cast<size_t>(need), L'\0');
+      const DWORD got = GetEnvironmentVariableW(env_k, base.data(), need);
+      if (got > 0 && got < need) {
+        base.resize(static_cast<size_t>(got));
+        if (HMODULE h = LoadLibraryW((base + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll").c_str())) return h;
+      }
+    }
+    return nullptr;
+  };
+  LibGuard nvml_guard{load_nvml_w()};
   HMODULE nvml = nvml_guard.h;
 #else
   LibGuard nvml_guard{dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL)};

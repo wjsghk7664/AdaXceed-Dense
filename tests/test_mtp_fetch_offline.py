@@ -308,7 +308,7 @@ def main() -> int:
 
         clean_env = os.environ.copy()
         for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
-                  "VX_MTP_BASE_URL", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VX_NO_HF_TOKEN"):
+                  "VX_MTP_BASE_URL", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VX_NO_HF_TOKEN", "VX_MTP_MIRROR_TOKEN"):
             clean_env.pop(k, None)
         clean_env["NO_PROXY"] = "127.0.0.1,localhost"
         clean_env["no_proxy"] = "127.0.0.1,localhost"
@@ -354,15 +354,64 @@ def main() -> int:
             fetch_env["HUGGING_FACE_HUB_TOKEN"] = "dummy_secret_hub_token"
             fetch_env["VX_MTP_BASE_URL"] = base_url
 
+            # VX-05 + VX-15 regression: loopback VX_MTP_BASE_URL alone MUST NOT disable pinned de4b8e4d hash enforcement,
+            # and a digest mismatch MUST NOT publish the final .bin file before verification succeeds.
+            strict_mirror_dir = tmp_root / "strict_mirror_fail"
+            run_checked(
+                [
+                    sys.executable,
+                    "-I",
+                    str(script_path),
+                    "--out",
+                    str(strict_mirror_dir),
+                    "--yes",
+                    "--conns",
+                    "2",
+                ],
+                env=fetch_env,
+                expect_zero=False,
+                label="VX-05: loopback mirror alone must still enforce pinned SHA-256",
+            )
+            published_bad_bins = list(strict_mirror_dir.glob("*.bin"))
+            if published_bad_bins:
+                raise AssertionError(f"VX-15: unverified final .bin files were published on hash mismatch: {published_bad_bins}")
+            with state["lock"]:
+                # VX-01 regression: even WITHOUT --no-hf-token, HF_TOKEN must NEVER be sent to a custom mirror.
+                leaked_auth = list(state["auth_headers"])
+            if leaked_auth:
+                raise AssertionError(f"VX-01: HF_TOKEN leaked to custom mirror without --no-hf-token: {leaked_auth}")
+
             if args.vx:
                 vx_bin = Path(args.vx).resolve()
+                # Also verify vx fetch-mtp rejects loopback mirror without explicit --allow-custom-manifest-hashes
+                # and prints the actual mirror origin rather than hardcoded huggingface.co.
+                strict_cli_proc = run_checked(
+                    [
+                        str(vx_bin),
+                        "fetch-mtp",
+                        str(tmp_root / "strict_cli_fail"),
+                        "--yes",
+                        "--conns",
+                        "2",
+                        "--python",
+                        sys.executable,
+                        "--tool",
+                        str(script_path),
+                    ],
+                    env=fetch_env,
+                    expect_zero=False,
+                    label="VX-05: vx fetch-mtp loopback mirror requires explicit --allow-custom-manifest-hashes",
+                )
+                if base_url not in strict_cli_proc.stdout:
+                    raise AssertionError(f"VX-01: confirmation banner did not show actual mirror origin {base_url}:\n{strict_cli_proc.stdout}")
+
                 run_checked(
                     [
                         str(vx_bin),
                         "fetch-mtp",
                         str(out_dir),
                         "--yes",
-                        "--no-hf-token",
+                        "--allow-custom-manifest-hashes",
                         "--conns",
                         "4",
                         "--python",
@@ -383,7 +432,6 @@ def main() -> int:
                         "--out",
                         str(out_dir),
                         "--yes",
-                        "--no-hf-token",
                         "--conns",
                         "4",
                         "--allow-custom-manifest-hashes",
@@ -397,7 +445,7 @@ def main() -> int:
                 auth_seen = list(state["auth_headers"])
                 n_206 = int(state["status_206"])
             if auth_seen:
-                raise AssertionError(f"expected zero Authorization headers with --no-hf-token, saw: {auth_seen}")
+                raise AssertionError(f"VX-01: expected zero HF Authorization headers on custom mirror, saw: {auth_seen}")
             if n_206 < len(MTP_TENSOR_SHAPES):
                 raise AssertionError(f"expected >= {len(MTP_TENSOR_SHAPES)} HTTP 206 Range responses, got {n_206}")
 
@@ -451,17 +499,30 @@ def main() -> int:
                     raise AssertionError("symlink target outside output dir was modified!")
 
             if args.vx:
+                # VX-05: loopback env alone must still enforce pinned hashes unless --allow-custom-manifest-hashes is passed.
                 run_checked(
                     [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check"],
                     env=fetch_env,
+                    expect_zero=False,
+                    label="VX-05: vx fetch-mtp --check enforces pinned hashes without explicit override",
+                )
+                run_checked(
+                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
+                    env=fetch_env,
                     expect_zero=True,
-                    label="vx fetch-mtp --check on clean output",
+                    label="vx fetch-mtp --check on clean output with explicit override",
                 )
             run_checked(
                 [sys.executable, "-I", str(script_path), "--verify-manifest", str(out_dir)],
                 env=fetch_env,
+                expect_zero=False,
+                label="VX-05: --verify-manifest on loopback mirror alone enforces pinned hashes",
+            )
+            run_checked(
+                [sys.executable, "-I", str(script_path), "--verify-manifest", str(out_dir), "--allow-custom-manifest-hashes"],
+                env=fetch_env,
                 expect_zero=True,
-                label="vx_mtp_fetch.py --verify-manifest on loopback output",
+                label="vx_mtp_fetch.py --verify-manifest on loopback output with explicit override",
             )
             # Without loopback base URL or --skip-pinned-hash-check, default de4b8e4d pinned hashes are enforced.
             run_checked(
@@ -485,7 +546,7 @@ def main() -> int:
             )
             if args.vx:
                 run_checked(
-                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check"],
+                    [str(Path(args.vx).resolve()), "fetch-mtp", str(out_dir), "--check", "--allow-custom-manifest-hashes"],
                     env=fetch_env,
                     expect_zero=False,
                     label="vx fetch-mtp --check detects 1-byte corruption",

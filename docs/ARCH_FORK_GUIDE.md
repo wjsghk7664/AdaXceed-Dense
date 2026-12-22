@@ -1,41 +1,74 @@
-# CUDAXceed Architecture Fork & Optimization Guide
+# CUDAXceed Multi-Architecture Pack & Hub-and-Spoke Fork Guide
 
-**CUDAXceed** is the clean, portable CUDA (`sm_61`–`sm_121a`) upstream inference engine base for **Qwen3.8-Flash-Next (`qwen4exp`)**.
+**CUDAXceed** unifies all NVIDIA GPU generations (`sm_61` Pascal through `sm_121a` Blackwell) and all LLM/VLM model families (MoE/Hybrid + Universal Dense/VLM) into one upstream codebase while keeping specialized derivative forks (`VoltaXceed`, `AmpereXceed`, `BlackwellXceed`, `VoltaXceed-Dense`, `AmpereXceed-Dense`, `BlackwellXceed-Dense`) conflict-free and lightweight.
 
-Rather than cramming contradictory micro-optimizations for every NVIDIA GPU generation into one monolith, CUDAXceed separates the **portable, verified engine core** from **per-architecture fork packs**:
+---
+
+## 1. Two-Axis Build Topology (`CX_ARCH_PACKS` × `CX_MODEL_SCOPE`)
+
+[`cmake/arch_pack.cmake`](../cmake/arch_pack.cmake) parameterizes every build along two orthogonal axes without modifying `CMakeLists.txt` or core `vx::` namespaces:
+
+1. **Hardware Axis (`CX_ARCH_PACKS`)**:
+   - `all` *(upstream default)*: Compiles all installed packs (`volta`, `ampere`, `blackwell`, `portable`) whose target SMs are supported by the active `VX_CUDA_ARCH` / `nvcc` version.
+     - Under **CUDA 12.8 / 12.9**, `sm_61..sm_121a` (including Volta `sm_70`) compile together.
+     - Under **CUDA 13.0+**, CMake automatically skips `src/arch/volta/*.cu` when `sm_70` is absent from `nvcc --list-gpu-code`, compiling `sm_75..sm_121a` cleanly.
+   - Explicit list (e.g. `"ampere;portable"`, `"volta;portable"`, `"blackwell;ampere;portable"`): Compiles only the requested microarchitecture packs plus the mandatory `portable` fallback pack.
+2. **Model Scope Axis (`CX_MODEL_SCOPE`)**:
+   - `all` *(upstream & `*Xceed` default)*: Builds MoE/Hybrid (`qwen4exp`, `mistral5`, `gemma4`, `ds41`) + Universal Dense/VLM (`src/dense/`).
+   - `dense` *(`*Xceed-Dense` lightweight fork default)*: Excludes all MoE translation units and MoE host/CUDA libraries from the build graph, producing a compact `vx` binary plus the fork's compatibility alias (`vxd`, `axd`, or `bxd` via `CX_COMPAT_BIN_ALIAS`).
+   - `moe`: Builds MoE/Hybrid families without Universal Dense (`src/dense/`).
+
+---
+
+## 2. Directory Layout & Runtime Multi-Pack Dispatch
+
+Unlike legacy single-pack header shadowing, multiple architecture packs link into the **same binary** and dispatch at runtime by detected GPU `compute_capability`:
 
 ```text
-CUDAXceed (Upstream Portable Base · CX_ARCH_PACK=portable)
- ├── fork -> VoltaXceed     (CX_ARCH_PACK=volta     · sm_70 · mma.m8n8k4 FP16 TC, NL3 LUT, NVLink 2.0)
- ├── fork -> AmpereXceed    (CX_ARCH_PACK=ampere    · sm_80/86 · cp.async, BF16/FP16 m16n8k16, INT8 TC, L2 pin)
- └── fork -> BlackwellXceed (CX_ARCH_PACK=blackwell · sm_120/121 · TMA, native NVFP4/MXFP4 m16n8k64, CUDA 13)
+CUDAXceed (Upstream Hub · canonical binary: vx)
+ ├── cmake/arch_pack.cmake             — Multi-pack & CX_MODEL_SCOPE resolver + fork/profile.cmake loader
+ ├── fork/
+ │    ├── profile.cmake                — (Optional, committed ONLY in derivative forks; absent in upstream)
+ │    └── profiles/                    — Reference profiles (-DCX_FORK_PROFILE=<name>)
+ │         ├── voltaxceed.cmake
+ │         ├── amperexceed.cmake
+ │         ├── blackwellxceed.cmake
+ │         ├── voltaxceed-dense.cmake
+ │         ├── amperexceed-dense.cmake
+ │         └── blackwellxceed-dense.cmake
+ ├── src/arch/
+ │    ├── execution_tier.h             — Canonical Architecture x Model support matrix (vx arch-matrix)
+ │    ├── arch_hooks.h                 — Multi-pack registry & runtime SM dispatch contracts
+ │    ├── arch_registry_dispatch.cpp   — Aggregates active packs in priority order -> portable fallback
+ │    ├── volta/                       — sm_70 HMMA.884, VTQ 1.0 (64..69), Asymmetric TP+EP (70-real per-TU)
+ │    ├── ampere/                      — sm_80/86 m16n8k16 & m16n8k32 IMMA, cp.async, FITQ-128 / FITQ 1.0
+ │    ├── blackwell/                   — sm_100a/120a/121a 5th-gen NVFP4 (kind::mxf4nvf4), W4A4 / MXFP8
+ │    └── portable/                    — Universal CUDA fallback pack guaranteeing Portable Compat on all SMs
+ ├── src/dense/                        — Universal Dense/VLM engine (axd + bxd + vxd unified, vx::dense_fitq1)
+ └── src/ds41/                         — Cross-OS / cross-SM DeepSeek-V4.1 CED MoE + Engram + DSpark engine
 ```
 
-## Golden Rules for Zero-Conflict Forks
+---
 
-1. **Core improvements go upstream (`CUDAXceed`)**: GGUF/quant loaders, continuous-batching `serve/`, `multi/` TP+EP, `offload/`/`tier/`, `probe/`, and `ref/` verification live in `CUDAXceed`. Forks pull updates via `git merge upstream/main`.
-2. **Fork-specific defaults and optimizations live ONLY under `cmake/fork_default.cmake`, `src/arch/<pack>/`, and `profiles/<pack>/`**:
-   - `cmake/fork_default.cmake` — sets fork default `CX_ARCH_PACK` and `CX_CUDA_ARCH` before `enable_language(CUDA)`
-   - `src/arch/<pack>/arch_pack.cmake` — adds arch-specific `.cpp`/`.cu` sources and compile definitions/flags
-   - `src/arch/<pack>/arch_decode_hooks.cuh` — specialized decode HC-TC / router / L1X kernel hooks
-   - `src/arch/<pack>/arch_tc2_table.cuh` — static per-shape decode TC2 winner table
-   - `src/arch/<pack>/arch_pf_gemm_hook.cuh` — specialized MoE / dense prefill Tensor-Core GEMM kernels
-   - `src/arch/<pack>/arch_registry_hook.cpp` — registers `kern::Entry` / `CardMatch` / `Cost` / `Verdict` without touching upstream `src/kern/registry.cpp`
-3. **Every kernel change MUST pass the 1-minute verification gate**:
-   ```bash
-   ./scripts/cx_verify.sh build-portable portable
-   ```
+## 3. Zero-Conflict Fork ↔ Upstream Workflow
 
-## Build Examples
+1. **In a Specialized Fork** (e.g., `AmpereXceed`, `BlackwellXceed`, `AmpereXceed-Dense`):
+   - Copy the corresponding [`fork/profiles/<name>.cmake`](../fork/profiles/) to `fork/profile.cmake` (5 lines).
+   - Add or tune architecture-specific kernels inside `src/arch/<pack>/` (or `src/dense/` for Dense features) while guarding any SM-specific inline PTX behind `#if __CUDA_ARCH__ == ...` so multi-arch fat binaries assemble cleanly on every SM.
+2. **Verification Gate Before Merging Back to `CUDAXceed`**:
+   - Host build & unit tests: `cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON && cmake --build build-host -j && ctest --test-dir build-host --output-on-failure` (`17/17 PASS`).
+   - Multi-arch CUDA build (`-DVX_WERROR=ON`) with zero register spills on hot kernels, `vx gpu-kcheck --synthetic` (`0 failures`), and `vx dense kcheck` (`0 failures`).
+   - Full-TDP hardware benchmarks on standardized `sparkDash` (EN) + `sparkDash-KO` (`vx-prefill` 4K/16K/32K + Best-of-3 decode/speculative `T=0.0` & `T=0.7` reporting `E[τ]` and lossless invariance).
+3. **Promote in Support Matrix**:
+   - Once verified, update [`src/arch/execution_tier.h`](../src/arch/execution_tier.h) and `README.md` to promote that `(ModelFamily, Architecture)` cell from `PortableCompat` (`✅`) to `NativeSpecialized` (`⭐`) and merge cleanly into `CUDAXceed`.
 
-```bash
-# Portable CUDAXceed base (native GPU auto-detect)
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_NATIVE_ARCH=ON
-cmake --build build -j
+---
 
-# Minimal base without DFlash2 drafter plugin
-cmake -S . -B build-min -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_NATIVE_ARCH=ON -DCX_ENABLE_DFLASH2=OFF
+## 4. Per-Architecture Engineering Notes
 
-# Architecture fork build (e.g., VoltaXceed / AmpereXceed / BlackwellXceed)
-cmake -S . -B build-arch -G Ninja -DCMAKE_BUILD_TYPE=Release -DCX_ARCH_PACK=<pack> -DCX_CUDA_ARCH=<sm>-real
-```
+- **Volta (`sm_70` — Tesla V100 16/32 GB, Titan V)**:
+  - Requires CUDA 12.8–12.9 for offline `sm_70` SASS compilation; uses 1st-gen `mma.sync.aligned.m8n8k4` FP16 Tensor Cores (`HMMA.884`) and `VTQ 1.0` (`64..69`) Quadpair layouts without `cp.async` or `ldmatrix`.
+- **Ampere (`sm_80` GA100 A100 / CMP 170HX & `sm_86` RTX 30-Series / A40 / A6000)**:
+  - Size persistent/Split-K waves dynamically from detected SM count (`70` / `82` / `108` / `120–128` SMs); exploit `mma.m16n8k16` FP16/BF16, `mma.m16n8k32` INT8 (`u8×s8` for unsigned FITQ rings), and `STAGES=2|3` `cp.async.cg.16B` (`<= 100 KB` SMEM on `sm_86`, up to `164 KB` on `sm_80`).
+- **Blackwell (`sm_100a` B200, `sm_120a` RTX 50-Series, `sm_121a` DGX Spark ARM64 UMA)**:
+  - Guard 5th-gen block-scaled FP4/FP8 Tensor Core PTX (`mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4` / `kind::f8f6f4`) strictly under `__CUDA_ARCH__ >= 1200` (or `1000` with `a` feature macros) so `sm_75`/`sm_86` passes in multi-arch builds fall back cleanly.

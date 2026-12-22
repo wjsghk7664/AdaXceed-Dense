@@ -4,37 +4,47 @@
 // so `src/gpu/engine.cu` needs to compile only once while DFlash2 kernels iterate in ~5s.
 // Zero allocations, zero kernels, and zero overhead when VX_DFLASH2_MODEL and VX_DFLASH2_TAP_DIR are unset.
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
 #include <cuda_runtime.h>
+
+#include "spec/dmtp_policy.h"
 
 namespace vx::gguf { class ModelFiles; }
 namespace vx::exec { struct WindowHeader; }
 
 namespace vx::spec::dflash2 {
 
-inline constexpr int kNumTapLayers = 5;
-
 bool enabled();          // true if VX_DFLASH2_MODEL or VX_DFLASH2_TAP_DIR is set
 bool live_enabled();     // true if VX_DFLASH2_MODEL is set
 bool tap_dump_enabled(); // true if VX_DFLASH2_TAP_DIR is set
 bool mtp_hid_dump_enabled(); // true if VX_DFLASH2_TAP_DIR and VX_DFLASH2_DUMP_MTP_HID=1
-bool is_tap_layer(int layer); // true if 0-based target layer is in {5, 15, 25, 35, 45}
+TapConfig resolve_tap_config(int hidden_size, int target_body_layers);
 
 // Fixed-address tap buffer on the target terminal GPU (`E->last_stage`), layout [max_rows, 5, H] fp16.
 void* alloc_tap_buffer(int device, int max_rows, int hidden_size);
 void  free_tap_buffer(int device, void* ptr);
 
-// CUDA-Graph safe tap after completed 0-based target layer `layer` (no-op unless layer in {5,15,25,35,45}).
-// Computes 4-stream HC mean 0.25 * sum_{s=0..3} hyper[r, s, i] and stores fp16 into tap_buf[(r * row_layers + slot) * H + i].
-void enqueue_tap_hc4_mean(int layer, const exec::WindowHeader* d_hdr, int R_bucket,
+// CUDA-Graph safe tap for configured tap `tap_slot` (0..4; no-op outside [0, kNumTapLayers)).
+// Computes 4-stream HC mean 0.25 * sum_{s=0..3} hyper[r, s, i] and stores fp16 into tap_buf[(r * row_layers + tap_slot) * H + i].
+void enqueue_tap_hc4_mean(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
                           const float* hyper, int H, int HC,
                           void* tap_buf, int max_rows, cudaStream_t st);
 
-void enqueue_tap_hc4_mean_plain(int layer, int n_rows,
+void enqueue_tap_hc4_mean_plain(int tap_slot, int n_rows,
                                 const float* hyper, int H, int HC,
                                 void* tap_buf, int max_rows, cudaStream_t st);
+
+// CUDA-Graph safe tap of post-attn_hc collapsed `mixed` [R, H] fp32 at start of layer (target_layer_id + 1).
+void enqueue_tap_mixed(int tap_slot, const exec::WindowHeader* d_hdr, int R_bucket,
+                       const float* mixed, int H,
+                       void* tap_buf, int max_rows, cudaStream_t st);
+
+void enqueue_tap_mixed_plain(int tap_slot, int row_offset, int n_rows,
+                             const float* mixed, int H,
+                             void* tap_buf, int max_rows, cudaStream_t st);
 
 // CUDA-Graph safe tap of post-HC-mix final-RMSNorm `mixed` [R, H] fp32 right before `E->head` (no-op unless tap_dump_enabled()).
 // Stored into slot 5 of 6-slot tap_buf for exact 248K Soft-KL distillation (`D2TAP02`).
@@ -47,18 +57,26 @@ void enqueue_tap_final_mixed_plain(int n_rows, const float* mixed, int H,
 
 struct Session;
 bool is_dmtp(const Session* s); // true if loaded checkpoint is a DMTP T1-conditioned model
+bool checkpoint_is_dmtp(const std::string& model_dir); // fast header check (true on DMTP or unknown/error)
+TapConfig session_tap_config(const Session* s);
 
 // Layer-45 Early-Tap Streaming & 4+2 Dual-DFlash2 hooks:
 // Called on CPU right before launching a target decode verify CUDA Graph on `E->last_stage`.
 void on_window_begin(Session* s, int req, const void* d_tap_buf, int base_pos,
                      int n_rows, const int32_t* row_tokens, const int* row_positions,
-                     int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false);
+                     int32_t mtp_next_tok = -1, float mtp_next_p = 0.0f, bool is_relaxed = false,
+                     bool is_chain = true);
 void on_window_disarm(Session* s, bool is_multi = true, bool skip_dmtp_multi = false);
 // CUDA-Graph safe 1-thread system-fence signal launched right after Layer 45 tap inside target CUDA Graph.
 void enqueue_l45_signal(Session* s, cudaStream_t st);
 
 Session* create_session(const gguf::ModelFiles& mf, int target_device, int hidden_size,
-                        int vocab_size, int max_req_slots, int max_context);
+                        int vocab_size, int max_req_slots, int max_context,
+                        int target_body_layers = 0,
+                        const ModelFootprintHint& model_hint_override = {},
+                        int target_ep_world = 1,
+                        const DraftPlanOverride& draft_plan = {},
+                        const std::vector<int>& tp_group_devices = {});
 // Returns true iff target_device copy streams drained cleanly (safe to free target tap buffer).
 bool destroy_session(Session* s);
 void reset_req(Session* s, int req);
@@ -72,6 +90,18 @@ void invalidate_req(Session* s, int req);
 void on_commit(Session* s, int req, const void* d_tap_buf,
                const int* rows, const int* positions, const int32_t* tokens, int count,
                bool is_prefill, cudaStream_t target_stream);
+
+struct CommitItem {
+  int req = 0;
+  const int* rows = nullptr;
+  const int* positions = nullptr;
+  const int32_t* tokens = nullptr;
+  int count = 0;
+};
+
+// Batched multi-slot commit: coalesces N >= 2 same-GPU commits into ONE DFlash2 fc + 5-layer KV ingest pass.
+void on_commit_batch(Session* s, const void* d_tap_buf, const CommitItem* items, int n_items,
+                     bool is_prefill, cudaStream_t target_stream);
 
 // Record target bonus token at `pos` (used by tap dumper for exact target trajectory verification).
 void on_bonus_token(Session* s, int req, int pos, int32_t token);
@@ -88,6 +118,8 @@ struct DraftReq {
   bool allow_suffix = true;
   bool prose_now = false;
   bool greedy_unshaped = true;
+  bool has_grammar = false;
+  bool relaxed_now = false;
 };
 
 // Propose draft chain for one request (tokens AFTER root_token, length 0..burst_max_draft).
@@ -95,7 +127,23 @@ struct DraftReq {
 bool propose_chain(Session* s, const DraftReq& req,
                    std::vector<int32_t>& out_tokens,
                    std::vector<float>& out_q,
-                   double* out_ms);
+                   double* out_ms,
+                   std::vector<DmtpFreeSlotBranch>* out_branches = nullptr,
+                   int max_verify_rows = 16,
+                   int max_save_branches = 0);
+
+// Multi-slot batched standalone DFlash2 (N = 1..16 concurrent requests in ONE GPU pass).
+// When out_topi != nullptr, emits top-16 candidate token IDs per position ([slot][m * 16 + r]) for grammar-guided drafting.
+int standalone_max_batch_slots(const Session* s);
+bool propose_standalone_batch(Session* s, const std::vector<DraftReq>& reqs,
+                              std::vector<std::vector<int32_t>>& out_tokens,
+                              std::vector<std::vector<float>>& out_q,
+                              std::vector<uint8_t>& out_handled,
+                              double* out_ms,
+                              std::vector<std::vector<int32_t>>* out_topi = nullptr,
+                              std::vector<DmtpFreeSlotBranch>* out_branches0 = nullptr,
+                              int max_verify_rows = 16,
+                              int max_save_branches = 0);
 
 // 4+1 Async MTP + DFlash2 Collaborative Handoff:
 // Called mid-chain after MTP has drafted `mtp_len` tokens (`mtp_toks[0..mtp_len-1]` after `root_token`).
@@ -125,12 +173,23 @@ bool capture_dmtp_hidden(Session* s, int req, const float* d_mixed_row, int hidd
 float dmtp_min_t1_p(const Session* s, bool is_relaxed);
 void note_dmtp_skip_low_t1(Session* s);
 bool kick_dmtp_async(Session* s, int req, int32_t root_token, int root_pos, int32_t t1_token);
+void set_offload_coverage(Session* s, double exp_cov);
+void observe_verify_ms(Session* s, int n_reqs, int r_bucket, double verify_ms, int live_rows = 0);
 bool propose_dmtp_chain(Session* s, int req, int32_t root_token, int root_pos,
                         int32_t t1_token, float t1_prob,
                         int cap, int32_t eos_token, bool is_relaxed,
                         std::vector<int32_t>& out_ext_tokens,
                         std::vector<float>& out_ext_q,
-                        double* out_ms);
+                        double* out_ms,
+                        std::vector<DmtpFreeSlotBranch>* out_branches = nullptr,
+                        int max_verify_rows = 0,
+                        int max_save_branches = 0,
+                        const std::vector<int>* verify_buckets = nullptr,
+                        std::vector<int32_t>* out_topi = nullptr);
+
+// Bucket-aware expected-throughput cutoff for grammar-guided draft chains (DFlash2 & DMTP).
+int select_grammar_cutoff(const Session* s, const std::vector<float>& probs,
+                          bool is_dmtp, float t1_prob, int cap);
 
 // Multi-slot batched DMTP (N = 1..8 concurrent requests in ONE GPU pass):
 int dmtp_max_batch_slots(const Session* s);
@@ -153,9 +212,16 @@ bool propose_dmtp_batch(Session* s, const std::vector<DmtpBatchReq>& reqs,
                         std::vector<std::vector<int32_t>>& out_ext_tokens,
                         std::vector<std::vector<float>>& out_ext_q,
                         std::vector<uint8_t>& out_handled,
-                        double* out_ms);
+                        double* out_ms,
+                        int max_total_rows = 0);
 
 void reset_stats(Session* s);
 std::string stats_report(Session* s);
+
+// Optional zero-overhead 1-bit language-guard vocabulary masks on the draft GPU (applied in top-k stage 1).
+void set_lang_guard_mask(Session* s, const uint32_t* ban_bits, size_t n_words,
+                         const uint32_t* soft_bits = nullptr, size_t n_soft_words = 0);
+void set_slot_lang_guard(Session* s, int req, bool on);
+void set_slot_lang_guard_code(Session* s, int req, int32_t code);
 
 } // namespace vx::spec::dflash2

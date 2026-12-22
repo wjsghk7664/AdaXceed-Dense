@@ -41,8 +41,11 @@
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
+#include "spec/dflash2_bridge.h"
 #include "spec/drafter_file.h"
 #include "spec/dsampler_gpu.h"
+#include "spec/lang_guard.h"
 #include "spec/enumerate.h"
 #include "spec/prose.h"
 #include "spec/sampler.h"
@@ -50,7 +53,10 @@
 #include "spec/pipeline_caller.h"
 #include "spec/prefill_bridge.h"
 #include "multi/multi_engine.h"
+#include "multi/split_plan.h"
 #include "offload/ssd_regime.h"
+#include "quant/nvfp4.h"
+#include "spec/adaptive_relax.h"
 #include "spec/tree.h"
 #include "spec/gold_verify_input.h"
 
@@ -236,16 +242,54 @@ std::string base_name(const std::string& p) {
 double now() { return static_cast<double>(platform::now_ns()) * 1e-9; }
 int32_t argmax_of(const std::vector<float>& z) {
   if (z.empty()) fail("spec: argmax_of called on empty logits");
-  int32_t b = 0;
-  for (size_t i = 1; i < z.size(); ++i)
-    if (z[i] > z[static_cast<size_t>(b)]) b = static_cast<int32_t>(i);
+  int32_t b = -1;
+  for (size_t i = 0; i < z.size(); ++i)
+    if (std::isfinite(z[i]) && (b < 0 || z[i] > z[static_cast<size_t>(b)])) b = static_cast<int32_t>(i);
+  if (b < 0) fail_request(-1, "sampler: every token is masked");
   return b;
 }
 
 struct Setup {
   gpu::Config cfg;
   SpecConfig sc;
+  LangGuardMode lg_mode = LangGuardMode::Off;
+  LangGuardProfile lg_profile = LangGuardProfile::KoEn;
+  LangGuardMask lg_mask;
 };
+
+void init_lang_guard(const gguf::ModelFiles& mf, int vocab_size, const Opt& o, Setup& s) {
+  std::string lg_str = has(o, "lang-guard") ? get(o, "lang-guard") : "";
+  if (lg_str.empty()) {
+    if (const char* elg = std::getenv("VX_LANG_GUARD"); elg && *elg) lg_str = elg;
+    else lg_str = "off";
+  }
+  std::string lp_str = has(o, "lang-profile") ? get(o, "lang-profile") : "";
+  if (lp_str.empty()) {
+    if (const char* elp = std::getenv("VX_LANG_PROFILE"); elp && *elp) lp_str = elp;
+  }
+  parse_lang_guard_spec(lg_str, lp_str, s.lg_mode, s.lg_profile);
+  s.sc.dflash2_plan.prefer_en_vocab =
+      (s.lg_profile == LangGuardProfile::En || s.lg_profile == LangGuardProfile::Latin);
+  if (s.lg_mode == LangGuardMode::Off) return;
+  std::string bm_path = has(o, "ban-mask") ? get(o, "ban-mask") : "";
+  if (bm_path.empty()) {
+    if (const auto ebm = platform::env_utf8("VX_BAN_MASK"); ebm && !ebm->empty()) bm_path = *ebm;
+  }
+  if (!bm_path.empty()) {
+    s.lg_mask = load_lang_guard_mask_file(platform::utf8_path(bm_path), vocab_size, s.lg_profile);
+    if (!populate_lang_guard_aux_from_gguf(s.lg_mask, mf, vocab_size, s.lg_profile)) {
+      std::fprintf(stderr,
+                   "vx-spec: note: GGUF lacks tokenizer.ggml.tokens; --ban-mask auto mode uses raw ban bits without role/punct/hangul heuristics\n");
+    }
+  } else {
+    s.lg_mask = build_lang_guard_mask_from_gguf(mf, vocab_size, s.lg_profile);
+  }
+  s.sc.lang_guard_ban_bits = s.lg_mask.ban_bits;
+  std::printf("lang-guard: %s profile=%s (%d/%d banned tokens, source=%s)\n",
+              lang_guard_mode_name(s.lg_mode), lang_guard_profile_name(s.lg_profile),
+              s.lg_mask.n_banned, s.lg_mask.vocab,
+              bm_path.empty() ? "gguf-tokenizer" : bm_path.c_str());
+}
 
 // A stand-in grammar for timing the masked sampler path (the grammar engine is S6): in state s (the last token + 1)
 // it forbids about one token in eight by a hash of (s, token), so every state has its own mask.
@@ -280,23 +324,25 @@ struct SpecRelaxResolved {
   float relax_r_prose = -1.f;
   bool explicit_relax = false;
   bool explicit_relax_prose = false;
+  bool relax_domain = false;
 };
 SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, bool no_relax,
                                           bool dis_relax_raw, bool opt_in_relax,
                                           bool env_dr_off, bool dflt_relax_on, const char* ctx) {
   SpecRelaxResolved out;
+  const bool relax_is_auto = has(o, "relax") && get(o, "relax") == "auto";
   double raw_rr = 0.0;
   double raw_rp = -1.0;
   if (has(o, "relax")) {
-    raw_rr = parse_strict_double(get(o, "relax"), "--relax");
+    raw_rr = relax_is_auto ? 0.30 : parse_strict_double(get(o, "relax"), "--relax");
     if (raw_rr < 0.0 || raw_rr > 1.0) fail("{}--relax {}: expected value in [0, 1]", ctx, raw_rr);
   }
   if (has(o, "relax-prose")) {
     raw_rp = parse_strict_double(get(o, "relax-prose"), "--relax-prose");
     if (raw_rp < -1.0 || raw_rp > 1.0) fail("{}--relax-prose {}: expected value in [-1, 1]", ctx, raw_rp);
   }
-  out.explicit_relax = has(o, "relax") && raw_rr > 0.0;
-  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp >= 0.0;
+  out.explicit_relax = has(o, "relax") && (relax_is_auto || raw_rr > 0.0);
+  out.explicit_relax_prose = has(o, "relax-prose") && raw_rp > 0.0;
   if (no_relax && (out.explicit_relax || out.explicit_relax_prose || opt_in_relax)) {
     fail("{}--no-relax cannot be combined with --relax / --relax-prose / --opt-in relax", ctx);
   }
@@ -308,7 +354,7 @@ SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, boo
       fail("{}relaxed acceptance (--relax / --opt-in relax) is lossy and cannot be used in exact or reproducible mode", ctx);
     }
   }
-  if (has(o, "relax") && !opt_in_relax && raw_rr > 0.0 && static_cast<float>(raw_rr) < 0.30f) {
+  if (has(o, "relax") && !relax_is_auto && !opt_in_relax && raw_rr > 0.0 && static_cast<float>(raw_rr) < 0.30f) {
     fail("{}--relax below 0.30 requires --opt-in relax", ctx);
   }
   if (has(o, "relax-prose") && !opt_in_relax && raw_rp > 0.0 && static_cast<float>(raw_rp) < 0.10f) {
@@ -318,6 +364,7 @@ SpecRelaxResolved resolve_spec_relax_opts(const Opt& o, bool exact_or_repro, boo
   const double rp = no_relax ? -1.0 : (has(o, "relax-prose") ? raw_rp : ((rr > 0.0 && !env_dr_off) ? 0.10 : -1.0));
   out.relax_r = static_cast<float>(rr);
   out.relax_r_prose = static_cast<float>(rp);
+  out.relax_domain = !no_relax && (rr > 0.0 || rp > 0.0) && (relax_is_auto || (!has(o, "relax") && dflt_relax_on));
   return out;
 }
 
@@ -326,8 +373,10 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   gpu::Config& c = s.cfg;
   c.device = parse_strict_int(get(o, "device", "0"), "--device");
   if (c.device < 0 || c.device > 1024) fail("--device {}: expected value in [0, 1024]", c.device);
-  const std::string m_init = get(o, "mode", "default");
-  const bool fast_no_s1 = has(o, "no-s1") && m_init == "default" && get(o, "verify", "0") == "0" && !has(o, "batch");
+  const std::string m_init = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset mp_init = kern::parse_mode_preset(m_init, "--mode");
+  const bool fast_no_s1 = has(o, "no-s1") && mp_init.mode == kern::Mode::Default && get(o, "verify", "0") == "0" && !has(o, "batch");
   bool fast_single_chain = fast_no_s1;
   if (fast_single_chain) {
     for (const auto& pn : split(get(o, "policies", "auto"), ',')) {
@@ -378,6 +427,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   c.popularity = get(o, "popularity");
   c.pull_ctas = parse_strict_int(get(o, "pull-ctas", "0"), "--pull-ctas");
   if (c.pull_ctas < 0 || c.pull_ctas > 4096) fail("--pull-ctas {}: expected value in [0, 4096]", c.pull_ctas);
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1 || c.load_threads > 1024) fail("--load-threads {}: expected value in [1, 1024]", c.load_threads);
   if (has(o, "load-cpus")) {
@@ -412,16 +462,17 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
       }
     }
   }
-  const std::string m = get(o, "mode", "default");
-  if (m != "default" && m != "exact" && m != "reproducible") {
-    fail("--mode {}: expected default, exact, or reproducible", m);
-  }
+  const std::string m = m_init;
+  const kern::ModePreset mp = mp_init;
   kern::validate_selection_csv(get(o, "opt-in", ""), has(o, "opt-in"), get(o, "disable", ""), has(o, "disable"));
-  c.sel.mode = m == "exact" ? kern::Mode::Exact : m == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   // reference-check selection by default when S1 check runs (Unverified and Pending entries may run);
   // in Default-mode pure benchmark runs (--no-s1), default to --verify 0 so verified default kernels, fast_dflt,
   // and S3 auto_policy=1 match vx serve / vx bench unless --verify 1 is explicitly passed.
-  c.sel.verify = get(o, "verify", (has(o, "no-s1") && c.sel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+  c.sel.verify = get(o, "verify",
+                     (has(o, "no-s1") && (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset)) ? "0" : "1") != "0";
   if (has(o, "opt-in")) c.sel.opt_in = kern::split_selection_csv(get(o, "opt-in"), "--opt-in");  // lossy features asked for by name (e.g. kv_int8)
   if (has(o, "kv")) {
     const std::string kv = get(o, "kv");
@@ -433,7 +484,9 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   // same (op, format) are left out (one bit class per mode)
   // hc3 2-limb is enabled by default in Default mode and needs the dense2 gate_up entries, so
   // Default mode leaves nothing out by default ("none"); reproducible / exact keep the S1 families
-  c.sel.disable = kern::split_selection_csv(get(o, "disable", c.sel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+  c.sel.disable = kern::split_selection_csv(
+      get(o, "disable", (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) ? "none" : "*/dense2"),
+      "--disable");
   // S3's stage off by default when S1 check runs; in pure --no-s1 Default-mode runs, enable all tracks ("none") by default
   const std::string dflt_track_off = (has(o, "no-s1") && c.sel.mode == kern::Mode::Default && !c.sel.verify) ? "none" : "s3";
   if (get(o, "track-off", dflt_track_off) != "none") c.tracks_off = split(get(o, "track-off", dflt_track_off), ',');
@@ -516,6 +569,7 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   if (low_vram_card && !has(o, "prefill") && !has(o, "prefill-ws-mb") && c.max_context <= 2048 && !has(o, "batch"))
     c.prefill_allowed = false;
   SpecConfig& sc = s.sc;
+  sc.auto_max_rows = !has(o, "rows") && !has(o, "max-rows");
   sc.max_rows = parse_strict_int(get(o, "max-rows", fast_single_chain ? "4" : (low_vram_card ? "8" : "40")), "--max-rows");
   if (sc.max_rows < 1 || sc.max_rows > 4096) fail("--max-rows {}: expected value in [1, 4096]", sc.max_rows);
   sc.max_req = parse_strict_int(
@@ -556,25 +610,33 @@ Setup setup(const Opt& o, size_t longest, int gen, int n_prompts) {
   const bool repro_flag = has(o, "reproducible") && get(o, "reproducible", "1") != "0";
   if (s3_repro_opt || repro_flag) c.sel.require_batch_invariance = true;
   const bool exact_or_repro = c.sel.mode != kern::Mode::Default || c.sel.require_batch_invariance;
+  const bool d2_mode_ok = (c.sel.mode == kern::Mode::Default || c.sel.lossless_preset) && !c.sel.require_batch_invariance;
+  sc.allow_dflash2 = dflash2::enabled() && !has(o, "no-drafter") && get(o, "policies", "") != "none" &&
+                     d2_mode_ok && !c.sel.verify;
   const bool no_relax = is_no_relax(o);
+  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
+    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
+    else c.sel.disable.push_back("relax");
+  }
+  serve::apply_cli_selection_overrides(o, c.sel);
+  kern::apply_mode_preset(c.sel, mp);
   const bool dis_relax_raw = c.sel.has_disable("relax");
   const bool opt_in_relax = c.sel.has_opt_in("relax") && !dis_relax_raw;
   const char* env_dr0 = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr0_off = env_dr0 && *env_dr0 && std::strtod(env_dr0, nullptr) <= 0.0;
+  const bool env_dr0_set = (env_dr0 != nullptr && *env_dr0 != '\0');
+  const bool env_dr0_on = env_dr0_set && std::strtod(env_dr0, nullptr) > 0.0;
+  const bool env_dr0_off = env_dr0_set && std::strtod(env_dr0, nullptr) <= 0.0;
   SamplerConfig probe_scfg;
   parse_validated_sampler_opts(o, probe_scfg, "0", "0", "rep", false);
   const bool dis_relax = dis_relax_raw || no_relax;
   const bool dflt_relax_on = !exact_or_repro && !dis_relax && !no_relax && !env_dr0_off &&
+                             (c.sel.fast_preset || env_dr0_on) &&
                              probe_scfg.temperature == 0.f && probe_scfg.top_k == 0 &&
                              probe_scfg.top_p >= 1.f && probe_scfg.min_p <= 0.f &&
                              probe_scfg.repeat_penalty == 1.f && !has(o, "grammar") &&
                              get(o, "policies", "auto").find("sampled") == std::string::npos;
   const SpecRelaxResolved rx =
       resolve_spec_relax_opts(o, exact_or_repro, no_relax, dis_relax_raw, opt_in_relax, env_dr0_off, dflt_relax_on, "");
-  if (no_relax && std::find(c.sel.disable.begin(), c.sel.disable.end(), "relax") == c.sel.disable.end()) {
-    if (c.sel.disable.size() == 1 && c.sel.disable[0] == "none") c.sel.disable[0] = "relax";
-    else c.sel.disable.push_back("relax");
-  }
   kern::validate_selection_options(c.sel);
   {
     kern::Selection gate_sel = c.sel;
@@ -776,7 +838,8 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
                              const std::function<std::vector<float>(size_t, int&)>* start = nullptr,
                              std::vector<std::vector<uint8_t>>* prose_trace = nullptr,
                               const std::vector<int32_t>* stop_ids = nullptr, WindowStats* draft_work = nullptr,
-                              std::optional<bool> mtp3_ru_override = std::nullopt) {
+                              std::optional<bool> mtp3_ru_override = std::nullopt,
+                              LangGuardMode lg_mode = LangGuardMode::Off, const LangGuardMask* lg_mask = nullptr) {
   const size_t N = prompts.size();
   if (gen <= 0) fail("spec: --gen must be > 0 (got {})", gen);
   for (size_t i = 0; i < N; ++i)
@@ -809,7 +872,19 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
   if (cfg.relaxed() && !cfg.greedy()) fail("spec: relaxed acceptance is for greedy mode only; this sampler is {}", cfg.describe());
   if (!device_sampler_supports(cfg)) dsampler = false;
   std::vector<SamplerState> states(N);
-  std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose rule over each request's answer
+  std::vector<ProseState> prose(N, ProseState(cfg.prose));  // prose/domain rule over each request's answer
+  for (size_t i = 0; i < N; ++i) prose[i].sync_prompt_think(prompts[i]);
+  std::vector<AdaptiveRelaxState> adaptive_relax(N);
+  const bool adapt_relax_on = cfg.relaxed() && base_greedy && !cfg.grammar;
+  auto eff_relax_for = [&](size_t idx) -> float {
+    if (!cfg.relaxed()) return 0.f;
+    if (cfg.relax_domain && cfg.prose) {
+      return domain_relax_threshold(prose[idx].domain(cfg.grammar != nullptr), cfg.relax_r, cfg.relax_r_prose);
+    }
+    return (cfg.prose && prose[idx].prose())
+               ? (cfg.relax_r_prose >= 0.f ? cfg.relax_r_prose : cfg.relax_r)
+               : cfg.relax_r;
+  };
   se.set_device_sampler(dsampler);
   std::vector<PhiloxDecider> decs;
   for (size_t i = 0; i < N; ++i) decs.emplace_back(cfg.seed + 0x9E3779B97F4A7C15ull * i);
@@ -820,6 +895,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     else {
       rs[i] = se.open_request();
       if (rs[i] < 0) fail("spec: no free request slot");
+      if (lg_mode != LangGuardMode::Off && lg_mask) {
+        const bool lg_on = (lg_mode == LangGuardMode::Auto && cfg.grammar)
+                               ? false
+                               : should_enable_lang_guard(lg_mode, *lg_mask, prompts[i]);
+        se.set_slot_lang_guard(rs[i], lg_on);
+      }
       z = se.prefill(rs[i], prompts[i]);
     }
     states[i].base = std::make_shared<std::vector<int32_t>>(prompts[i]);
@@ -852,14 +933,21 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<const SamplerConfig*> lc;
     std::vector<const SamplerState*> ls;
     std::vector<Decider*> ld;
-    for (size_t i : live) {
+    std::vector<float> domain_base_r(live.size(), 0.f);
+    std::vector<float> eff_r(live.size(), 0.f);
+    std::vector<uint8_t> item_plain_greedy(live.size(), 0);
+    for (size_t k = 0; k < live.size(); ++k) {
+      const size_t i = live[k];
       lr.push_back(rs[i]);
       lroots.push_back(roots[i]);
       lp.push_back(pol);
       lp.back().prose_now = cfg.prose && prose[i].prose();  // this window's prose flag
-      if (pol.depth_rule) {
-        lp.back().relax_r = cfg.relaxed() ? (lp.back().prose_now ? cfg.relax_r_prose : cfg.relax_r) : 0.f;
-      }
+      domain_base_r[k] = eff_relax_for(i);
+      eff_r[k] = (adapt_relax_on && domain_base_r[k] > 0.f)
+                     ? adaptive_relax[i].effective_relax_r(domain_base_r[k])
+                     : domain_base_r[k];
+      lp.back().relax_r = eff_r[k];
+      item_plain_greedy[k] = (plain_greedy || (base_greedy && !(eff_r[k] > 0.f))) ? 1 : 0;
       lc.push_back(&cfg);
       ls.push_back(&states[i]);
       ld.push_back(&decs[i]);
@@ -869,7 +957,15 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     // pass 0 of the commit included) for tools that fit the window cost per row count on the BIN under test
     struct WlogHolder {
       std::FILE* f = nullptr;
-      WlogHolder() { const char* p = std::getenv("VX_SPEC_WINLOG"); if (p && *p) f = std::fopen(p, "a"); }
+      WlogHolder() {
+        if (const auto p = platform::env_utf8("VX_SPEC_WINLOG"); p && !p->empty()) {
+#if defined(_WIN32)
+          f = _wfopen(platform::utf8_path(*p).c_str(), L"a");
+#else
+          f = std::fopen(p->c_str(), "a");
+#endif
+        }
+      }
       ~WlogHolder() { if (f) std::fclose(f); }
     };
     static WlogHolder wlog_holder;
@@ -884,13 +980,14 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<VerifyItem> items;
     for (size_t k = 0; k < live.size(); ++k) {
       if (prose_trace) (*prose_trace)[live[k]].push_back(cfg.prose && prose[live[k]].prose() ? 1 : 0);
-      const bool use_ds = dsampler && !plain_greedy && device_sampler_supports(cfg);
-      items.push_back({lr[k], &trees[k], !plain_greedy && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
+      const bool pg = item_plain_greedy[k] != 0;
+      const bool use_ds = dsampler && !pg && device_sampler_supports(cfg);
+      items.push_back({lr[k], &trees[k], !pg && !use_ds, prune && pol.kind == ProposalMode::Deterministic});
       if (use_ds) {  // walk on the device with this request's sampler and Philox seed
         items.back().cfg = &cfg;
         items.back().st = &states[live[k]];
         decs[live[k]].philox_seed(&items.back().seed);
-        if (cfg.relaxed()) items.back().relax_r = cfg.prose && prose[live[k]].prose() ? cfg.relax_r_prose : cfg.relax_r;
+        if (cfg.relaxed()) items.back().relax_r = eff_r[k];
       }
     }
     const VerifyOut vo = se.verify(items);
@@ -898,6 +995,7 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
     std::vector<std::vector<int32_t>> paths;
     std::vector<int32_t> finals;
     for (size_t k = 0; k < live.size(); ++k) {
+      const bool pg = item_plain_greedy[k] != 0;
       DraftTree& t = trees[k];
       for (size_t v = 1; v < t.nodes.size(); ++v)
         if (!t.nodes[v].pruned && vo.nodes[k][v].pruned) t.prune(static_cast<int32_t>(v));
@@ -905,7 +1003,8 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
       const SamplerState& base_st = states[live[k]];
       const TargetFn tgt = [&](int32_t v) -> const Dist& {
         const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
-        if (plain_greedy) {
+        if (pg) {
+          if (ro.argmax < 0) fail_request(-1, "sampler: every token is masked");
           pd[static_cast<size_t>(v)] = point_mass(ro.argmax);
         } else {  // node state = committed + root + the path to v
           std::vector<int32_t> path;
@@ -917,12 +1016,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
         return pd[static_cast<size_t>(v)];
       };
       AcceptResult ar;
+      int win_relaxed = 0;
       const bool dev_walk_done = items[k].cfg && vo.walk[k].done;
       const bool dev_walk_host_fb = items[k].cfg && !vo.walk[k].done && (vo.walk[k].flags & exec::kVerifyHost) != 0 &&
                                     !vo.nodes[k].empty() && !vo.nodes[k][0].logits.empty();
-      if (!plain_greedy && cfg.relaxed() && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
-        const bool pr = cfg.prose && prose[live[k]].prose();
-        const double R = pr ? cfg.relax_r_prose : cfg.relax_r;
+      if (!pg && eff_r[k] > 0.f && (!items[k].cfg || dev_walk_host_fb)) {  // host reference: mask and penalties at T = 1
+        const double R = static_cast<double>(eff_r[k]);
         ar = verify_relaxed(t, [&](int32_t v) {
           const RowOut& ro = vo.nodes[k][static_cast<size_t>(v)];
           if (ro.logits.empty()) fail("spec: verify_relaxed requires logits (row {} of item {})", v, k);
@@ -934,18 +1033,27 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
           apply_mask_and_penalties(z, cfg, st);
           return z;
         }, R, mtp3_ru_override);
+        win_relaxed = ar.rejections;
         out[live[k]].relaxed += ar.rejections;
       } else if (dev_walk_done) {
         const WalkResult& w = vo.walk[k];
         ar.path = w.path;
         for (int32_t v : w.path) ar.tokens.push_back(t.nodes[static_cast<size_t>(v)].token);
         ar.tokens.push_back(w.bonus);
+        win_relaxed = w.relaxed;
         out[live[k]].relaxed += w.relaxed;
       } else if (items[k].cfg && !dev_walk_host_fb) {
         const WalkResult& w = vo.walk[k];
+        if ((w.flags & exec::kVerifyGrammarEnd) != 0)
+          fail_request(lr[k], "sampler: every token is masked");
         fail("spec: the device walk left request {} to the host (flags {})", lr[k], w.flags);
       } else {
         ar = verify_tree(t, tgt, *ld[k]);
+      }
+      const int win_drafted = std::max(0, static_cast<int>(t.nodes.size()) - 1);
+      const int win_accepted = static_cast<int>(ar.path.size());
+      if (adapt_relax_on && domain_base_r[k] > 0.f && win_drafted > 0) {
+        adaptive_relax[live[k]].observe(win_drafted, win_accepted, win_relaxed, eff_r[k]);
       }
       if (stop_ids)
         out[live[k]].eos = limit_accepted_output(ar, static_cast<size_t>(gen) - out[live[k]].tokens.size(), *stop_ids);
@@ -1019,9 +1127,12 @@ std::vector<GenOut> gen_spec(SpecEngine& se, const std::vector<std::vector<int32
 template<class EngineType>
 std::vector<int32_t> gen_s1(EngineType& eng, const std::vector<int32_t>& prompt, int gen, int* req_out = nullptr,
                             std::vector<std::vector<float>>* logits = nullptr,
-                            const std::function<std::vector<float>(int&)>* start = nullptr) {
+                            const std::function<std::vector<float>(int&)>* start = nullptr,
+                            LangGuardMode lg_mode = LangGuardMode::Off, const LangGuardMask* lg_mask = nullptr) {
   if (gen <= 0) fail("s1: --gen must be > 0 (got {})", gen);
   if (!start && prompt.empty()) fail("s1: prompt is empty");
+  const bool lg_on = (lg_mode != LangGuardMode::Off && lg_mask &&
+                      should_enable_lang_guard(lg_mode, *lg_mask, prompt));
   int r = -1;
   struct S1SlotGuard {
     EngineType& eng;
@@ -1041,20 +1152,35 @@ std::vector<int32_t> gen_s1(EngineType& eng, const std::vector<int32_t>& prompt,
     if (!req_out) fail("s1: a custom prefix producer requires a caller-owned request");
     auto z = (*start)(r);
     if (r < 0 || z.empty()) fail("s1: prefix producer returned no request or logits");
+    if (lg_on) apply_lang_guard_logits(z, *lg_mask);
     next.push_back(argmax_of(z));
     if (logits) logits->push_back(std::move(z));
   } else {
     r = eng.open_request();
     if (r < 0) fail("s1: no free request slot");
     for (size_t i = 0; i < prompt.size(); ++i) {
-      eng.step({{r, prompt[i], logits != nullptr && i + 1 == prompt.size()}}, next, logits ? &lg : nullptr);
-      if (logits && i + 1 == prompt.size()) logits->push_back(lg[0]);
+      const bool need_z = (logits != nullptr || lg_on) && i + 1 == prompt.size();
+      eng.step({{r, prompt[i], need_z}}, next, need_z ? &lg : nullptr);
+      if (need_z) {
+        if (lg_on) {
+          apply_lang_guard_logits(lg[0], *lg_mask);
+          next[0] = argmax_of(lg[0]);
+        }
+        if (logits) logits->push_back(lg[0]);
+      }
     }
   }
   out.push_back(next[0]);
   while (static_cast<int>(out.size()) < gen) {
-    eng.step({{r, out.back(), logits != nullptr}}, next, logits ? &lg : nullptr);
-    if (logits) logits->push_back(lg[0]);
+    const bool need_z = (logits != nullptr || lg_on);
+    eng.step({{r, out.back(), need_z}}, next, need_z ? &lg : nullptr);
+    if (need_z) {
+      if (lg_on) {
+        apply_lang_guard_logits(lg[0], *lg_mask);
+        next[0] = argmax_of(lg[0]);
+      }
+      if (logits) logits->push_back(lg[0]);
+    }
     out.push_back(next[0]);
   }
   if (req_out) {
@@ -1143,6 +1269,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   if (p4_n2_only && (prompts.size() != 2 || gen < 2 || has(o, "mtp-inv") || has(o, "spec-only")))
     fail("check --p4-n2-only needs exactly two prompts, gen >= 2, and no --mtp-inv/--spec-only");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
+  init_lang_guard(mf, mb.hp.n_vocab, o, s);
   if (!has(o, "batch-adapt") && !has(o, "batch")) s.sc.batch_adapt = 0;
   if (prefill_greedy_only && (!s.cfg.prefill_allowed ||
       std::find(s.cfg.tracks_off.begin(), s.cfg.tracks_off.end(), "s4") != s.cfg.tracks_off.end()))
@@ -1185,6 +1312,201 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     fails += ok ? 0 : 1;
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", m.c_str());
     std::fflush(stdout);
+  };
+  auto fp16_to_f32 = [](uint16_t h) -> float {
+    const uint32_t sgn = static_cast<uint32_t>(h >> 15) << 31;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x3ffu;
+    uint32_t f = 0;
+    if (exp == 0) {
+      if (mant == 0) f = sgn;
+      else {
+        int e = -14;
+        uint32_t m = mant;
+        while ((m & 0x400u) == 0) { m <<= 1; --e; }
+        m &= 0x3ffu;
+        f = sgn | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+      }
+    } else if (exp == 31) {
+      f = sgn | 0x7f800000u | (mant << 13);
+    } else {
+      f = sgn | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.f;
+    std::memcpy(&out, &f, 4);
+    return out;
+  };
+  auto mtp_kv_max_abs = [&](const std::vector<uint8_t>& x, const std::vector<uint8_t>& y, int exact_n_tok) -> double {
+    const int n_shards = se.mtp_shard_count();
+    const int kvh = se.mtp_shard_kv_heads();
+    if (n_shards <= 0 || kvh <= 0 || exact_n_tok < 0 || x.empty() || x.size() != y.size() ||
+        (x.size() % static_cast<size_t>(n_shards)) != 0)
+      return 1e30;
+    const size_t shard_bytes = x.size() / static_cast<size_t>(n_shards);
+    const size_t ix_dim = static_cast<size_t>(std::max(1, mb.hp.indexer_key_length));
+    const int ix_ratio = [&]() {
+      for (int r : mb.hp.compress_ratios) if (r > 0) return r;
+      return 4;
+    }();
+    const size_t rk_bytes = 4u * ix_dim * sizeof(float);
+    const KvMode kv_mode = gpu::resolve_kv_mode(s.cfg);
+    const bool has_qjl = se.mtp_has_k_qjl();
+    const size_t hd = static_cast<size_t>(std::max(1, mb.hp.key_length));
+    const size_t row = static_cast<size_t>(kvh) * hd;
+    if ((kv_mode == KvMode::Int8 || kv_mode == KvMode::K16V8 || kv_mode == KvMode::K8V4) && (row % 64u) != 0)
+      return 1e30;
+    if ((kv_mode == KvMode::Q4 || kv_mode == KvMode::K8V4) && (row % 16u) != 0)
+      return 1e30;
+    if (kv_mode == KvMode::Q4 && has_qjl && (row % 256u) != 0)
+      return 1e30;
+    const KvSliceBytes sl = kv_slice_bytes(kv_mode, 0ULL, static_cast<uint64_t>(row));
+    const size_t qjl_bytes = has_qjl ? static_cast<size_t>(kv_qjl_span_bytes(kv_mode, static_cast<uint64_t>(row))) : 0u;
+    const size_t kv_tok_bytes = static_cast<size_t>(kv_token_dump_bytes(kv_mode, static_cast<uint64_t>(row), has_qjl));
+    const int n_tok = exact_n_tok;
+    const size_t pooled_tot = static_cast<size_t>(n_tok / ix_ratio) * ix_dim * sizeof(float);
+    const size_t expected_shard_bytes = rk_bytes + static_cast<size_t>(n_tok) * kv_tok_bytes + pooled_tot;
+    if (shard_bytes != expected_shard_bytes) return 1e30;
+    double mx = 0.0;
+    constexpr float kE2M1Lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    for (int sh = 0; sh < n_shards; ++sh) {
+      const uint8_t* sx = x.data() + static_cast<size_t>(sh) * shard_bytes;
+      const uint8_t* sy = y.data() + static_cast<size_t>(sh) * shard_bytes;
+      auto cmp_f32 = [&](size_t off, size_t n_floats) -> bool {
+        if (off + n_floats * 4u > shard_bytes) return false;
+        for (size_t i = 0; i < n_floats; ++i) {
+          float fa = 0.f, fb = 0.f;
+          std::memcpy(&fa, sx + off + i * 4u, 4);
+          std::memcpy(&fb, sy + off + i * 4u, 4);
+          if (!std::isfinite(fa) || !std::isfinite(fb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+        }
+        return true;
+      };
+      auto cmp_f16 = [&](size_t off, size_t n_halves) -> bool {
+        if (off + n_halves * 2u > shard_bytes) return false;
+        for (size_t i = 0; i < n_halves; ++i) {
+          uint16_t ha = 0, hb = 0;
+          std::memcpy(&ha, sx + off + i * 2u, 2);
+          std::memcpy(&hb, sy + off + i * 2u, 2);
+          const float fa = fp16_to_f32(ha), fb = fp16_to_f32(hb);
+          if (!std::isfinite(fa) || !std::isfinite(fb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+        }
+        return true;
+      };
+      auto cmp_q8 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 64u) != 0) return false;
+        const size_t sc_cnt = elems / 64u;
+        if (q_off + elems > shard_bytes || s_off + sc_cnt * 2u > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          uint16_t ha = 0, hb = 0;
+          std::memcpy(&ha, sx + s_off + g * 2u, 2);
+          std::memcpy(&hb, sy + s_off + g * 2u, 2);
+          const float sa = fp16_to_f32(ha), sb = fp16_to_f32(hb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 64u; ++j) {
+            const float fa = static_cast<float>(static_cast<int8_t>(sx[q_off + g * 64u + j])) * sa;
+            const float fb = static_cast<float>(static_cast<int8_t>(sy[q_off + g * 64u + j])) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(fa) - static_cast<double>(fb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_q4 = [&](size_t q_off, size_t s_off, size_t elems) -> bool {
+        if ((elems % 16u) != 0) return false;
+        const size_t q_bytes = elems / 2u;
+        const size_t sc_cnt = elems / 16u;
+        if (q_off + q_bytes > shard_bytes || s_off + sc_cnt > shard_bytes) return false;
+        for (size_t g = 0; g < sc_cnt; ++g) {
+          const uint8_t sba = sx[s_off + g], sbb = sy[s_off + g];
+          const float sa = (sba == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sba);
+          const float sb = (sbb == 0u) ? 0.0f : quant::nvfp::e4m3_to_f32(sbb);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          for (size_t j = 0; j < 16u; ++j) {
+            const size_t eidx = g * 16u + j;
+            const uint8_t ba = sx[q_off + (eidx >> 1)];
+            const uint8_t bb = sy[q_off + (eidx >> 1)];
+            const uint32_t na = (j & 1u) ? ((ba >> 4) & 0xfu) : (ba & 0xfu);
+            const uint32_t nb = (j & 1u) ? ((bb >> 4) & 0xfu) : (bb & 0xfu);
+            const float va = ((na & 8u) ? -kE2M1Lut[na & 7u] : kE2M1Lut[na & 7u]) * sa;
+            const float vb = ((nb & 8u) ? -kE2M1Lut[nb & 7u] : kE2M1Lut[nb & 7u]) * sb;
+            mx = std::max(mx, std::fabs(static_cast<double>(va) - static_cast<double>(vb)));
+          }
+        }
+        return true;
+      };
+      auto cmp_qjl = [&](size_t qjl_off, size_t n_bytes) -> bool {
+        if (n_bytes == 0u) return true;
+        if ((n_bytes % static_cast<size_t>(kKvQjlBytesPerHead)) != 0 || qjl_off + n_bytes > shard_bytes) return false;
+        const size_t n_heads = n_bytes / static_cast<size_t>(kKvQjlBytesPerHead);
+        for (size_t h = 0; h < n_heads; ++h) {
+          const size_t base = qjl_off + h * static_cast<size_t>(kKvQjlBytesPerHead);
+          uint32_t hamming = 0u;
+          for (size_t w = 0; w < 8u; ++w) {
+            uint32_t wa = 0u, wb = 0u;
+            std::memcpy(&wa, sx + base + w * 4u, 4);
+            std::memcpy(&wb, sy + base + w * 4u, 4);
+            uint32_t xr = wa ^ wb;
+            while (xr) { xr &= (xr - 1u); ++hamming; }
+          }
+          float sa = 0.f, sb = 0.f;
+          std::memcpy(&sa, sx + base + 8u * 4u, 4);
+          std::memcpy(&sb, sy + base + 8u * 4u, 4);
+          if (!std::isfinite(sa) || !std::isfinite(sb)) return false;
+          mx = std::max(mx, std::fabs(static_cast<double>(sa) - static_cast<double>(sb)));
+          if (hamming > 0u) {
+            const double max_s = std::max(std::fabs(static_cast<double>(sa)), std::fabs(static_cast<double>(sb)));
+            const double sign_err = std::max(
+                (static_cast<double>(hamming) / 256.0) * max_s,
+                1e-6 * static_cast<double>(hamming));
+            mx = std::max(mx, sign_err);
+          }
+        }
+        return true;
+      };
+      if (!cmp_f32(0, 4u * ix_dim)) return 1e30;
+      size_t off = rk_bytes;
+      for (int t = 0; t < n_tok; ++t) {
+        const size_t k_off = off;
+        const size_t v_off = k_off + static_cast<size_t>(sl.k_bytes);
+        const size_t ks_off = v_off + static_cast<size_t>(sl.v_bytes);
+        const size_t vs_off = ks_off + static_cast<size_t>(sl.k_scale_bytes);
+        const size_t qjl_off = vs_off + static_cast<size_t>(sl.v_scale_bytes);
+        bool tok_ok = false;
+        switch (kv_mode) {
+          case KvMode::F32:
+            tok_ok = cmp_f32(k_off, row) && cmp_f32(v_off, row);
+            break;
+          case KvMode::F16:
+            tok_ok = cmp_f16(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K32V16:
+            tok_ok = cmp_f32(k_off, row) && cmp_f16(v_off, row);
+            break;
+          case KvMode::K16V8:
+            tok_ok = cmp_f16(k_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::Int8:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q8(v_off, vs_off, row);
+            break;
+          case KvMode::K8V4:
+            tok_ok = cmp_q8(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row);
+            break;
+          case KvMode::Q4:
+            tok_ok = cmp_q4(k_off, ks_off, row) && cmp_q4(v_off, vs_off, row) &&
+                     cmp_qjl(qjl_off, qjl_bytes);
+            break;
+        }
+        if (!tok_ok) return 1e30;
+        off += kv_tok_bytes;
+        if (t % ix_ratio == ix_ratio - 1) {
+          if (!cmp_f32(off, ix_dim)) return 1e30;
+          off += ix_dim * sizeof(float);
+        }
+      }
+      if (off != shard_bytes) return 1e30;
+    }
+    return mx;
   };
   if (prefill_greedy_only) {
     for (size_t pi = 0; pi < prompts.size(); ++pi) {
@@ -1277,35 +1599,48 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
       const char* pname = pn.c_str();
       const TreePolicy pol = parse_policy(pn);
       std::vector<int> rs;
-      const auto spec = gen_spec(se, {pr}, gen, pol, false, &rs);
+      const auto spec = gen_spec(se, {pr}, gen, pol, false, &rs, nullptr, nullptr, nullptr, nullptr, false,
+                                 nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
       int r1 = -1;
+      const bool lg_active = (s.lg_mode != LangGuardMode::Off && should_enable_lang_guard(s.lg_mode, s.lg_mask, pr));
       const std::function<std::vector<float>(int&)> start = [&](int& r) {
         r = se.open_request();
         if (r < 0) fail("spec: no free request slot for the same-prefix S1 reference");
+        if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(r, lg_active);
         auto z = se.prefill(r, pr);
         handoff_s1_reference(r);
         return z;
       };
-      const auto ref = gen_s1(eng, pr, gen, &r1, nullptr, &start);
+      const auto ref = gen_s1(eng, pr, gen, &r1, nullptr, &start, s.lg_mode, &s.lg_mask);
       size_t first = SIZE_MAX;
       for (size_t k = 0; k < std::min(spec[0].tokens.size(), ref.size()); ++k)
         if (spec[0].tokens[k] != ref[k]) {
           first = k;
           break;
         }
+      size_t banned_emitted = 0;
+      if (lg_active) {
+        for (int32_t tk : spec[0].tokens)
+          if (s.lg_mask.is_banned(tk)) ++banned_emitted;
+      }
       // the spec request may have committed past `gen` (a window's last accepted tokens): bring the S1 request to
       // the same position on the spec request's own history, then compare the committed state
-      const auto& hist = se.history(rs[0]);
+      const auto hist = se.history(rs[0]);
       std::vector<int32_t> next;
       while (eng.position(r1) < se.position(rs[0])) eng.step({{r1, hist[static_cast<size_t>(eng.position(r1))], false}}, next, nullptr);
       const auto a = se.dump_base_state(r1, eng.position(r1));
       const auto b = se.dump_state(rs[0]);
+      se.close_request(r1);
+      r1 = -1;
       const double tpw = spec[0].windows ? static_cast<double>(spec[0].accepted + spec[0].windows) / spec[0].windows : 0;
-      line(first == SIZE_MAX && a == b,
-           std::format("{} {}: same-prefix spec greedy vs S1 T=1 greedy {} tokens {}; committed state after {} windows (mean {:.2f} tokens/window, {:.1f} rows) {}",
-                       names[pi], pname, gen, first == SIZE_MAX ? "identical" : std::format("DIFFER at {}", first), spec[0].windows, tpw,
-                       spec[0].windows ? static_cast<double>(spec[0].rows) / spec[0].windows : 0.0, a == b ? "identical" : "DIFFERS"));
-      if (se.has_drafter()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
+      line(first == SIZE_MAX && a == b && banned_emitted == 0,
+           std::format("{} {}: same-prefix spec greedy vs S1 T=1 greedy{} {} tokens {}; committed state after {} windows (mean {:.2f} tokens/window, {:.1f} rows) {}{}",
+                       names[pi], pname, lg_active ? " [lang-guard]" : "", gen,
+                       first == SIZE_MAX ? "identical" : std::format("DIFFER at {}", first), spec[0].windows, tpw,
+                       spec[0].windows ? static_cast<double>(spec[0].rows) / spec[0].windows : 0.0,
+                       a == b ? "identical" : "DIFFERS",
+                       lg_active ? std::format(" (banned emitted {})", banned_emitted) : ""));
+      if (se.has_native_mtp()) {  // Same prefill boundary, then the committed generation history as certain T=1 rows.
         // flush the spec request's waiting true steps (a draft pass 0 with its next root), then both have run the
         // steps of positions [0, n) with n = committed length
         {
@@ -1315,8 +1650,13 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           std::vector<Decider*> dd{&pd};
           se.draft({rs[0]}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
+        const auto ma = se.dump_mtp_state(rs[0]);
+        const int n_mtp_a = se.mtp_committed_tokens(rs[0]);
+        se.close_request(rs[0]);
+        rs[0] = -1;
         const int r3 = se.open_request();
         if (r3 < 0) fail("spec: no free request slot for the same-prefix MTP reference");
+        if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(r3, lg_active);
         se.prefill(r3, pr);
         for (size_t k = pr.size(); k < hist.size(); ++k) se.step_certain(r3, hist[k]);
         {
@@ -1326,14 +1666,44 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
           std::vector<Decider*> dd{&pd};
           se.draft({r3}, {spec[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
         }
-        const auto ma = se.dump_mtp_state(rs[0]);
         const auto mb2 = se.dump_mtp_state(r3);
-        line(ma == mb2, std::format("{} {}: MTP KV of the spec run vs same-prefix certain T=1 replay: {} ({} B)", names[pi], pname,
-                                    ma == mb2 ? "identical" : "DIFFERS", ma.size()));
+        const int n_mtp_b = se.mtp_committed_tokens(r3);
         se.close_request(r3);
+        const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
+        const double diff_t1 = (n_mtp_a == n_mtp_b && n_mtp_a == static_cast<int>(hist.size()))
+                                   ? mtp_kv_max_abs(ma, mb2, n_mtp_a)
+                                   : 1e30;
+        if (batch_inv) {
+          line(ma == mb2 && diff_t1 == 0.0,
+               std::format("{} {}: MTP KV of the spec run vs same-prefix certain T=1 replay: {} ({} B, {} shard(s))",
+                           names[pi], pname, (ma == mb2 && diff_t1 == 0.0) ? "identical" : "DIFFERS/NON-FINITE",
+                           ma.size(), se.mtp_shard_count()));
+        } else {
+          std::vector<int> rs_rep;
+          const auto spec_rep = gen_spec(se, {pr}, gen, pol, false, &rs_rep, nullptr, nullptr, nullptr, nullptr, false,
+                                         nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
+          {
+            SamplerConfig gc;
+            SamplerState gs;
+            PhiloxDecider pd(0);
+            std::vector<Decider*> dd{&pd};
+            se.draft({rs_rep[0]}, {spec_rep[0].next_root}, {parse_policy("none")}, {&gc}, {&gs}, dd);
+          }
+          const auto ma_rep = se.dump_mtp_state(rs_rep[0]);
+          const int n_mtp_rep = se.mtp_committed_tokens(rs_rep[0]);
+          se.close_request(rs_rep[0]);
+          const double diff_rep = (n_mtp_a == n_mtp_rep) ? mtp_kv_max_abs(ma, ma_rep, n_mtp_a) : 1e30;
+          constexpr double kDefaultMtpTol = 5e-3;
+          const bool ok_def = !ma.empty() && ma.size() == mb2.size() && ma.size() == ma_rep.size() &&
+                              spec[0].tokens == spec_rep[0].tokens &&
+                              diff_t1 <= kDefaultMtpTol && diff_rep <= kDefaultMtpTol;
+          line(ok_def,
+               std::format("{} {}: MTP KV default-mode check (vs T=1 max_abs {:.2e}, same-shape replay max_abs {:.2e}, {} B, {} shard(s))",
+                           names[pi], pname, diff_t1, diff_rep, ma.size(), se.mtp_shard_count()));
+        }
       }
-      se.close_request(r1);
-      se.close_request(rs[0]);
+      if (r1 >= 0) se.close_request(r1);
+      if (rs[0] >= 0) se.close_request(rs[0]);
     }
   }
   // 1c. request-slot snapshot (S6 conversation reuse): prompt P -> save_slot -> load_slot into another slot ->
@@ -1345,10 +1715,14 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
     std::vector<int32_t> PX = P;
     PX.insert(PX.end(), X.begin(), X.end());
     std::vector<int> ra, rb;
-    const auto ref = gen_spec(se, {PX}, gen, pol, false, &ra);
+    const bool lg_px = (s.lg_mode != LangGuardMode::Off && should_enable_lang_guard(s.lg_mode, s.lg_mask, PX));
+    const auto ref = gen_spec(se, {PX}, gen, pol, false, &ra, nullptr, nullptr, nullptr, nullptr, false,
+                              nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
     const auto sref = se.dump_state(ra[0]), mref = se.dump_mtp_state(ra[0]);
+    const int n_mtp_ref = se.mtp_committed_tokens(ra[0]);
     se.close_request(ra[0]);
     const int a = se.open_request();
+    if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(a, lg_px);
     se.prefill(a, P);
     const auto snap = se.save_slot(a);
     const int hold = se.open_request();  // keeps another slot busy: the restore lands in a different slot than the save
@@ -1358,16 +1732,34 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
       r = se.open_request();
       if (r < 0) fail("spec: no free request slot for the snapshot check (needs --max-requests >= 3)");
       se.load_slot(r, snap);
+      if (s.lg_mode != LangGuardMode::Off) se.set_slot_lang_guard(r, lg_px);
       se.continue_slot(r, X.front());
       return se.prefill(r, X);
     };
-    const auto got = gen_spec(se, {PX}, gen, pol, false, &rb, nullptr, nullptr, nullptr, nullptr, false, &start);
+    const auto got = gen_spec(se, {PX}, gen, pol, false, &rb, nullptr, nullptr, nullptr, nullptr, false, &start,
+                              nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
     const bool tok_ok = got[0].tokens == ref[0].tokens;
-    const bool st_ok = se.dump_state(rb[0]) == sref, m_ok = se.dump_mtp_state(rb[0]) == mref;
+    const bool st_ok = se.dump_state(rb[0]) == sref;
+    const auto mgot = se.dump_mtp_state(rb[0]);
+    const int n_mtp_got = se.mtp_committed_tokens(rb[0]);
+    const bool m_exact = (mgot == mref);
+    const bool batch_inv = s.cfg.sel.mode != kern::Mode::Default || s.cfg.sel.require_batch_invariance;
+    constexpr double kDefaultMtpTol = 5e-3;
+    const bool has_mtp = se.has_native_mtp();
+    const double m_diff = has_mtp ? ((n_mtp_ref == n_mtp_got) ? mtp_kv_max_abs(mref, mgot, n_mtp_ref) : 1e30) : 0.0;
+    const bool m_ok = !has_mtp
+                          ? (mref.empty() && mgot.empty())
+                          : (batch_inv ? (m_exact && m_diff == 0.0)
+                                       : (!mref.empty() && mref.size() == mgot.size() && m_diff <= kDefaultMtpTol));
     line(tok_ok && st_ok && m_ok,
          std::format("{} {}: snapshot after {} tokens ({} B, slot {} -> {}) + {}-token turn + {} spec tokens vs one go: tokens {}, state {}, MTP KV {}",
                      names[pi], spec_pols.front(), P.size(), snap.bytes.size(), a, rb[0], X.size(), gen, tok_ok ? "identical" : "DIFFER",
-                     st_ok ? "identical" : "DIFFERS", m_ok ? "identical" : "DIFFERS"));
+                     st_ok ? "identical" : "DIFFERS",
+                     !has_mtp ? std::string("none")
+                              : ((m_exact && m_diff == 0.0)
+                                     ? std::string("identical")
+                                     : (batch_inv ? std::string("DIFFERS/NON-FINITE")
+                                                  : std::format("max_abs {:.2e} ({})", m_diff, m_ok ? "within tol" : "EXCEEDS TOL")))));
     se.close_request(rb[0]);
     se.close_request(hold);
     se.close_request(filler);
@@ -1457,7 +1849,7 @@ int cmd_check(const std::vector<std::string>& pos, const Opt& o) {
   }
   // 3d. the drafter's rows do not depend on how many rows its pass holds: the root's 8 best children drafted in
   // one pass of 8 rows, then on a fresh request in 8 passes of one row - every logits row bit for bit
-  if (se.has_drafter() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
+  if (se.has_native_mtp() && (mtp_only || !ds_only) && !spec_only && !p4_n2_only && !sampling_state_only) {
     if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.require_batch_invariance) {
       std::printf("skip MTP drafter rows 8-vs-1 bit-identity check (default mode allows non-batch-invariant fast paths)\n");
       std::fflush(stdout);
@@ -1644,6 +2036,7 @@ int cmd_diag(const std::vector<std::string>& pos, const Opt& o) {
   Setup s = setup(o, pr.size(), 8, 1);
   s.sc.drafter.clear();  // main path only
   s.sc.draft_vocab.clear();
+  s.sc.allow_dflash2 = false;
   s.sc.diag_s1 = parse_strict_int(get(o, "s1-mask", "0"), "--s1-mask");
   if (s.sc.diag_s1 < 0) fail("diag: --s1-mask must be >= 0 (got {})", s.sc.diag_s1);
   std::printf("diag: S1 kernels in place of S2's: mask %d (1 gdn conv, 2 gdn step, 4 qsa, 8 ple, 16 moe plan)\n", s.sc.diag_s1);
@@ -1756,8 +2149,8 @@ static std::string strip_auto_policy_tokens(const std::string& s3) {
 }
 
 static std::filesystem::path profile_cache_path(const std::string& model_path, const Opt& o, const std::string& base_s3, std::string* out_sig = nullptr) {
-  if (has(o, "profile-cache")) return std::filesystem::path(get(o, "profile-cache"));
-  if (const char* ec = std::getenv("VX_PROFILE_CACHE"); ec && *ec) return std::filesystem::path(ec);
+  if (has(o, "profile-cache")) return platform::utf8_path(get(o, "profile-cache"));
+  if (const auto ec = platform::env_utf8("VX_PROFILE_CACHE"); ec && !ec->empty()) return platform::utf8_path(*ec);
 
   probe::Options po;
   po.measure_memory = false;
@@ -1894,7 +2287,8 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   if (has(o, "no-prefill") && prefill_route != PrefillRoute::CertainChain)
     fail("bench --no-prefill requires --prefill-route certain (registered S4 hooks remain active)");
   Setup s = setup(o, longest, gen, static_cast<int>(prompts.size()));
-  if (s.cfg.sel.mode == kern::Mode::Default && !s.cfg.sel.verify) {
+  init_lang_guard(mf, mb.hp.n_vocab, o, s);
+  if ((s.cfg.sel.mode == kern::Mode::Default || s.cfg.sel.lossless_preset) && !s.cfg.sel.verify) {
     namespace fs = std::filesystem;
     const fs::path mp(pos[0]);
     const fs::path model_dir = mp.parent_path();
@@ -1937,37 +2331,142 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         for (const char* fname : fnames) out.push_back((dir / fname).string());
       }
     };
-    if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
+    const bool is_flash_next = (mb.hp.n_layer == 48 && mb.hp.n_expert == 512 && mb.hp.n_vocab == 248320);
+    const bool is_qwen4_35b = (mb.hp.n_layer == 40 && mb.hp.n_expert == 256 && mb.hp.n_vocab == 248320);
+    if (!dflash2::enabled() || has(o, "no-drafter") || get(o, "policies", "") == "none" ||
+        (s.cfg.sel.mode != kern::Mode::Default && !s.cfg.sel.lossless_preset) ||
+        s.cfg.sel.require_batch_invariance || s.cfg.sel.verify) {
+      s.sc.allow_dflash2 = false;
+    }
+    auto resolve_auto_drafter_spec = [&]() -> std::string {
+      if (mb.has_embedded_mtp) return "@embedded";
       std::vector<std::string> d_cands;
-      if (const char* ed = std::getenv("VX_DRAFTER"); ed && *ed) d_cands.push_back(ed);
       if (!model_dir.empty()) {
         d_cands.push_back((model_dir / "mtp.vxd").string());
-        d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
-        d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        if (is_flash_next) {
+          d_cands.push_back((model_dir / "qwen38fn_mtp.vxd").string());
+          d_cands.push_back((model_dir / "qwen38fn-mtp-q8dense-iq4nl-q4khead.vxd").string());
+        }
       }
-      s.sc.drafter = pick_existing(d_cands);
+      return pick_existing(d_cands);
+    };
+    const auto d2_env_spec = platform::env_utf8("VX_DFLASH2_MODEL");
+    bool d2_on_spec = s.sc.allow_dflash2 && dflash2::live_enabled() && d2_env_spec && !d2_env_spec->empty();
+    const bool d2_is_dmtp_spec = d2_on_spec && dflash2::checkpoint_is_dmtp(*d2_env_spec);
+    if (d2_is_dmtp_spec) {
+      const bool allow_auto_dr = !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none";
+      if (!dflash2::dmtp_has_usable_drafter(
+              model_dir, mb.has_embedded_mtp, is_flash_next,
+              has(o, "drafter"), s.sc.drafter, allow_auto_dr, /*require_min_size_and_magic=*/false)) {
+        s.sc.allow_dflash2 = false;
+        d2_on_spec = false;
+      }
+    }
+    const bool d2_hybrid_spec = [&] {
+      const char* e = std::getenv("VX_DFLASH2_HYBRID_MTP");
+      if (e && *e) return std::atoi(e) > 0;
+      return d2_is_dmtp_spec;
+    }();
+    bool d2_can_attach_spec = !has(o, "stages");
+    if (!d2_can_attach_spec && d2_on_spec) {
+      std::map<std::string, std::string> pre_o = o;
+      pre_o["vx_quiet_preselect"] = "1";
+      spec::SpecConfig pre_sc = s.sc;
+      if (pre_sc.drafter.empty()) {
+        pre_sc.draft_vocab.clear();
+        pre_sc.draft_pph.clear();
+      }
+      try {
+        const auto pre_pc = multi::pipeline_from_options(pre_o, s.cfg, mf, mb, &pre_sc);
+        d2_can_attach_spec = dflash2::topology_allows_attach(
+            true, pre_pc.stages.size(), pre_pc.mode == multi::ParallelMode::TpEp);
+      } catch (...) {
+        multi::ParallelMode pm = multi::ParallelMode::Auto;
+        if (has(o, "parallel")) (void)multi::try_parse_parallel_mode(get(o, "parallel"), pm);
+        else if (const char* ep = std::getenv("VX_PARALLEL_MODE"); ep && *ep) (void)multi::try_parse_parallel_mode(ep, pm);
+        d2_can_attach_spec = (pm == multi::ParallelMode::TpEp);
+      }
+    }
+    const bool d2_standalone_spec = d2_on_spec && !d2_hybrid_spec && d2_can_attach_spec;
+    if (s.sc.drafter.empty() && !has(o, "drafter") && !has(o, "no-drafter") && !has(o, "main-head") && get(o, "policies", "") != "none") {
+      const char* ed = std::getenv("VX_DRAFTER");
+      if (ed && *ed) {
+        const std::string_view ev(ed);
+        if (ev == "@embedded" || ev == "embedded") {
+          if (!mb.has_embedded_mtp) {
+            fail("VX_DRAFTER=@embedded requested, but model has no embedded MTP layer");
+          }
+          s.sc.drafter = "@embedded";
+        } else {
+          s.sc.drafter = pick_existing({ed});
+          if (s.sc.drafter.empty()) {
+            fail("VX_DRAFTER='{}' does not point to an existing file", ed);
+          }
+        }
+      } else if (d2_standalone_spec) {
+        s.sc.pp_fallback_drafter = resolve_auto_drafter_spec();
+        if (!s.sc.pp_fallback_drafter.empty() && !s.sc.draft_vocab.empty()) {
+          s.sc.pp_fallback_draft_vocab = std::move(s.sc.draft_vocab);
+          s.sc.draft_vocab.clear();
+        }
+        std::printf("auto-drafter: skipped embedded/external MTP (standalone VX_DFLASH2_MODEL active)\n");
+      } else {
+        s.sc.drafter = resolve_auto_drafter_spec();
+      }
       if (!s.sc.drafter.empty()) {
         std::printf("auto-resolved drafter: %s\n", s.sc.drafter.c_str());
-      } else {
-        std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER or model directory (%s); pass --drafter <file.vxd> to enable MTP speculation\n",
+      } else if (!d2_standalone_spec) {
+        std::fprintf(stderr, "vx-spec: note: no drafter found in VX_DRAFTER, embedded GGUF MTP, or model directory (%s); pass --drafter <file.vxd|file.gguf|@embedded> to enable MTP speculation\n",
                      model_dir.empty() ? "." : model_dir.string().c_str());
       }
     }
+    if (d2_is_dmtp_spec && s.sc.drafter.empty()) {
+      s.sc.allow_dflash2 = false;
+    }
     if (s.cfg.popularity.empty() && !has(o, "popularity")) {
-      const fs::path d_dir = s.sc.drafter.empty() ? fs::path{} : fs::path(s.sc.drafter).parent_path();
+      const fs::path d_dir = (s.sc.drafter.empty() || s.sc.drafter == "@embedded" || s.sc.drafter == "embedded")
+                                 ? model_dir
+                                 : fs::path(s.sc.drafter).parent_path();
       std::vector<std::string> pop_cands;
       if (const char* ep = std::getenv("VX_POPULARITY"); ep && *ep) pop_cands.push_back(ep);
-      add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
+      if (is_flash_next) add_asset_cands(pop_cands, d_dir, {"qwen38fn_popularity.txt", "popularity.txt"});
+      else if (is_qwen4_35b) add_asset_cands(pop_cands, d_dir, {"qwen4_popularity.txt", "popularity.txt"});
+      else add_asset_cands(pop_cands, d_dir, {"popularity.txt"});
       s.cfg.popularity = pick_existing(pop_cands);
       if (!s.cfg.popularity.empty()) std::printf("auto-resolved popularity: %s\n", s.cfg.popularity.c_str());
     }
-    if (!s.sc.drafter.empty() && s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
-      const fs::path d_dir = fs::path(s.sc.drafter).parent_path();
+    auto resolve_auto_vocab_spec = [&](const std::string& drafter_ref) -> std::string {
+      const fs::path d_dir = (drafter_ref == "@embedded" || drafter_ref == "embedded")
+                                 ? model_dir
+                                 : fs::path(drafter_ref).parent_path();
       std::vector<std::string> v_cands;
-      if (const char* ev = std::getenv("VX_DRAFT_VOCAB"); ev && *ev) v_cands.push_back(ev);
-      add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
-      s.sc.draft_vocab = pick_existing(v_cands);
-      if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      if (const auto ev = platform::env_utf8("VX_DRAFT_VOCAB"); ev && !ev->empty()) v_cands.push_back(*ev);
+      const bool prefer_en_vocab =
+          (s.lg_profile == LangGuardProfile::En || s.lg_profile == LangGuardProfile::Latin);
+      if (prefer_en_vocab) {
+        if (is_flash_next) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen38fn_en_vocab64k_ids.txt"});
+        else if (is_qwen4_35b) add_asset_cands(v_cands, d_dir, {"vocab64k_en.txt", "qwen4_en_vocab64k_ids.txt"});
+      }
+      if (!d_dir.empty()) v_cands.push_back((d_dir / "vocab64k_en.txt").string());
+      if (is_flash_next) add_asset_cands(v_cands, d_dir, {"qwen38fn_vocab64k_ids.txt", "vocab64k_ids.txt"});
+      else if (is_qwen4_35b) {
+        if (!d_dir.empty()) v_cands.push_back((d_dir / "qwen4_ko_vocab64k_ids.txt").string());
+        if (!model_dir.empty()) {
+          v_cands.push_back((model_dir / "qwen4_ko_vocab64k_ids.txt").string());
+          v_cands.push_back((model_dir / "vx_assets" / "qwen4_ko_vocab64k_ids.txt").string());
+        }
+        if (s.lg_mode != LangGuardMode::Off) add_asset_cands(v_cands, d_dir, {"qwen4_ko_vocab64k_ids.txt", "vocab64k_ids.txt"});
+        else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
+      } else add_asset_cands(v_cands, d_dir, {"vocab64k_ids.txt"});
+      return pick_existing(v_cands);
+    };
+    if (s.sc.draft_vocab.empty() && !has(o, "draft-vocab")) {
+      if (!s.sc.drafter.empty()) {
+        s.sc.draft_vocab = resolve_auto_vocab_spec(s.sc.drafter);
+        if (!s.sc.draft_vocab.empty()) std::printf("auto-resolved draft-vocab: %s\n", s.sc.draft_vocab.c_str());
+      } else if (!s.sc.pp_fallback_drafter.empty() && s.sc.pp_fallback_draft_vocab.empty()) {
+        s.sc.pp_fallback_draft_vocab = resolve_auto_vocab_spec(s.sc.pp_fallback_drafter);
+      }
     }
     if (!s.sc.drafter.empty() && !s.sc.draft_vocab.empty() && s.sc.draft_pph.empty() && !has(o, "draft-pph")) {
       if (const char* epph = std::getenv("VX_DRAFT_PPH");
@@ -2039,9 +2538,12 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const bool raw_opt_in_relax_b = s.cfg.sel.has_opt_in("relax") && !raw_dis_relax_b;
   const bool dis_relax_b = no_relax_b || s.cfg.sel.has_disable("relax");
   const char* env_dr_b = std::getenv("VX_DEFAULT_RELAX");
-  const bool env_dr_b_off = env_dr_b && *env_dr_b && std::strtod(env_dr_b, nullptr) <= 0.0;
+  const bool env_dr_b_set = (env_dr_b != nullptr && *env_dr_b != '\0');
+  const bool env_dr_b_on = env_dr_b_set && std::strtod(env_dr_b, nullptr) > 0.0;
+  const bool env_dr_b_off = env_dr_b_set && std::strtod(env_dr_b, nullptr) <= 0.0;
   const bool pure_arm_or_verify = has(o, "arms") || has(o, "arm") || s.cfg.sel.verify;
   const bool dflt_relax_on = !exact_or_repro_b && !pure_arm_or_verify && !dis_relax_b && !no_relax_b && !env_dr_b_off &&
+                             (s.cfg.sel.fast_preset || env_dr_b_on) &&
                              scfg.greedy() && !scfg.grammar && scfg.repeat_penalty == 1.f &&
                              get(o, "policies", "auto").find("sampled") == std::string::npos;
   const SpecRelaxResolved rx_b = resolve_spec_relax_opts(
@@ -2060,6 +2562,7 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const bool mtp3_ru_b = mtp3_ru_opted_b && !(env_mtp3_b && *env_mtp3_b && std::atoi(env_mtp3_b) == 0);
   // Cost-aware chain depth: fixed calibration + cost table per prose flag (shapes draft tree only; target verify stays lossless)
   if (!scfg.prose) scfg.prose = ProseTable::from_model(mf);
+  scfg.relax_domain = rx_b.relax_domain && (scfg.prose != nullptr);
   std::shared_ptr<const DepthRule> depth_rule = has(o, "depth-rule") ? DepthRule::load(get(o, "depth-rule")) : nullptr;
   const auto sr_dr = offload::ssd_regime();
   const bool tier_chain3_ok = !sr_dr.tier || (sr_dr.live_skip && sr_dr.ssd_only <= 0.55 && sr_dr.ssd_gbs >= 1.0);
@@ -2109,6 +2612,32 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
   const auto s1_baseline = [&](const char* tag) {
     double t = 0;
     size_t n = 0;
+    if (s.lg_mode != LangGuardMode::Off) {
+      // Run T=1 baseline through SpecEngine with policy "none" so GPU lang-guard masking matches the spec path from token 0.
+      const TreePolicy none_pol = parse_policy("none");
+      if (batch) {
+        double wall = 0;
+        (void)gen_spec(se, prompts, gen, none_pol, false, nullptr, nullptr, &wall, nullptr, nullptr, false,
+                       nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
+        t = wall;
+        n = static_cast<size_t>(gen - 1) * prompts.size();
+        std::printf("S1 T=1 greedy [lang-guard]%s, %zu requests together: %zu tokens in %.2f s = %.2f tok/s (total tokens / total time)\n",
+                    tag, prompts.size(), n, t, n / t);
+        std::fflush(stdout);
+        return;
+      }
+      for (const auto& pr : prompts) {
+        double wall = 0;
+        (void)gen_spec(se, {pr}, gen, none_pol, false, nullptr, nullptr, &wall, nullptr, nullptr, false,
+                       nullptr, nullptr, nullptr, nullptr, std::nullopt, s.lg_mode, &s.lg_mask);
+        t += wall;
+        n += static_cast<size_t>(gen - 1);
+      }
+      std::printf("S1 T=1 greedy [lang-guard]%s: %zu tokens in %.2f s = %.2f tok/s (total tokens / total time)\n",
+                  tag, n, t, n / t);
+      std::fflush(stdout);
+      return;
+    }
     if (batch) {  // N = all prompts in the same T = 1 windows (one row per request), as the policies with --batch
       std::vector<int> rs;
       std::vector<int32_t> cur;
@@ -2187,12 +2716,15 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const std::function<std::vector<float>(size_t, int&)> start_w = [&](size_t i, int& req) {
           req = se.open_request();
           if (req < 0) fail("bench: no free request slot for the selected prefill route");
+          if (s.lg_mode != LangGuardMode::Off) {
+            se.set_slot_lang_guard(req, should_enable_lang_guard(s.lg_mode, s.lg_mask, g[i]));
+          }
           return se.prefill(req, g[i], prefill_route);
         };
         (void)gen_spec(se, g, std::min(gen, 64), pol, prune_this, nullptr, &dms_w, &wall_w, &scfg,
                        has(o, "specfit") ? &fit : nullptr, dsampler,
                        prefill_route == PrefillRoute::Existing ? nullptr : &start_w, nullptr,
-                       (!stop_ids.empty() ? &stop_ids : nullptr), &dw_w, mtp3_ru_b);
+                       (!stop_ids.empty() ? &stop_ids : nullptr), &dw_w, mtp3_ru_b, s.lg_mode, &s.lg_mask);
       }
     }
     se.reset_stats();
@@ -2209,11 +2741,14 @@ int bench_one(const std::vector<std::string>& pos, const Opt& o, const gguf::Mod
         const std::function<std::vector<float>(size_t, int&)> start = [&](size_t i, int& req) {
           req = se.open_request();
           if (req < 0) fail("bench: no free request slot for the selected prefill route");
+          if (s.lg_mode != LangGuardMode::Off) {
+            se.set_slot_lang_guard(req, should_enable_lang_guard(s.lg_mode, s.lg_mask, g[i]));
+          }
           return se.prefill(req, g[i], prefill_route);
         };
         const double full_start = now();
         const auto outs = gen_spec(se, g, gen, pol, prune_this, nullptr, &dms, &wall, &scfg, has(o, "specfit") ? &fit : nullptr, dsampler,
-                                   prefill_route == PrefillRoute::Existing ? nullptr : &start, nullptr, (!stop_ids.empty() ? &stop_ids : nullptr), &draft_work, mtp3_ru_b);
+                                   prefill_route == PrefillRoute::Existing ? nullptr : &start, nullptr, (!stop_ids.empty() ? &stop_ids : nullptr), &draft_work, mtp3_ru_b, s.lg_mode, &s.lg_mask);
         full_wall += now() - full_start;
         static const bool gen_hash = [] { const char* s = std::getenv("VX_BENCH_GEN_HASH"); return s && std::atoi(s) > 0; }();
         if (gen_hash)  // the generated tokens of each prompt (decode after an S4 prefill: no --tokens-out there)
@@ -2616,16 +3151,20 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
       apply_spec_flag_token(tok, i, a, "bench --arms " + name + ": ");
     }
     {
-      const std::string am = get(a, "mode", "default");
-      if (am != "default" && am != "exact" && am != "reproducible") {
-        fail("bench --arms {}: --mode {}: expected default, exact, or reproducible", name, am);
-      }
+      const std::string am = kern::resolve_mode_string(
+          has(a, "mode") ? std::optional<std::string>(get(a, "mode")) : std::nullopt, "default");
+      const kern::ModePreset amp = kern::parse_mode_preset(am, "bench --arms " + name + ": --mode");
       kern::validate_selection_csv(get(a, "opt-in", ""), has(a, "opt-in"), get(a, "disable", ""), has(a, "disable"));
       kern::Selection asel;
-      asel.mode = am == "exact" ? kern::Mode::Exact : am == "reproducible" ? kern::Mode::Reproducible : kern::Mode::Default;
-      asel.verify = get(a, "verify", (has(a, "no-s1") && asel.mode == kern::Mode::Default) ? "0" : "1") != "0";
+      asel.mode = amp.mode;
+      asel.fast_preset = amp.fast_preset;
+      asel.lossless_preset = amp.lossless_alias;
+      asel.verify = get(a, "verify",
+                        (has(a, "no-s1") && (asel.mode == kern::Mode::Default || asel.lossless_preset)) ? "0" : "1") != "0";
       if (has(a, "opt-in")) asel.opt_in = kern::split_selection_csv(get(a, "opt-in"), "--opt-in");
-      asel.disable = kern::split_selection_csv(get(a, "disable", asel.mode == kern::Mode::Default ? "none" : "*/dense2"), "--disable");
+      asel.disable = kern::split_selection_csv(
+          get(a, "disable", (asel.mode == kern::Mode::Default || asel.lossless_preset) ? "none" : "*/dense2"),
+          "--disable");
       if (is_no_relax(a) && std::find(asel.disable.begin(), asel.disable.end(), "relax") == asel.disable.end()) {
         if (asel.disable.size() == 1 && asel.disable[0] == "none") asel.disable[0] = "relax";
         else asel.disable.push_back("relax");
@@ -2635,6 +3174,8 @@ int cmd_bench(const std::vector<std::string>& pos, const Opt& o) {
         const std::string topt = get(a, "track-opt");
         if (topt.rfind("s3:", 0) == 0 && topt.find("repro=1") != std::string::npos) asel.require_batch_invariance = true;
       }
+      serve::apply_cli_selection_overrides(a, asel);
+      kern::apply_mode_preset(asel, amp);
       kern::validate_selection_options(asel);
       kern::validate_lossy_env_gates(asel, false);
     }
@@ -3213,6 +3754,7 @@ int cmd_tfkl(const std::vector<std::string>& pos, const Opt& o) {
   if (prompts.empty()) fail("tfkl: no prompt files specified");
   Setup s = setup(o, longest, 4, 1);
   s.sc.max_req = 1;
+  s.sc.allow_dflash2 = false;
   SpecEngine se(mf, mb, s.cfg, s.sc);
   std::printf("%s", se.report().c_str());
   gpu::Engine& eng = se.base();

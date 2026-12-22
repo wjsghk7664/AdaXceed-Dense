@@ -7577,6 +7577,11 @@ Server &Server::set_read_timeout(time_t sec, time_t usec) {
   return *this;
 }
 
+Server &Server::set_header_read_timeout(time_t msec) {
+  header_read_timeout_msec_ = msec;
+  return *this;
+}
+
 Server &Server::set_write_timeout(time_t sec, time_t usec) {
   write_timeout_sec_ = sec;
   write_timeout_usec_ = usec;
@@ -7957,45 +7962,12 @@ bool Server::read_content_core(
                      size_t /*len*/) { return receiver(buf, n); };
   }
 
-  // RFC 9112 §6: no Transfer-Encoding and no Content-Length means no body.
-  // For non-SSL builds we still scan non-persistent connections for stray
-  // body bytes so the payload limit is enforced (413). On keep-alive,
-  // pending bytes may be the next request (issue #2450), so skip.
-#if !defined(CPPHTTPLIB_SSL_ENABLED)
-  if (!req.has_header("Content-Length") &&
-      !detail::is_chunked_transfer_encoding(req.headers)) {
-    if (!detail::is_connection_persistent(req) && payload_max_length_ > 0 &&
-        payload_max_length_ < (std::numeric_limits<size_t>::max)()) {
-      auto has_data = strm.is_readable();
-      if (!has_data) {
-        auto s = strm.socket();
-        if (s != INVALID_SOCKET) {
-          has_data = detail::select_read(s, 0, 0) > 0;
-        }
-      }
-      if (has_data) {
-        auto result =
-            detail::read_content_without_length(strm, payload_max_length_, out);
-        if (result == detail::ReadContentResult::PayloadTooLarge) {
-          res.status = StatusCode::PayloadTooLarge_413;
-          req.body_read_failed_ = true;
-          return false;
-        } else if (result != detail::ReadContentResult::Success) {
-          res.status = StatusCode::BadRequest_400;
-          req.body_read_failed_ = true;
-          return false;
-        }
-        return true;
-      }
-    }
-    return true;
-  }
-#else
+  // RFC 9112 §6.3 Rule 7: a request with neither Transfer-Encoding nor
+  // Content-Length has a message body length of 0 (never read until EOF).
   if (!req.has_header("Content-Length") &&
       !detail::is_chunked_transfer_encoding(req.headers)) {
     return true;
   }
-#endif
 
   if (!detail::read_content(strm, req, payload_max_length_, res.status, nullptr,
                             out, true)) {
@@ -8599,12 +8571,23 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
                         bool &connection_closed,
                         const std::function<void(Request &)> &setup_request,
                         bool *websocket_upgraded) {
+  // Enforce a monotonic total deadline from request-line start through header
+  // completion (Slowloris defense before authentication/routing), then restore
+  // the per-stage body/SSE timeout policy once headers are complete.
+  if (header_read_timeout_msec_ > 0) {
+    strm.set_max_read_timeout(header_read_timeout_msec_);
+  }
+
   std::array<char, 2048> buf{};
 
   detail::stream_line_reader line_reader(strm, buf.data(), buf.size());
 
-  // Connection has been closed on client
-  if (!line_reader.getline()) { return false; }
+  // Connection has been closed or timed out before request line completed
+  if (!line_reader.getline()) {
+    strm.set_max_read_timeout(0);
+    connection_closed = true;
+    return false;
+  }
 
   Request req;
   req.start_time_ = std::chrono::steady_clock::now();
@@ -8619,6 +8602,7 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   // Request line and headers
   if (!parse_request_line(line_reader.ptr(), req)) {
+    strm.set_max_read_timeout(0);
     connection_closed = true;
     res.status = StatusCode::BadRequest_400;
     output_error_log(Error::InvalidRequestLine, &req);
@@ -8627,11 +8611,14 @@ Server::process_request(Stream &strm, const std::string &remote_addr,
 
   // Request headers
   if (!detail::read_headers(strm, req.headers)) {
+    const bool timed_out = (strm.get_error() == Error::Timeout);
+    strm.set_max_read_timeout(0);
     connection_closed = true;
-    res.status = StatusCode::BadRequest_400;
+    res.status = timed_out ? StatusCode::RequestTimeout_408 : StatusCode::BadRequest_400;
     output_error_log(Error::InvalidHeaders, &req);
     return write_response(strm, true, req, res);
   }
+  strm.set_max_read_timeout(0);
 
   // RFC 9110 §8.6 / RFC 9112 §6.3: Reject malformed Content-Length,
   // non-chunked Transfer-Encoding, or non-zero Content-Length combined with

@@ -165,6 +165,25 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                                  "Measured S5 Tier Gold spec 28-segment evaluation KL 0.2693 (3.55x 0.0758 tier budget; +td5 0.3060, tasks 223/244 p<0.001, +49.3% speed) -> OptIn only"});
     reg.add(std::move(e));
   }
+  // v0.5.0 M6-A: HOBBIT routing-weight-adaptive mixed-precision expert shadow offload (--opt-in hobbit).
+  {
+    Entry e;
+    e.op = "s3_hobbit";
+    e.impl = "s3";
+    e.format = kAnyFormat;
+    e.r_min = 1;
+    e.r_max = 8;
+    e.batch_invariant = false;
+    e.default_mode_only = true;
+    e.bit_class = 0;
+    e.model = small;
+    e.origin = Origin{"HOBBIT mixed-precision expert offloading (Tang et al.) + AmpereXceed Q4_0 shadow pool", "", "", "MIT (AmpereXceed)", "algorithm"};
+    e.lossy = Lossy::OptIn;
+    e.feature = "hobbit";
+    e.verdicts.push_back(Verdict{Precision::Lossy, 1, 8, 0.0, 0.0, false,
+                                 "Opt-in HOBBIT mixed-precision Q4_0 shadow offload for low-weight tail expert misses"});
+    reg.add(std::move(e));
+  }
   // tail skip (non-resident expert x rank >= 7/8): default-on in its window form at rank 8 (tail_skip=8;tail_mode=window;tail_where=any):
   // bundle KL 0.767x budget, tasks 238/244, MC 318/400 vs 316/400. Exact mode leaves it out (Lossy), reproducible mode leaves the window form out.
   {
@@ -298,6 +317,8 @@ void register_kernels(Registry& reg, cpu::Isa isa) {
                      Lossy::OptIn, 0.0, "Measured 16 GB PCIe x8 IQ3_S decode screen (union_cap=96): -11.2% throughput regression -> OptIn"},
            OptInCand{"s3_mass_k", "mass-k", "Per-row original-rank prefix reaching routed mass p, no renormalisation", true,
                      Lossy::OptIn, 0.0, "Measured 16 GB PCIe x8 IQ3_S decode screen (mass_k=0.92): -1.34% throughput regression -> OptIn"},
+           OptInCand{"s3_route_tau", "route-tau", "Per-row routing gate weight threshold w_k < tau * sum(w) (top-1 preserved, no renormalisation)", true,
+                     Lossy::OptIn, 0.0, "Dynamic routing gate threshold (--route-tau / VX_ROUTE_TAU) -> OptIn only (--opt-in route-tau)"},
            OptInCand{"s3_late_join", "late-join", "Deadline-bounded CPU-lane late join elision (s3:late=1)", false,
                      Lossy::OptIn, 0.0, "Deadline-bounded CPU-lane late join -> OptIn only (--opt-in late-join)"},
            OptInCand{"s3_tail_defer", "tail-defer", "Cross-layer deferred injection of tail-skipped experts (s3:tail_defer=1)", false,
@@ -353,10 +374,14 @@ void apply_verdicts(Registry& reg, cpu::Isa isa) {
 
 std::string check_selection(const Registry& reg, const CardKey& card, const Selection& sel, int max_rows, const std::vector<uint32_t>& gu,
                             const std::vector<uint32_t>& down, bool cpu_lane, bool r4) {
+  if (max_rows > 64) return std::format("max_rows={} exceeds S3 kMaxRows=64", max_rows);
+  // Mirror Engine::Impl::sel_rows() / reg.validate(..., min(rows_cap, kGemvRows)):
+  // R > 8 windows up to S3 kMaxRows=64 dispatch via the R=8 registry bucket, and CPU items are capped at kItemRows=8.
+  const int check_rows = std::min(max_rows, 8);
   std::string bad;
   std::set<uint32_t> gus(gu.begin(), gu.end()), dns(down.begin(), down.end());
   auto need = [&](const char* op, uint32_t fmt) {
-    for (int r = 1; r <= max_rows; r *= 2)
+    for (int r = 1; r <= check_rows; r *= 2)
       if (!reg.find(op, fmt, r, card, sel)) {
         bad += std::format("{}{} {} R={}", bad.empty() ? "" : ", ", op, fmt == kAnyFormat ? std::string("-") : std::string(ggml_type_name(fmt)), r);
         return;

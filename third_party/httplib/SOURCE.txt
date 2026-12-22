@@ -32,3 +32,6 @@ Changes:
    `body`/`file_content_path_` in `Response::set_*content_provider()`, and keep zero-length writes no-ops and `done()`
    idempotent in `detail::write_content_chunked()`; clamp `SocketStream::write()` to `INT_MAX` on all `_WIN32` builds
    (including `_WIN64`) before Winsock `send()`.
+7. Enforce a monotonic total pre-auth header deadline (`Server::set_header_read_timeout`, default 10 s) from request-line
+   start through header completion (returning 408 on timeout and closing the connection) before restoring per-stage body/SSE
+   timeouts, and treat requests with neither `Content-Length` nor `Transfer-Encoding` as 0-length bodies per RFC 9112 §6.3.

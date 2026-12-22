@@ -1,0 +1,192 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to package (defaults to github.ref_name)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-host:
+    name: Build Host Tarball (Linux x86_64, glibc 2.35+)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Configure & Build (Host-Only, WERROR, Portable glibc 2.35)
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-host -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DVX_CUDA=OFF \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-host -j
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
+        run: |
+          for bin in build-host/vx build-host/vx-serve build-host/vx-spec; do
+            test -x "$bin" || continue
+            echo "=== Dynamic deps of $bin ==="
+            ldd "$bin"
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package Host Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="cudaxceed-${SAFE_TAG}-linux-x86_64-host"
+          cmake --install build-host --prefix "${PWD}/dist/${PKG}"
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload Host Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-host
+          path: |
+            cudaxceed-*-linux-x86_64-host.tar.gz
+            cudaxceed-*-linux-x86_64-host.sha256
+
+  build-cuda:
+    name: Build Unified Multi-Arch CUDA 12.9 Tarball (sm_70..sm_120a, Linux x86_64, glibc 2.35+)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install build tools (Ubuntu 22.04 glibc 2.35 + GCC 13 + CMake 3.28+)
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates software-properties-common gpg-agent ninja-build python3 python3-pip binutils
+          add-apt-repository -y ppa:ubuntu-toolchain-r/test
+          apt-get update
+          apt-get install -y --no-install-recommends g++-13
+          pip3 install --no-cache-dir "cmake>=3.28,<4.0"
+
+      - name: Configure & Build (Unified Multi-Arch sm_70..sm_120a, WERROR, Portable glibc 2.35)
+        run: |
+          SHORT_SHA="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          cmake -S . -B build-cuda -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-13 \
+            -DCMAKE_CUDA_HOST_COMPILER=g++-13 \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DVX_CUDA=ON \
+            -DVX_CUDA_ARCH="70-real;75-real;80-real;86-real;89-real;90a-real;120a-real" \
+            -DVX_NVCC_THREADS=1 \
+            -DVX_WERROR=ON \
+            -DVX_GIT_SHA="${SHORT_SHA}"
+          cmake --build build-cuda -j 2
+          ctest --test-dir build-cuda --output-on-failure
+
+      - name: Verify GLIBC <= 2.35 & Static libstdc++ Portability
+        run: |
+          for bin in build-cuda/vx build-cuda/vx-serve build-cuda/vx-spec build-cuda/vx-prefill; do
+            test -x "$bin" || continue
+            echo "=== Dynamic deps of $bin ==="
+            ldd "$bin"
+            if ldd "$bin" | grep -q 'libstdc++\.so'; then
+              echo "ERROR: $bin dynamically links libstdc++.so" >&2
+              exit 1
+            fi
+            BAD_GLIBC="$(readelf --version-info -W "$bin" | grep -oE 'GLIBC_2\.(3[6-9]|[4-9][0-9])' | sort -u || true)"
+            if [ -n "$BAD_GLIBC" ]; then
+              echo "ERROR: $bin requires glibc > 2.35: $BAD_GLIBC" >&2
+              exit 1
+            fi
+          done
+
+      - name: Package Unified CUDA Tarball
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          SAFE_TAG="$(printf '%s' "${REL_TAG}" | tr -c 'A-Za-z0-9._-' '-')"
+          PKG="cudaxceed-${SAFE_TAG}-linux-x86_64-cuda12.9-allarch"
+          cmake --install build-cuda --prefix "${PWD}/dist/${PKG}"
+          tar -C "${PWD}/dist" -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.sha256"
+
+      - name: Upload Unified CUDA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-cuda
+          path: |
+            cudaxceed-*-linux-x86_64-cuda12.9-allarch.tar.gz
+            cudaxceed-*-linux-x86_64-cuda12.9-allarch.sha256
+
+  publish-release:
+    name: Publish GitHub Release Assets
+    needs: [build-host, build-cuda]
+    runs-on: ubuntu-24.04
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          REL_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${REL_TAG}" >/dev/null 2>&1; then
+            gh release upload "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt --clobber
+          else
+            gh release create "${REL_TAG}" release-assets/*.tar.gz release-assets/SHA256SUMS.txt \
+              --verify-tag --title "CUDAXceed ${REL_TAG}" --generate-notes
+          fi

@@ -28,6 +28,7 @@
 #include "core/error.h"
 #include "kern/kcommon.cuh"
 #include "multi/peer_lifetime.h"
+#include "plan/ledger.h"
 #include "plan/loss_identity.h"
 #include "serve/sha256.h"
 #include "platform/platform.h"
@@ -349,6 +350,41 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
   std::vector<double> auto_stage_ram_gb(static_cast<size_t>(n), -1.0);
   double sum_auto_exp_gb = 0.0, sum_auto_nonres_gb = 0.0, sum_auto_vram_gb = 0.0, explicit_ram_sum_gb = 0.0;
   std::vector<double> stage_nonres_gb(static_cast<size_t>(n), 0.0), stage_vram_gb(static_cast<size_t>(n), 0.0);
+  plan::StateConfig st_cfg{};
+  st_cfg.ctx = std::max(1, cfg_.base.max_context);
+  st_cfg.requests = std::max(1, cfg_.base.max_requests);
+  st_cfg.n_used = mb.hp.n_expert_used;
+  st_cfg.n_expert = mb.hp.n_expert;
+  {
+    const KvMode km = gpu::resolve_kv_mode(cfg_.base);
+    st_cfg.set_kv(km);
+  }
+  const plan::StateShape st_shape = plan::state_shape(mb);
+  const plan::StateBytes st_all = plan::state_bytes(st_shape, st_cfg);
+  const uint64_t kv_per_qsa =
+      st_shape.n_qsa > 0
+          ? (st_all.kv_per_request + st_all.ring_per_request) * static_cast<uint64_t>(st_cfg.requests) /
+                static_cast<uint64_t>(st_shape.n_qsa)
+          : 0;
+  const uint64_t gdn_per_layer =
+      st_shape.n_gdn > 0
+          ? (st_all.gdn_per_request + st_all.conv_per_request) * static_cast<uint64_t>(st_cfg.requests) /
+                static_cast<uint64_t>(st_shape.n_gdn)
+          : 0;
+  const uint64_t ple_hist_b = st_all.ple_per_request * static_cast<uint64_t>(st_cfg.requests);
+  double s3_vram_cap_gb = -1.0;
+  if (s3o.count("vram_gb")) {
+    const std::string& sv = s3o.at("vram_gb");
+    size_t pos = 0;
+    try {
+      const double v = std::stod(sv, &pos);
+      if (pos == sv.size() && std::isfinite(v) && v >= 0.0) s3_vram_cap_gb = v;
+    } catch (const std::exception&) {
+    }
+  }
+  const uint64_t margin_b =
+      static_cast<uint64_t>(std::max(0.0, cfg_.base.vram_margin_gb) * 1e9) + 450000000ull;
+
   uint64_t integrated_vram_b = 0;
   for (int k = 0; k < n; ++k) {
     stage_node[static_cast<size_t>(k)] = node_of_dev(cfg_.stages[k].device);
@@ -370,18 +406,29 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     uint64_t dense_b = (grp_k.layer_end == mb.hp.n_layer)
                            ? (is_tp_rank_k ? (head_dense_b + gw_k - 1) / gw_k : head_dense_b)
                            : 0;
+    uint64_t state_b = (cfg_.stages[k].layer_begin == 0) ? ple_hist_b : 0;
     for (int l = cfg_.stages[k].layer_begin; l < cfg_.stages[k].layer_end; ++l) {
       exp_b += layer_exp_b[static_cast<size_t>(l)];
       dense_b += layer_dense_b[static_cast<size_t>(l)];
+      if (static_cast<size_t>(l) < mb.kinds.size()) {
+        state_b += (mb.kinds[static_cast<size_t>(l)] == model::LayerKind::QSA) ? kv_per_qsa : gdn_per_layer;
+      }
     }
-    if (is_tp_rank_k) exp_b = (exp_b + gw_k - 1) / gw_k;
-    const uint64_t mtp_b = cfg_.stages[k].spec_stage ? cfg_.stages[k].spec_stage->ledger.total_device_bytes : 0;
-    const uint64_t fixed_b = dense_b + mtp_b + 750000000ull;
+    if (is_tp_rank_k) {
+      exp_b = (exp_b + gw_k - 1) / gw_k;
+      state_b = (state_b + gw_k - 1) / gw_k;
+    }
+    const uint64_t mtp_b = cfg_.stages[k].spec_stage
+                               ? cfg_.stages[k].spec_stage->ledger.total_device_bytes
+                               : ((k + 1 == n) ? (cfg_.base.loss_mtp_bytes + cfg_.base.loss_workspace_bytes) : 0);
+    const uint64_t fixed_b = dense_b + state_b + mtp_b + margin_b;
     uint64_t vram_cap_b = vram_b > fixed_b ? vram_b - fixed_b : 0;
     if (cfg_.stages[k].expert_vram_gb >= 0)
       vram_cap_b = std::min<uint64_t>(vram_cap_b, static_cast<uint64_t>(cfg_.stages[k].expert_vram_gb * 1e9));
     else if (cfg_.base.expert_vram_gb >= 0)
       vram_cap_b = std::min<uint64_t>(vram_cap_b, static_cast<uint64_t>(cfg_.base.expert_vram_gb * 1e9));
+    if (s3_vram_cap_gb >= 0.0)
+      vram_cap_b = std::min<uint64_t>(vram_cap_b, static_cast<uint64_t>(s3_vram_cap_gb * 1e9));
     vram_cap_b = std::min<uint64_t>(vram_cap_b, exp_b);
     const uint64_t nonres_b = exp_b - vram_cap_b;
     stage_needs_cpu[static_cast<size_t>(k)] = !is_tp_rank_k && (nonres_b > 0);
@@ -432,6 +479,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       }
     }
   }
+  std::map<int, int> dev_stage_counts;
+  for (const auto& st : cfg_.stages) ++dev_stage_counts[st.device];
   std::vector<gpu::Config> stage_configs;
   stage_configs.reserve(cfg_.stages.size());
   for (int k = 0; k < n; ++k) {
@@ -442,6 +491,7 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
     const bool in_terminal_group = (gi + 1 == groups_.size());
     gpu::Config sc = cfg_.base;
     sc.device = s.device;
+    sc.shared_device = sc.shared_device || (dev_stage_counts[s.device] >= 2);
     sc.layer_begin = s.layer_begin;
     sc.layer_end = s.layer_end;
     if (is_tp_rank) {
@@ -450,9 +500,10 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
       if (std::find(sc.tracks_off.begin(), sc.tracks_off.end(), "s3") == sc.tracks_off.end())
         sc.tracks_off.push_back("s3");
     } else if (hybrid_mode) {
-      // Hybrid PP prefix stages use zero deferred S4 reservation so 100% decode expert residency is preserved;
-      // S4 prefill workspace is lazily sized within live free VRAM at the first S4 prefill (same as TP+EP).
-      if (sc.prefill_workspace_bytes < 0) sc.prefill_workspace_bytes = 0;
+      // Hybrid PP prefix stages use zero deferred S4 reservation when 100% ALL-VRAM (0 misses);
+      // if a prefix stage intentionally offloads excess experts to RAM (stage_needs_cpu[k]), preserve S4
+      // reservation and enable ws_lend below so S3 lends it during decode and reclaims cleanly for S4 prefill.
+      if (!stage_needs_cpu[static_cast<size_t>(k)] && sc.prefill_workspace_bytes < 0) sc.prefill_workspace_bytes = 0;
     }
     // Selection happens before Engine sizes its expert cache. S2 owns allocation and S1's on_load performs
     // the actual pool/stream/header/hyper binding; attaching to an already constructed Decode engine is too late.
@@ -524,12 +575,19 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               }
             }
         }
+        bool tp_nvlink = false;
+        if (!tp_host) {
+          std::vector<int> grp_devs;
+          grp_devs.reserve(grp.stage_end - grp.stage_begin);
+          for (size_t a = grp.stage_begin; a < grp.stage_end; ++a) grp_devs.push_back(cfg_.stages[a].device);
+          tp_nvlink = probe::all_pairs_nvlink(grp_devs);
+        }
         const bool pp_in = (gi > 0);
         const bool pp_out = (gi + 1 < groups_.size());
-        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}",
+        sc.track_opts["s7"] = std::format("mode=tp_ep;stage={};stages={}{}{}{}{}",
                                           static_cast<size_t>(k) - grp.stage_begin, grp.world(),
                                           pp_in ? ";pp_in=1" : "", pp_out ? ";pp_out=1" : "",
-                                          tp_host ? ";host=1" : "");
+                                          tp_host ? ";host=1" : "", tp_nvlink ? ";nvlink=1" : "");
       }
     } else {
       auto so = s3o;
@@ -971,6 +1029,12 @@ int MultiEngine::open_request() {
 }
 void MultiEngine::close_request(int req) {
   for (auto& e : st_) e->close_request(req);
+}
+void MultiEngine::set_slot_lang_guard(int req, bool on) {
+  for (auto& e : st_) e->set_slot_lang_guard(req, on);
+}
+void MultiEngine::set_slot_lang_guard_code(int req, int32_t code) {
+  for (auto& e : st_) e->set_slot_lang_guard_code(req, code);
 }
 int MultiEngine::position(int req) const { return st_.back()->position(req); }
 void MultiEngine::group_run(size_t g, const std::function<void(size_t)>& fn) const {

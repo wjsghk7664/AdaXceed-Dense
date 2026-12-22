@@ -1,0 +1,16 @@
+.git/
+build/
+build-*/
+dist/
+models/
+*.gguf
+*.fitq
+*.vxd
+*.safetensors
+*.zip
+*.tar.gz
+*.log
+__pycache__/
+*.pyc
+.vs/
+.vscode/

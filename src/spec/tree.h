@@ -101,6 +101,7 @@ struct TreePolicy {
   double expand_min_path_q = 0.0;  // pre-draw rule (2a): expand a node only if its cumulative q reaches this
   std::shared_ptr<const DepthRule> depth_rule;  // cost-aware depth (deterministic chains; null = off)
   bool prose_now = false;                       // this window's prose flag for depth_rule (the caller's ProseState)
+  bool allow_cross_req_suffix = true;           // privacy gate: false on --no-reuse requests (SharedSuffixPool isolation)
   float relax_r = 0.f;                          // relaxation parameter for closed-loop acceptance gain
   double row_scale = 1.0;                       // MTP-2: regime-aware marginal row cost scale for DepthRule
   int32_t burst_max_nodes = 0;                  // E-1: adaptive R=4 -> R=8 burst cap for deterministic chains when path_q >= burst_path_q
@@ -224,9 +225,11 @@ AcceptResult verify_tree(const DraftTree& t, const TargetFn& target, Decider& de
 // drafted child equal to the row's argmax is accepted, else the first drafted child (node order) that is in the row's
 // top 20 with exp(z'(t) - z'max) >= R; with no such child the argmax is the final token. zrow(v) = node v's row logits
 // after the request's mask and penalties (T = 1). AcceptResult::rejections counts the relaxed acceptances (drafts that
-// were not the argmax) here.
+// were not the argmax) here. If `is_protected` is provided, tokens for which it returns true are never accepted via
+// relaxed matching over a different argmax AND never overridden when they are the true argmax.
 AcceptResult verify_relaxed(const DraftTree& t, const std::function<std::vector<float>(int32_t node)>& zrow, double R,
-                            std::optional<bool> mtp3_runner_up_override = std::nullopt);
+                            std::optional<bool> mtp3_runner_up_override = std::nullopt,
+                            const std::function<bool(int32_t)>& is_protected = {});
 
 // q-only pruning (rule 2b): keep tokens with q(t) >= ratio * max q, renormalised.
 Dist prune_min_p(const Dist& q, float ratio);

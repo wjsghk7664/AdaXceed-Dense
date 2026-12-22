@@ -203,7 +203,9 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
   const uint64_t clamped_len = std::min(length, size_ - offset);
   const uint64_t end_raw = offset + clamped_len;
   const uint64_t b = offset & ~(kPage - 1);
-  const uint64_t e = (end_raw > size_ - (kPage - 1)) ? size_ : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
+  const uint64_t e = (size_ <= kPage - 1 || end_raw > size_ - (kPage - 1))
+                         ? size_
+                         : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
     {
       std::lock_guard<std::mutex> lk(keep_mu_);
@@ -661,6 +663,14 @@ fs::path cache_dir() {
     else fail("cannot create private cache directory under {}", base.string());
   }
   return fallback_dir;
+}
+
+fs::path executable_dir() {
+  char buf[4096];
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) return {};
+  buf[n] = '\0';
+  return utf8_path(std::string_view(buf, static_cast<size_t>(n))).parent_path();
 }
 
 }  // namespace vx::platform

@@ -31,7 +31,7 @@ namespace vx::multi {
 struct CardIn {
   int device = 0;
   std::string label;
-  uint64_t vram = 0;            // total bytes
+  uint64_t vram = 0;            // usable budget bytes
   double link_gbs = 6.4;        // solo host -> card H2D bandwidth (GB/s)
   double speed = 1.0;           // dense speed relative to a V100-SXM2 at 1530 MHz (SM clock / HBM ratio)
   int numa_node = -1;
@@ -44,6 +44,7 @@ struct CardIn {
   double p2p_bw_gbs = 0.0;      // measured bidirectional P2P bandwidth to peer(s) (GB/s)
   bool integrated = false;      // true if unified/integrated host-device memory (cudaDeviceProp::integrated)
   int socket_id = -1;           // CPU socket/package id >= 0 when known (prevents local host leakage in what-if/sim)
+  uint64_t phys_vram = 0;       // physical device VRAM bytes (0 = fall back to vram; governs draft 128K vocab eligibility)
 };
 
 struct LayerIn {
@@ -53,6 +54,7 @@ struct LayerIn {
   bool qsa = false;
   uint64_t tree_scratch = 0;   // extra S2 scratch for this layer; supplied by its actual allocation plan
   uint64_t dense_sharded = 0;  // portion of `dense` sharded across TP ranks (GDN, QSA, HC, shared expert)
+  uint64_t hc_q8_save = 0;     // exact bytes saved if BF16 HC down/up tensors re-quantize to Q8_0 (0 if already quantized)
 };
 
 struct SpecStageBytes { uint64_t tree = 0, mtp = 0; };
@@ -71,6 +73,8 @@ struct PlanIn {
   std::vector<CardIn> cards;
   std::vector<LayerIn> layers;
   uint64_t head_bytes = 0;            // output HC + head (last stage, or sharded across all ranks in True TP)
+  uint64_t head_hc_q8_save = 0;       // exact bytes saved if BF16 output HC down/up re-quantizes to Q8_0
+  bool has_hc_q8_info = false;        // true when populated from actual GGUF tensor types via plan_input()
   int k_heads = 0, v_heads = 0, q_heads = 0, kv_heads = 0, hc_count = 0, vocab = 0;
   int vd = 0, hd = 0;
   uint64_t ple_bytes = 0;             // PLE projections (the stage with the PLE layer)
@@ -112,6 +116,26 @@ struct PlanIn {
   std::vector<probe::PairTopologyInfo> topo_pairs;
   int rows = 1;
   ParallelMode parallel_mode = ParallelMode::Auto;
+  bool prefer_tp_for_dflash2 = false;  // true when standalone DFlash2 / DMTP is active (requires single-card or TP+EP; PP cannot attach)
+  uint64_t dflash2_bytes = 0;          // estimated DFlash2 weights + KV + workspace VRAM on draft rank (0 = compute default when prefer_tp_for_dflash2)
+  uint64_t dflash2_bytes_128k = 0;        // cached primary DFlash2 VRAM when draft device VRAM > 13.5 GB (cc >= 7, VRAM emb)
+  uint64_t dflash2_bytes_128k_low = 0;    // cached primary DFlash2 VRAM when draft device VRAM in [10 GiB, 13.5 GB] (cc >= 7, host emb)
+  uint64_t dflash2_bytes_64k = 0;         // cached primary DFlash2 VRAM when draft device VRAM < 10 GiB (cc >= 7, host emb + auto Q4)
+  uint64_t dflash2_bytes_128k_noq4 = 0;   // cached primary DFlash2 VRAM on cc < 7 (Pascal, Q4 disabled) for > 13.5 GB
+  uint64_t dflash2_bytes_128k_low_noq4 = 0;  // cached primary DFlash2 VRAM on cc < 7 (Pascal) for [10 GiB, 13.5 GB]
+  uint64_t dflash2_bytes_64k_noq4 = 0;    // cached primary DFlash2 VRAM on cc < 7 (Pascal, Q4 disabled) for < 10 GiB
+  uint64_t dflash2_dev1_phys_vram = 0;    // effective VRAM of explicit dflash2_device when not present in cards
+  int dflash2_dev1_cc_major = 0;          // compute capability major of explicit dflash2_device when not in cards
+  int dflash2_device = -1;
+  std::vector<int> dflash2_devices;       // optional comma-separated VX_DFLASH2_DEVICE pool                // explicit VX_DFLASH2_DEVICE index, or -1 for target_device (terminal rank)
+  uint64_t dflash2_bytes2 = 0;            // estimated 2nd DFlash2 engine VRAM on dflash2_device2 (0 = inactive)
+  uint64_t dflash2_bytes2_128k = 0;       // cached secondary engine2 VRAM matching primary prefer_128k=true (cc >= 7)
+  uint64_t dflash2_bytes2_64k = 0;        // cached secondary engine2 VRAM matching primary prefer_128k=false (cc >= 7)
+  uint64_t dflash2_bytes2_128k_noq4 = 0;  // cached secondary engine2 VRAM on cc < 7 (Pascal, Q4 disabled) for >= 10 GiB
+  uint64_t dflash2_bytes2_64k_noq4 = 0;   // cached secondary engine2 VRAM on cc < 7 (Pascal, Q4 disabled) for < 10 GiB
+  uint64_t dflash2_dev2_phys_vram = 0;    // effective VRAM of explicit dflash2_device2
+  int dflash2_dev2_cc_major = 0;          // compute capability major of explicit dflash2_device2 when not in cards
+  int dflash2_device2 = -1;               // explicit VX_DFLASH2_DEVICE2 index when active, else -1
 };
 
 struct StagePlan {

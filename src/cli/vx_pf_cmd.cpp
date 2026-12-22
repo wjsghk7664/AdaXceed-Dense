@@ -26,14 +26,19 @@
 #include <vector>
 
 #include "core/error.h"
+#include "gemma4/gemma4_engine.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "kern/registry.h"
+#include "mistral5/mistral5_engine.h"
 #include "model/qwen4exp.h"
+#include "multi/multi_engine.h"
+#include "multi/split_plan.h"
 #include "platform/platform.h"
 #include "prefill/prefill.h"
 #include "prefill/host_plan.h"
 #include "probe/probe.h"
+#include "serve/selection_opts.h"
 
 namespace vx {
 namespace {
@@ -249,14 +254,16 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   if (c.vram_margin_gb < 0.0 || c.vram_margin_gb > 1e6)
     fail("--vram-margin-gb {}: expected in [0, 1000000]", c.vram_margin_gb);
   c.popularity = get(o, "popularity");
+  c.load_threads_explicit = has(o, "load-threads");
   c.load_threads = parse_strict_int(get(o, "load-threads", "16"), "--load-threads");
   if (c.load_threads < 1) fail("--load-threads {}: expected >= 1", c.load_threads);
   if (has(o, "load-cpus")) c.load_cpus = int_list(get(o, "load-cpus"), "--load-cpus");
-  const std::string m = get(o, "mode", "default");
-  if (m == "exact") c.sel.mode = kern::Mode::Exact;
-  else if (m == "reproducible") c.sel.mode = kern::Mode::Reproducible;
-  else if (m == "default") c.sel.mode = kern::Mode::Default;
-  else fail("--mode {}: exact, reproducible or default", m);
+  const std::string m = kern::resolve_mode_string(
+      has(o, "mode") ? std::optional<std::string>(get(o, "mode")) : std::nullopt, "default");
+  const kern::ModePreset mp = kern::parse_mode_preset(m, "--mode");
+  c.sel.mode = mp.mode;
+  c.sel.fast_preset = mp.fast_preset;
+  c.sel.lossless_preset = mp.lossless_alias;
   c.sel.verify = has(o, "verify") && get(o, "verify", "1") != "0";
   const std::string dis = get(o, "disable", "");
   kern::validate_selection_csv(get(o, "opt-in"), has(o, "opt-in"), dis, has(o, "disable"));
@@ -283,6 +290,8 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
       c.track_opts[t.substr(0, colon)] = t.substr(colon + 1);
     }
   if (s3_repro_requested(c)) c.sel.require_batch_invariance = true;
+  serve::apply_cli_selection_overrides(o, c.sel);
+  kern::apply_mode_preset(c.sel, mp);
   kern::validate_selection_options(c.sel);
   kern::validate_lossy_env_gates(c.sel, true);
   probe::Result pr;
@@ -306,7 +315,7 @@ gpu::Config engine_config(const Opt& o, size_t longest, size_t n_prompts) {
   return c;
 }
 
-gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
+gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel, const kern::CardKey& card) {
   gpu::PfConfig p;
   p.chunk = parse_strict_int(get(o, "chunk", "16384"), "--chunk");
   if (p.chunk < 1) fail("--chunk {}: expected >= 1", p.chunk);
@@ -317,9 +326,10 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   const bool env_pf_hi = (std::getenv("VX_PF_HI") && std::atoi(std::getenv("VX_PF_HI")) != 0);
   const bool opt_pf_hi = (sel.mode == kern::Mode::Default && !sel.require_batch_invariance &&
                           !sel.has_disable("pf_hi") && (sel.has_opt_in("pf_hi") || env_pf_hi));
-  p.hilo = !has(o, "single") && !opt_pf_hi;
+  const bool auto_pf_hi = gpu::pf_host::pf_hi_auto_default(card.cc_major, card.cc_minor, sel);
+  p.hilo = !has(o, "single") && !opt_pf_hi && !auto_pf_hi;
   p.timing = has(o, "timing");
-  p.logit_rows = parse_strict_int(get(o, "logit-rows", "64"), "--logit-rows");
+  p.logit_rows = parse_strict_int(get(o, "logit-rows", "8"), "--logit-rows");
   if (p.logit_rows < 1) fail("--logit-rows {}: expected >= 1", p.logit_rows);
   p.sel_rows = parse_strict_int(get(o, "sel-rows", "256"), "--sel-rows");
   if (p.sel_rows < 1) fail("--sel-rows {}: expected >= 1", p.sel_rows);
@@ -331,6 +341,10 @@ gpu::PfConfig pf_config(const Opt& o, const kern::Selection& sel) {
   const std::string at = get(o, "attn", "tc");
   if (at != "tc" && at != "simt") fail("--attn {}: tc or simt", at);
   p.attn_tc = at == "tc";
+  p.far_topk = sel.pf_far_topk;
+  p.far_near = sel.pf_far_near;
+  p.last_dead = sel.pf_lastdead;
+  p.route_tau = sel.route_tau;
   return p;
 }
 
@@ -368,12 +382,20 @@ void print_times(const char* what, size_t n, const gpu::PfTimes& t) {
 int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty()) fail("usage: vx-prefill pf-kcheck <model.gguf> [--rows N] [--timing]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_kcheck(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_kcheck(mf, mb, o);
   gpu::Config c = engine_config(o, 256, 1);
-  gpu::PfConfig pc = pf_config(o, c.sel);
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   pc.chunk = std::min(pc.chunk, 4096);
   pc.sub = std::min(pc.sub, 512);
-  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests));
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  reserve_prefill(c, pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                        false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap));
   gpu::Engine eng(mf, mb, c);
   gpu::Prefiller pf(eng, pc);
   std::printf("%s\n", pf.report().c_str());
@@ -397,7 +419,9 @@ int cmd_pf_kcheck(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill prefill <model.gguf> --prompts FILE[,FILE..] [options] (see src/cli/vx_pf_cmd.cpp)");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) return mistral5::run_cli_prefill(mf, mb, o);
+  if (mb.hp.is_gemma4()) return gemma4::run_cli_prefill(mf, mb, o);
   struct P {
     std::string name;
     std::vector<int32_t> ids;
@@ -412,7 +436,7 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   }
   if (ps.empty()) fail("prefill: no prompt files specified");
   gpu::Config c = engine_config(o, longest, ps.size());
-  gpu::PfConfig pc = pf_config(o, c.sel);
+  gpu::PfConfig pc = pf_config(o, c.sel, c.card);
   if (!has(o, "bufs")) {
     double layer_max = 0.0;
     for (auto b : mb.bytes.routed_expert_per_layer) layer_max = std::max(layer_max, static_cast<double>(b));
@@ -426,8 +450,86 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
   // --auto-size: the workspace budget is fixed before the load (--workspace-gb, else the bound of --chunk / --sub), so
   // the expert cache and with it the stream per pass are known after it; then (chunk, sub-chunk) inside the budget
   const bool auto_size = has(o, "auto-size");
-  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9 : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
-  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests);
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  const double budget = pc.workspace_gb >= 0 ? pc.workspace_gb * 1e9
+                                             : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                                                  false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
+  const double ws = auto_size ? budget : pf_workspace_bytes(mb, pc, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                                            false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
+  if (has(o, "stages")) {
+    // Multi-GPU TP+EP, Hybrid (PP + TP+EP), or Pipeline S4 prefill via MultiEngine.
+    // Leave prefill_workspace_bytes unset (-1) unless --workspace-gb is explicitly given so split_plan
+    // keeps all-VRAM expert placement (0 misses) instead of withholding a full single-GPU streaming buffer per card.
+    if (pc.workspace_gb >= 0) reserve_prefill(c, pc.workspace_gb * 1e9);
+    if (!pc.hilo && !c.sel.has_disable("pf_hi") && !c.sel.has_opt_in("pf_hi")) {
+      c.sel.opt_in.push_back("pf_hi");
+    }
+    c.prefill_allowed = true;
+    const multi::PipelineConfig pcfg = multi::pipeline_from_options(o, c, mf, mb, nullptr);
+    if (pcfg.stages.size() == 1) {
+      c.device = pcfg.stages[0].device;
+    } else if (pcfg.stages.size() >= 2) {
+      for (const char* ignored_flag : {"chunk", "sub", "bufs", "attn", "auto-size", "check", "debug-layers"}) {
+        if (has(o, ignored_flag)) {
+          std::fprintf(stderr, "vx-prefill: note: --%s is single-GPU only and ignored with multi-GPU --stages\n",
+                       ignored_flag);
+        }
+      }
+      const double tl_m = now();
+      multi::MultiEngine me(mf, mb, pcfg);
+      const char* link_str = (me.is_tp_ep() || me.is_hybrid())
+                                 ? (me.tp_ep_host_link() ? "host" : "p2p")
+                                 : me.config().link.c_str();
+      std::printf("load %.1f s (multi-GPU %zu stages, mode=%s, link=%s)\n%s",
+                  now() - tl_m, me.n_stages(), multi::parallel_mode_name(me.config().mode),
+                  link_str, me.load_report().c_str());
+      std::fflush(stdout);
+      std::vector<gpu::Engine*> st_ptrs;
+      st_ptrs.reserve(me.n_stages());
+      for (size_t k = 0; k < me.n_stages(); ++k) st_ptrs.push_back(&me.stage(k));
+      std::vector<gpu::PfHybridGroup> hgroups;
+      if (me.is_hybrid()) {
+        hgroups.reserve(me.groups().size());
+        for (size_t g = 0; g < me.groups().size(); ++g) {
+          const auto& sg = me.group(g);
+          hgroups.push_back({sg.stage_begin, sg.stage_end, me.group_tp_ep_host_link(g)});
+        }
+      }
+      const int rep = has(o, "bench") ? parse_strict_int(get(o, "bench", "2"), "--bench") : 1;
+      if (rep < 1) fail("--bench {}: expected >= 1", rep);
+      for (size_t i = 0; i < ps.size(); ++i) {
+        for (int k = 0; k < rep; ++k) {
+          const int rq = me.open_request();
+          if (rq < 0) fail("prefill multi-GPU: no free request slot");
+          gpu::PfRequest r;
+          r.req = rq;
+          r.tokens = ps[i].ids;
+          int32_t next_tok = -1;
+          gpu::PfTimes t{};
+          if (me.is_tp_ep()) {
+            t = gpu::pf_run_tpep_stages(st_ptrs, {r}, me.tp_ep_host_link(), &next_tok);
+          } else if (me.is_hybrid()) {
+            t = gpu::pf_run_hybrid_stages(st_ptrs, hgroups, {r}, &next_tok);
+          } else {
+            t = gpu::pf_run_pp_stages(st_ptrs, {r}, &next_tok);
+          }
+          me.close_request(rq);
+          print_times(std::format("bench {} #{}", ps[i].name, k).c_str(), ps[i].ids.size(), t);
+          std::printf("  next token %d (%s %zu stages, %s)\n", next_tok,
+                      multi::parallel_mode_name(me.config().mode), me.n_stages(), link_str);
+          std::fflush(stdout);
+        }
+      }
+      me.close();
+      std::printf("prefill: 0 failure(s)\n");
+      std::fflush(stdout);
+      return 0;
+    }
+  }
   reserve_prefill(c, ws);
   std::printf("prefill workspace bound %.2f GB left free next to the %.2f GB margin\n", ws / 1e9, c.vram_margin_gb);
   const double tl = now();
@@ -444,7 +546,8 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
       gpu::PfConfig q = pc;
       q.chunk = ch;
       q.sub = sb;
-      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes);
+      return pf_workspace_bytes(mb, q, c.max_context, c.max_requests, st.layer_max_bytes, c.card.cc_major, c.card.cc_minor,
+                                false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap);
     });
     std::printf("auto size: budget %.2f GB (free %.2f GB), stream %.2f s/pass over %d layers (max layer %.3f GB), t(4096) %.0f us/row -> chunk %d, "
                 "sub-chunk %d, %.0f us/row\n",
@@ -954,7 +1057,9 @@ int cmd_prefill(const std::vector<std::string>& pos, const Opt& o) {
 int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty() || !has(o, "prompts")) fail("usage: vx-prefill pf-oomtest <model.gguf> --prompts FILE[,FILE..] [--hold-free-gb G] [--release-after-fail] ...");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
-  const auto mb = model::bind_qwen4exp(mf);
+  const auto mb = model::bind_model(mf);
+  if (mb.hp.is_mistral5()) fail("pf-oomtest is for qwen4exp; for mistral5 use `vx-prefill prefill`");
+  if (mb.hp.is_gemma4()) fail("pf-oomtest is for qwen4exp; for gemma4 use `vx-prefill prefill`");
   std::vector<std::string> names;
   std::vector<std::vector<int32_t>> ids;
   size_t longest = 0;
@@ -965,7 +1070,13 @@ int cmd_pf_oomtest(const std::vector<std::string>& pos, const Opt& o) {
     longest = std::max(longest, ids.back().size());
   }
   gpu::Config c = engine_config(o, longest, ids.size());
-  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests));  // the engine's default reservation
+  const bool d2_tap = [] {
+    const auto m = platform::env_utf8("VX_DFLASH2_MODEL");
+    const auto t = platform::env_utf8("VX_DFLASH2_TAP_DIR");
+    return (m && !m->empty()) && !(t && !t->empty());
+  }();
+  reserve_prefill(c, pf_workspace_bytes(mb, gpu::PfConfig{}, c.max_context, c.max_requests, -1, c.card.cc_major, c.card.cc_minor,
+                                        false, gpu::pf_host::kPfCompiledCudaArchs, d2_tap));  // the engine's default reservation
   gpu::Engine eng(mf, mb, c);
   std::printf("load done\n%s", eng.load_report().c_str());
   gpu::PfVramHold hold;
