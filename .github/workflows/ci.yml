@@ -38,12 +38,13 @@ jobs:
       - name: Build
         run: cmake --build build-host -j
 
-      - name: Check version and Architecture × Model support matrix
+      - name: Check version, Architecture × Model matrix & heterogeneous dry-run plan
         run: |
           ./build-host/vx --version
           ./build-host/vx arch-matrix
+          ./build-host/vx dense plan --preset llama3-70b --card rtx5090-32g,rtx3090-24g --ctx 8192 --drafter-mib 0
 
-      - name: Run CTest suite (17/17)
+      - name: Run CTest suite (19/19)
         run: ctest --test-dir build-host --output-on-failure
 
       - name: Run deterministic policy simulator (vx sim)

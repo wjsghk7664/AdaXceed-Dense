@@ -1116,16 +1116,14 @@ int cmd_run(const std::vector<std::string>& pos, const Opt& o) {
 
 int cmd_split(const std::vector<std::string>& pos, const Opt& o) {
   if (pos.empty())
-    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8]");
+    fail("usage: vx split <model.gguf> [--stages auto|0,1,..] [--split auto|B1,B2,..] [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share 70:30] [--kv f16|k32|f32|i8]");
   const auto mf = gguf::ModelFiles::open(platform::utf8_path(pos[0]));
   const auto mb = model::bind_model(mf);
   Opt eff = o;
   if (!has(eff, "stages")) eff["stages"] = has(eff, "cards") ? get(eff, "cards") : "auto";
   const gpu::Config c = run_config(eff, 4, 4096);
   const multi::PipelineConfig pc = multi::pipeline_from_options(eff, c, mf, mb);
-  const char* mode_s = pc.mode == multi::ParallelMode::TpEp ? "tp_ep"
-                     : pc.mode == multi::ParallelMode::Hybrid ? "hybrid"
-                     : "pp";
+  const char* mode_s = multi::parallel_mode_name(pc.mode);
   std::printf("split: mode=%s link=%s stages=%zu\n", mode_s, pc.link.c_str(), pc.stages.size());
   for (size_t k = 0; k < pc.stages.size(); ++k) {
     const auto& s = pc.stages[k];

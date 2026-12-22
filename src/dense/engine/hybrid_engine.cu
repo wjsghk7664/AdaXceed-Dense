@@ -17,13 +17,16 @@
 #include <immintrin.h>
 #endif
 
+#include "arch/rank_route.h"
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
 #include "kern/gpu_fitq_sm86.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
+#include "multi/peer_link_policy.h"
 #include "quant/nvfp4.h"
 #include "platform/platform.h"
 #include "quant/dequant.h"
@@ -1615,15 +1618,15 @@ struct GgufEngineImpl {
     AXD_CU_CK(cudaMalloc(&d_slots_swa, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_slots_glob, mb * sizeof(int32_t)));
     AXD_CU_CK(cudaMalloc(&d_tree_mask, static_cast<size_t>(max_decode_m) * sizeof(uint32_t)));
-    if (max_slots > 1) {
-      AXD_CU_CK(cudaMalloc(&d_batch_seqs_swa, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_CU_CK(cudaMalloc(&d_batch_seqs_glob, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_CU_CK(cudaMalloc(&d_tok_seq_id, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
-      AXD_CU_CK(cudaMalloc(&d_batch_commit_src_swa, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
-      AXD_CU_CK(cudaMalloc(&d_batch_commit_dst_swa, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
-      AXD_CU_CK(cudaMalloc(&d_batch_commit_src_glob, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
-      AXD_CU_CK(cudaMalloc(&d_batch_commit_dst_glob, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
-    }
+    // Always allocate lightweight batch-descriptor buffers (~12 KB) so PipelineEngineBackend::decode_one /
+    // evaluate_tree and single-slot evaluate_batch work safely even when max_slots == 1.
+    AXD_CU_CK(cudaMalloc(&d_batch_seqs_swa, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_CU_CK(cudaMalloc(&d_batch_seqs_glob, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_CU_CK(cudaMalloc(&d_tok_seq_id, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
+    AXD_CU_CK(cudaMalloc(&d_batch_commit_src_swa, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
+    AXD_CU_CK(cudaMalloc(&d_batch_commit_dst_swa, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
+    AXD_CU_CK(cudaMalloc(&d_batch_commit_src_glob, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
+    AXD_CU_CK(cudaMalloc(&d_batch_commit_dst_glob, static_cast<size_t>(kMaxBatchTokens) * sizeof(int32_t)));
 
     use_wmma_fp16 = (!cfg.exact_fp32_fitq) && cfg.allow_imma &&
                     (cfg.force_wmma_fp16 || kern::gpu::device_prefers_wmma_fp16());
@@ -4923,7 +4926,7 @@ class GgufEngineBackend final : public EngineBackend {
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
     if (commits.empty()) return;
-    if (impl_->max_slots == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
+    if (impl_->max_slots == 1 && commits.size() == 1 && commits[0].slot_id == 0 && impl_->last_batch_recs.empty()) {
       commit_tree_path(commits[0].accepted_nodes);
       return;
     }
@@ -5025,6 +5028,7 @@ class GgufEngineBackend final : public EngineBackend {
             impl_->d_batch_commit_src_glob, impl_->d_batch_commit_dst_glob, n_glob);
       }
     }
+    impl_->last_batch_recs.clear();
     impl_->stats.decode_tokens += total_accepted;
   }
 
@@ -5114,8 +5118,38 @@ class PipelineEngineBackend final : public EngineBackend {
                         const plan::SplitPlan& full_plan)
       : stages_(std::move(stages)), full_plan_(full_plan) {
     if (stages_.empty()) vx::fail("PipelineEngineBackend: empty stages");
-    hidden_bounce_.resize(static_cast<size_t>(kPrefillChunkSize) *
-                          static_cast<size_t>(stages_.front()->spec().n_embd));
+    ensure_pinned_bounce(static_cast<size_t>(kPrefillChunkSize) *
+                         static_cast<size_t>(stages_.front()->spec().n_embd));
+    std::string link_summary;
+    for (size_t i = 0; i + 1 < stages_.size(); ++i) {
+      const auto lk = vx::multi::probe_live_pair_link(stages_[i]->device(), stages_[i + 1]->device(), false);
+      if (!link_summary.empty()) link_summary += ", ";
+      link_summary += "s" + std::to_string(i) + "->s" + std::to_string(i + 1) + ":" +
+                      vx::multi::peer_link_kind_name(lk.kind);
+    }
+    if (link_summary.empty()) link_summary = "PinnedHostBounce(single-stage)";
+    if (!full_plan_.route_summary.ranks.empty()) {
+      const std::string rep = full_plan_.route_summary.format_report("Dense Pipeline", link_summary.c_str());
+      std::fwrite(rep.data(), 1, rep.size(), stderr);
+    } else {
+      std::vector<vx::arch::RankRoute> routes;
+      routes.reserve(stages_.size());
+      for (size_t i = 0; i < stages_.size(); ++i) {
+        const int dev = stages_[i]->device();
+        const auto info = vx::gpu::query_device_exec_info(dev);
+        routes.push_back(vx::arch::resolve_rank_route(
+            vx::arch::ModelFamily::Dense, static_cast<int>(i), dev,
+            info.cc_major, info.cc_minor, info.sm_count, info.max_optin_smem));
+      }
+      const auto cs = vx::arch::summarize_cluster_routes(std::move(routes), /*deterministic_fp32=*/true);
+      const std::string rep = cs.format_report("Dense Pipeline", link_summary.c_str());
+      std::fwrite(rep.data(), 1, rep.size(), stderr);
+    }
+  }
+
+  ~PipelineEngineBackend() override {
+    if (h_bounce_a_) { (void)cudaFreeHost(h_bounce_a_); h_bounce_a_ = nullptr; }
+    if (h_bounce_b_) { (void)cudaFreeHost(h_bounce_b_); h_bounce_b_ = nullptr; }
   }
 
   void reset_kv() override { for (auto& s : stages_) s->reset_kv(); }
@@ -5167,20 +5201,18 @@ class PipelineEngineBackend final : public EngineBackend {
     if (uses_paged_kv()) (void)prepare_slot_prefix(0, tokens, false);
     const int d = spec().n_embd;
     std::vector<double> acc(static_cast<size_t>(d), 0.0);
-    std::vector<float> buf_a, buf_b;
     for (size_t off = 0; off < tokens.size(); off += static_cast<size_t>(kPrefillChunkSize)) {
       const size_t chunk = std::min<size_t>(static_cast<size_t>(kPrefillChunkSize), tokens.size() - off);
       const bool is_last = (off + chunk == tokens.size());
-      buf_a.resize(chunk * static_cast<size_t>(d));
-      buf_b.resize(chunk * static_cast<size_t>(d));
+      ensure_pinned_bounce(chunk * static_cast<size_t>(d));
       for (size_t i = 0; i < stages_.size(); ++i) {
         const bool is_first = (i == 0);
         const bool is_final = (i + 1 == stages_.size());
-        const float* in_p = is_first ? nullptr : ((i & 1u) ? buf_a.data() : buf_b.data());
-        float* out_p = (i & 1u) ? buf_b.data() : buf_a.data();
+        const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
+        float* out_p = (i & 1u) ? bounce_b_ptr() : bounce_a_ptr();
         stages_[i]->pipeline_extract_hidden(tokens.subspan(off, chunk), in_p, out_p, is_final);
       }
-      const float* final_h = ((stages_.size() - 1) & 1u) ? buf_b.data() : buf_a.data();
+      const float* final_h = ((stages_.size() - 1) & 1u) ? bounce_b_ptr() : bounce_a_ptr();
       if (mean_pool) {
         for (size_t m = 0; m < chunk; ++m) {
           for (int k = 0; k < d; ++k) acc[static_cast<size_t>(k)] += final_h[m * static_cast<size_t>(d) + k];
@@ -5212,7 +5244,6 @@ class PipelineEngineBackend final : public EngineBackend {
     const auto t0 = std::chrono::steady_clock::now();
     int32_t next_tok = 0;
     const int d = spec().n_embd;
-    std::vector<float> buf_a, buf_b;
     std::vector<MultimodalEmbedSpan> chunk_mm;
     for (size_t off = 0; off < prompt_tokens.size(); off += static_cast<size_t>(kPrefillChunkSize)) {
       const size_t chunk = std::min<size_t>(static_cast<size_t>(kPrefillChunkSize), prompt_tokens.size() - off);
@@ -5229,13 +5260,12 @@ class PipelineEngineBackend final : public EngineBackend {
               d, static_cast<size_t>(s_hi - s_lo) * static_cast<size_t>(d)});
         }
       }
-      buf_a.resize(chunk * static_cast<size_t>(d));
-      buf_b.resize(chunk * static_cast<size_t>(d));
+      ensure_pinned_bounce(chunk * static_cast<size_t>(d));
       for (size_t i = 0; i < stages_.size(); ++i) {
         const bool is_first = (i == 0);
         const bool is_final = (i + 1 == stages_.size());
-        const float* in_p = is_first ? nullptr : ((i & 1u) ? buf_a.data() : buf_b.data());
-        float* out_p = is_final ? nullptr : ((i & 1u) ? buf_b.data() : buf_a.data());
+        const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
+        float* out_p = is_final ? nullptr : ((i & 1u) ? bounce_b_ptr() : bounce_a_ptr());
         stages_[i]->pipeline_prefill_chunk(slot_id, prompt_tokens.subspan(off, chunk), chunk_mm,
                                            in_p, out_p, is_last, is_last,
                                            is_final ? last_logits_out : nullptr,
@@ -5290,13 +5320,12 @@ class PipelineEngineBackend final : public EngineBackend {
     size_t total_m = 0;
     for (const auto& w : windows) total_m += w.tokens.size();
     const size_t elems = total_m * static_cast<size_t>(spec().n_embd);
-    if (hidden_bounce_.size() < elems) hidden_bounce_.resize(elems);
-    if (hidden_bounce2_.size() < elems) hidden_bounce2_.resize(elems);
+    ensure_pinned_bounce(elems);
     for (size_t i = 0; i < stages_.size(); ++i) {
       const bool is_first = (i == 0);
       const bool is_final = (i + 1 == stages_.size());
-      const float* in_p = is_first ? nullptr : ((i & 1u) ? hidden_bounce_.data() : hidden_bounce2_.data());
-      float* out_p = is_final ? nullptr : ((i & 1u) ? hidden_bounce2_.data() : hidden_bounce_.data());
+      const float* in_p = is_first ? nullptr : ((i & 1u) ? bounce_a_ptr() : bounce_b_ptr());
+      float* out_p = is_final ? nullptr : ((i & 1u) ? bounce_b_ptr() : bounce_a_ptr());
       stages_[i]->pipeline_eval_batch(windows, in_p, out_p, is_final ? argmax_out : nullptr,
                                       is_final && keep_device_logits);
     }
@@ -5345,9 +5374,39 @@ class PipelineEngineBackend final : public EngineBackend {
   }
 
  private:
+  void ensure_pinned_bounce(size_t elems) {
+    if (elems <= bounce_cap_) return;
+    const size_t bytes = elems * sizeof(float);
+    float* na = nullptr;
+    float* nb = nullptr;
+    if (cudaHostAlloc(&na, bytes, cudaHostAllocPortable) == cudaSuccess &&
+        cudaHostAlloc(&nb, bytes, cudaHostAllocPortable) == cudaSuccess) {
+      if (h_bounce_a_) (void)cudaFreeHost(h_bounce_a_);
+      if (h_bounce_b_) (void)cudaFreeHost(h_bounce_b_);
+      h_bounce_a_ = na;
+      h_bounce_b_ = nb;
+      bounce_cap_ = elems;
+      hidden_bounce_.clear();
+      hidden_bounce2_.clear();
+      return;
+    }
+    if (na) (void)cudaFreeHost(na);
+    if (nb) (void)cudaFreeHost(nb);
+    (void)cudaGetLastError();
+    hidden_bounce_.resize(elems);
+    hidden_bounce2_.resize(elems);
+    bounce_cap_ = elems;
+  }
+
+  float* bounce_a_ptr() { return h_bounce_a_ ? h_bounce_a_ : hidden_bounce_.data(); }
+  float* bounce_b_ptr() { return h_bounce_b_ ? h_bounce_b_ : hidden_bounce2_.data(); }
+
   std::vector<std::unique_ptr<EngineBackend>> stages_;
   plan::SplitPlan full_plan_;
   EngineStats stats_{};
+  float* h_bounce_a_ = nullptr;
+  float* h_bounce_b_ = nullptr;
+  size_t bounce_cap_ = 0;
   std::vector<float> hidden_bounce_;
   std::vector<float> hidden_bounce2_;
 };
@@ -5358,7 +5417,35 @@ static std::vector<std::pair<int, StageSlice>> compute_pipeline_stages(
   const int n_dev = static_cast<int>(cfg.devices.size());
   if (n_dev <= 1 || n_layer <= 0) return out;
 
-  // Build contiguous ranges per device ordinal in `cfg.devices` (from `split_plan.layer_device` if valid, else even split).
+  // Prefer explicit per-device stage budgets when present: supports both heterogeneous physical GPUs
+  // and virtual multi-rank testing on the same physical ordinal (e.g., `devices = {0, 0}` with 70:30 split).
+  if (static_cast<int>(split_plan.per_device_budgets.size()) == n_dev) {
+    bool budgets_ok = true;
+    int expected_l = 0;
+    for (int i = 0; i < n_dev; ++i) {
+      const auto& b = split_plan.per_device_budgets[static_cast<size_t>(i)];
+      if (b.device != cfg.devices[static_cast<size_t>(i)] ||
+          b.layer_begin != expected_l || b.layer_end <= b.layer_begin || b.layer_end > n_layer) {
+        budgets_ok = false;
+        break;
+      }
+      expected_l = b.layer_end;
+    }
+    if (budgets_ok && expected_l == n_layer) {
+      for (int i = 0; i < n_dev; ++i) {
+        const auto& b = split_plan.per_device_budgets[static_cast<size_t>(i)];
+        StageSlice sl;
+        sl.l_begin = b.layer_begin;
+        sl.l_end = b.layer_end;
+        sl.is_first = (i == 0);
+        sl.is_last = (i + 1 == n_dev);
+        out.emplace_back(b.device, sl);
+      }
+      return out;
+    }
+  }
+
+  // Fallback: build contiguous ranges per device ordinal in `cfg.devices` (from `split_plan.layer_device` if valid, else even split).
   std::vector<int> counts(static_cast<size_t>(n_dev), 0);
   bool plan_ok = (static_cast<int>(split_plan.layer_device.size()) == n_layer);
   if (plan_ok) {

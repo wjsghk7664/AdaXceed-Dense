@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "dense/model/dense_model.h"
 #include "probe/probe.h"
 
@@ -35,6 +36,31 @@ struct HardwareEnvelope {
   std::vector<int> active_numa_nodes;  // Memory-controller NUMA nodes selected for striping (e.g. {0, 2} on 2970WX)
 };
 
+struct DeviceHint {
+  int device = 0;
+  std::string name;
+  int cc_major = 8;
+  int cc_minor = 6;
+  int sm_count = 0;
+  bool is_wddm = false;
+  uint64_t vram_total_bytes = 0;
+  uint64_t vram_free_bytes = 0;
+  double gddr_bw_gbs = 0.0;
+};
+
+struct DeviceStageBudget {
+  int device = 0;
+  int layer_begin = 0;
+  int layer_end = 0;
+  uint64_t usable_vram_bytes = 0;
+  uint64_t kv_vram_bytes = 0;
+  uint64_t workspace_vram_bytes = 0;
+  uint64_t weight_vram_bytes = 0;
+  uint64_t overflow_ram_bytes = 0;
+  double est_stage_ms = 0.0;
+  vx::arch::RankRoute route;
+};
+
 struct PlanOptions {
   int max_context = 8192;
   int max_slots = 1;                     // Number of concurrent KV cache slots (1..32; >1 enables Continuous Batching)
@@ -45,6 +71,8 @@ struct PlanOptions {
   bool unified_global_kv = true;
   std::vector<int> devices;              // Pipeline-parallel GPU ordinals (empty/1 = single GPU, >=2 = Multi-GPU PP!)
   std::vector<uint64_t> device_vram_free_bytes; // Optional per-device usable VRAM for multi-GPU layer sharding
+  std::vector<DeviceHint> device_hints;  // Optional heterogeneous per-device specs (CC, SM, VRAM, BW, WDDM)
+  std::vector<double> gpu_share;         // Optional explicit --gpu-share relative workload weights per device
   uint64_t drafter_vram_bytes = 160ull * 1024 * 1024;  // Compact 1-2L DFlash2/MTP head or 0 for Suffix/Self-Spec
   uint64_t vision_vram_bytes = 0;                      // Optional VRAM reserve for VisionEncoder (--mmproj)
   uint64_t wddm_margin_bytes = 640ull * 1024 * 1024;   // Single physical GDDR6 guard above NVML free VRAM (no double-count!)
@@ -113,6 +141,8 @@ struct SplitPlan {
 
   std::vector<LayerSlicePlan> layers;
   std::vector<int> layer_device;         // Pipeline-parallel CUDA device ordinal per layer (size == n_layer)
+  std::vector<DeviceStageBudget> per_device_budgets;  // Independent per-GPU budgets & resolved RankRoutes
+  vx::arch::ClusterRouteSummary route_summary;
   int paged_kv_global_blocks = 0;        // Dynamic paged block pool count for global layers (16 tok/block)
   int paged_kv_swa_blocks = 0;           // Dynamic paged block pool count for SWA layers (16 tok/block)
 };

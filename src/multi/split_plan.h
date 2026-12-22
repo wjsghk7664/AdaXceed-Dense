@@ -16,11 +16,14 @@
 #include <utility>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "gguf/gguf.h"
 #include "gpu/engine.h"
 #include "core/kv_mode.h"
 #include "model/qwen4exp.h"
+#include "multi/asym_expert_map.h"
 #include "multi/multi_engine.h"
+#include "multi/peer_link_policy.h"
 #include "plan/ledger.h"
 #include "probe/probe.h"
 
@@ -116,6 +119,7 @@ struct PlanIn {
   std::vector<probe::PairTopologyInfo> topo_pairs;
   int rows = 1;
   ParallelMode parallel_mode = ParallelMode::Auto;
+  std::vector<double> gpu_share;       // Optional explicit --gpu-share relative workload weights per input card
   bool prefer_tp_for_dflash2 = false;  // true when standalone DFlash2 / DMTP is active (requires single-card or TP+EP; PP cannot attach)
   uint64_t dflash2_bytes = 0;          // estimated DFlash2 weights + KV + workspace VRAM on draft rank (0 = compute default when prefer_tp_for_dflash2)
   uint64_t dflash2_bytes_128k = 0;        // cached primary DFlash2 VRAM when draft device VRAM > 13.5 GB (cc >= 7, VRAM emb)
@@ -148,6 +152,8 @@ struct StagePlan {
   // state (KV of its QSA layers + GDN state of its GDN layers, all slots at the planned context), expert cache = the rest
   uint64_t fixed = 0, dense = 0, state = 0, expert_vram = 0, expert_total = 0;
   uint64_t tree = 0, mtp = 0, workspace = 0;  // disjoint additional capacity before expert cache sizing
+  double expert_share = 0.0;                  // fraction of layer experts owned in TpEp/Peer (0 = Pipeline)
+  bool is_peer_tier = false;                  // true for secondary expert-only peer GPUs in ParallelMode::Peer
 };
 struct PlanOut {
   std::vector<StagePlan> stages;
@@ -156,6 +162,7 @@ struct PlanOut {
   bool fits = false;
   std::string why;            // when it does not fit
   std::optional<plan::StartupCandidate> startup;  // calculated whole-budget/property, never actual admission
+  arch::ClusterRouteSummary route_summary;        // independent per-stage optimal arch-pack routes & wire dtype
   std::string describe(const PlanIn& in) const;
 };
 
@@ -169,8 +176,11 @@ PlanOut plan_split(const PlanIn& in, const std::vector<int>& order);
 // Replicated-dense + sharded-routed-expert TP+EP plan across `order` over layers [layer_begin, layer_end).
 PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int layer_begin, int layer_end,
                          bool is_first = true, bool is_last = true);
-// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, 1/K experts per card).
+// Replicated-dense + sharded-routed-expert TP+EP plan across `order` (all model layers per card, symmetric or asymmetric experts).
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order);
+// Basalt-inspired Primary + Peer Expert Tier plan across `order`: fastest/largest GPU holds Dense+KV+Head+DFlash2+hot experts;
+// secondary GPUs act as dedicated VRAM Expert Tiers with zero Dense/KV/Head duplication and zero-hit bypass.
+PlanOut plan_peer_expert_tier(const PlanIn& in, const std::vector<int>& order);
 // Extract disjoint NVLink islands (pairwise >= 50 GB/s bidirectional P2P cliques) from `pool`, sorted by size/VRAM desc.
 std::vector<std::vector<int>> find_nvlink_islands(const PlanIn& in, const std::vector<int>& pool);
 // Unified clique-aware auto planner comparing Single-Clique TP+EP, Multi-Island Dual-TP+EP, Clique-Aware Hybrid

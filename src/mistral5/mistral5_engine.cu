@@ -28,16 +28,20 @@
 #include <utility>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "fitq/fitq_file.h"
 #include "gguf/gguf.h"
+#include "gpu/device_ctx.cuh"
 #include "gpu/engine.h"
 #include "kern/kcommon.cuh"
 #include "mistral5/mistral5_fitq1.cuh"
 #include "mistral5/mistral5_fitq1_cpu.h"
 #include "mistral5/mistral5_kernels.cuh"
 #include "model/qwen4exp.h"
+#include "multi/asym_expert_map.h"
+#include "multi/peer_link_policy.h"
 #include "plan/ledger.h"
 #include "plan/vram_budget.h"
 #include "platform/platform.h"
@@ -1480,6 +1484,66 @@ struct Mistral5Engine::Impl {
     VX_CK_ALLOC(cudaHostAlloc(&h_pen_pinned, static_cast<size_t>(kLl8MaxRows) * sizeof(kern::M5PenaltyDesc),
                               cudaHostAllocPortable));
 
+    // Heterogeneous-aware AsymmetricExpertMap across ranks:
+    // homogeneous GPUs keep exact uniform `(r * E) / W`; heterogeneous GPUs (mixed VRAM/arch)
+    // or explicit `VX_GPU_SHARE` automatically distribute experts by VRAM x compute capacity.
+    std::vector<uint64_t> rk_free_vram(static_cast<size_t>(W), 0);
+    std::vector<double> rk_speed(static_cast<size_t>(W), 1.0);
+    std::vector<vx::arch::RankRoute> rk_routes;
+    rk_routes.reserve(static_cast<size_t>(W));
+    uint64_t min_vram_ep = UINT64_MAX, max_vram_ep = 0;
+    double min_spd_ep = 1e9, max_spd_ep = 0.0;
+    for (int r = 0; r < W; ++r) {
+      const int dev = cfg.devices[static_cast<size_t>(r)];
+      VX_CK(cudaSetDevice(dev));
+      size_t free_b = 0, tot_b = 0;
+      (void)cudaMemGetInfo(&free_b, &tot_b);
+      const auto dinfo = vx::gpu::query_device_exec_info(dev);
+      cudaDeviceProp prop{};
+      std::string dname;
+      if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
+      (void)cudaGetLastError();
+      rk_free_vram[static_cast<size_t>(r)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
+      const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
+                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : 0.75)));
+      rk_speed[static_cast<size_t>(r)] = spd;
+      min_vram_ep = std::min(min_vram_ep, static_cast<uint64_t>(tot_b));
+      max_vram_ep = std::max(max_vram_ep, static_cast<uint64_t>(tot_b));
+      min_spd_ep = std::min(min_spd_ep, spd);
+      max_spd_ep = std::max(max_spd_ep, spd);
+      rk_routes.push_back(vx::arch::resolve_rank_route(
+          vx::arch::ModelFamily::Mistral5, r, dev,
+          dinfo.cc_major, dinfo.cc_minor, dinfo.sm_count, dinfo.max_optin_smem,
+          static_cast<uint64_t>(tot_b), /*vram_bw_gbs=*/0.0, dname));
+    }
+    std::vector<double> env_share;
+    if (const char* gs = std::getenv("VX_GPU_SHARE"); gs && *gs) {
+      std::string s(gs);
+      size_t pos = 0;
+      while (pos < s.size()) {
+        const size_t sep = s.find_first_of(",:", pos);
+        const std::string tok = (sep == std::string::npos) ? s.substr(pos) : s.substr(pos, sep - pos);
+        if (!tok.empty()) {
+          const double v = std::atof(tok.c_str());
+          if (std::isfinite(v) && v > 0.0) env_share.push_back(v);
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+      }
+    }
+    const bool use_asym_ep = (W > 1) &&
+                             (env_share.size() == static_cast<size_t>(W) ||
+                              (max_vram_ep > 0 && static_cast<double>(min_vram_ep) < 0.85 * static_cast<double>(max_vram_ep)) ||
+                              (max_spd_ep > 0.0 && min_spd_ep < 0.85 * max_spd_ep));
+    std::vector<double> ep_w(static_cast<size_t>(W), 1.0 / static_cast<double>(W));
+    if (use_asym_ep) {
+      ep_w = vx::multi::compute_vram_capped_expert_weights(
+          rk_free_vram, rk_speed, /*total_expert_bytes=*/0,
+          env_share.size() == static_cast<size_t>(W) ? env_share : std::vector<double>{});
+    }
+    const auto exp_map = vx::multi::build_asymmetric_expert_map(
+        E, ep_w, /*popularity_order=*/{}, /*peer_tier_mode=*/false, /*min_per_rank=*/1);
+
     for (int r = 0; r < W; ++r) {
       RankCtx& Rk = ranks[static_cast<size_t>(r)];
       Rk.rank = r;
@@ -1520,8 +1584,8 @@ struct Mistral5Engine::Impl {
       const int sf_blks = shared_ff / 32;
       Rk.sf0 = ((r * sf_blks) / W) * 32;
       Rk.SF_l = (((r + 1) * sf_blks) / W) * 32 - Rk.sf0;
-      Rk.e0 = (r * E) / W;
-      Rk.E_l = ((r + 1) * E) / W - Rk.e0;
+      Rk.e0 = exp_map.rank_offsets[static_cast<size_t>(r)];
+      Rk.E_l = exp_map.rank_counts[static_cast<size_t>(r)];
       Rk.v0 = (r * V) / W;
       Rk.V_l = ((r + 1) * V) / W - Rk.v0;
     }
@@ -1546,19 +1610,18 @@ struct Mistral5Engine::Impl {
         int nv_deg = 0;
         for (int j = 0; j < W && p2p_all; ++j) {
           if (i == j) continue;
-          int can = 0;
-          if (cudaDeviceCanAccessPeer(&can, ranks[static_cast<size_t>(i)].dev, ranks[static_cast<size_t>(j)].dev) !=
-                  cudaSuccess ||
-              !can) {
+          const auto dec = vx::multi::probe_live_pair_link(
+              ranks[static_cast<size_t>(i)].dev,
+              ranks[static_cast<size_t>(j)].dev,
+              p2p_force_pcie,
+              p2p_policy == M5P2pPolicy::ForceOff,
+              det_mode());
+          if (!dec.allow_bar1_p2p) {
             p2p_all = false;
             p2p_nvlink = false;
             break;
           }
-          int native_atomic = 0;
-          if (cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported,
-                                        ranks[static_cast<size_t>(i)].dev,
-                                        ranks[static_cast<size_t>(j)].dev) == cudaSuccess &&
-              native_atomic > 0) {
+          if (dec.is_nvlink) {
             ++nv_deg;
           } else {
             p2p_nvlink = false;
@@ -1889,6 +1952,11 @@ struct Mistral5Engine::Impl {
                    : std::format("depth={}", info.mtp_depth))
             : std::string("off"),
         st.load_s);
+    if (!rk_routes.empty()) {
+      const auto cs = vx::arch::summarize_cluster_routes(std::move(rk_routes));
+      const char* link_lbl = p2p_nvlink ? "NvLinkP2P" : (p2p_all ? "PcieP2P(opt-in)" : (W > 1 ? "MappedHostZeroSync" : "single-GPU"));
+      info.load_report += cs.format_report(W > 1 ? (use_asym_ep ? "asym_tp_ep" : "tp_ep") : "single", link_lbl);
+    }
   }
 
   void invalidate_graph_cache() {

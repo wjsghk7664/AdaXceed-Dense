@@ -159,6 +159,38 @@ class DenseBackend final : public Backend {
     plan_opts.drafter_vram_bytes = 0;
     if (req_devs.size() >= 2) {
       plan_opts.devices = req_devs;
+      plan_opts.device_hints.reserve(req_devs.size());
+      for (int dev_id : req_devs) {
+        const auto dhw = axd::plan::envelope_from_probe(pr, dev_id);
+        axd::plan::DeviceHint dh{};
+        dh.device = dev_id;
+        dh.name = dhw.gpu_name;
+        dh.cc_major = dhw.cc_major;
+        dh.cc_minor = dhw.cc_minor;
+        dh.is_wddm = dhw.is_wddm;
+        dh.vram_total_bytes = dhw.vram_total_bytes;
+        dh.vram_free_bytes = dhw.vram_free_bytes;
+        dh.gddr_bw_gbs = dhw.gddr_bw_gbs;
+        for (const auto& g : pr.gpus) {
+          if (g.index == dev_id) {
+            dh.sm_count = g.sm_count;
+            break;
+          }
+        }
+        plan_opts.device_hints.push_back(std::move(dh));
+      }
+      if (has_opt(opt, "gpu-share")) {
+        std::stringstream gss(get_opt(opt, "gpu-share"));
+        std::string item;
+        while (std::getline(gss, item, ',')) {
+          if (item.empty() || item == "auto") continue;
+          try {
+            const double w = std::stod(item);
+            if (w > 0.0) plan_opts.gpu_share.push_back(w);
+          } catch (...) {
+          }
+        }
+      }
     }
 
     axd::engine::EngineConfig ecfg;

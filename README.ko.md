@@ -76,7 +76,7 @@ flowchart TD
 
 | 프로젝트 / 포크 프로필 | 공개 저장소 | 대상 GPU 아키텍처 | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | 생성 바이너리 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **CUDAXceed** *(기본 허브)* | [`wjsghk7664/cudaxceed`](https://github.com/wjsghk7664/cudaxceed) | `nvcc` 지원 전 SM (`sm_61..sm_121a`) | `all` *(자동 필터)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
+| **CUDAXceed** *(기본 허브)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | `nvcc` 지원 전 SM (`sm_61..sm_121a`) | `all` *(자동 필터)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
 | **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ 스위트)* |
 | **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ 스위트)* |
 | **`blackwellxceed`** | 내장 프로필 (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ 스위트)* |
@@ -137,7 +137,7 @@ cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_FORK_PROFILE=amperexceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# GPU 없는 호스트 단위 테스트 빌드 (17/17 CTest)
+# GPU 없는 호스트 단위 테스트 빌드 (19/19 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 ```
@@ -158,7 +158,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# 호스트 단위 테스트 (17/17 CTest)
+# 호스트 단위 테스트 (19/19 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
@@ -175,8 +175,8 @@ docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
 ### 2. 지원 매트릭스·커널·프롬프트 무결성 검증
 
 ```bash
-# 컴파일된 아키텍처 x 모델 지원 매트릭스 확인 (--json - 옵션 지원)
-./build-cuda/vx arch-matrix
+# 컴파일된 아키텍처 x 모델 지원 매트릭스 및 로컬 GPU별 독립 루트 확인 (--json - 지원)
+./build-cuda/vx arch-matrix --live
 
 # 합성 GPU 커널 자가 검증 (MoE/코어 + 범용 Dense/VLM — 0 failures 필수)
 ./build-cuda/vx gpu-kcheck --synthetic
@@ -248,6 +248,34 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 .\build-cuda\vx.exe serve .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+```
+
+---
+
+## 이종 멀티-GPU (Heterogeneous Multi-GPU) 실행
+
+CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`)부터 세대가 다른 교차 아키텍처 조합(`RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`)까지 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하지 않고 각 GPU가 자신의 최적 커널 경로로 독립 실행**합니다.
+
+- **GPU별 독립 최적 라우팅 (`RankRoute` + `PerDeviceOnce`)**: 각 GPU가 자신의 컴파일된 아키텍처 팩(`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA 경로, `cp.async` 스테이지 깊이, 공유 메모리 한계(`sm_80` 164 KB, `sm_86` 100 KB, `sm_120a` 99 KB, `sm_70` 96 KB)를 독립 선택하며, 단일 GPU 전역 정적 캐시를 완전히 제거했습니다(CI 정적 린트 `vx-no-global-cuda-static` 강제 검증).
+- **4가지 이종 실행 토폴로지 (`--gpu-mode` / `--parallel` + `--gpu-share`)**:
+  - **`peer` (Primary + Peer Expert Tier)**: Dense 레이어·KV 캐시·LM Head·`DFlash2` 드래프터·핫(Hot) 전문가는 최상위 Primary GPU에 고정하고, 보조 GPU VRAM은 100% 웜(Warm) 전문가 전용 티어(0-히트 시 커널 스킵)로 활용합니다(`RTX 5090 + RTX 3060`, `A100 + T4` 등 성능 격차가 큰 조합에서 자동 선택).
+  - **`tp_ep` (비대칭 EP + TP)**: 각 GPU의 Dense 차감 후 가용 VRAM과 연산 속도(또는 `--gpu-share 70:30` / `VX_GPU_SHARE`)에 비례해 전문가를 워터필 배분하여, 균등 `50/50` 분할로는 작은 카드가 OOM 나는 `24 GB + 12 GB` 조합에서도 100% VRAM 상주를 달성합니다.
+  - **`pp` / `split` (이종 파이프라인 병렬)**: GPU별 독립 VRAM 예산과 2-Pass `VRAM × BW` DP로 레이어 지연 시간을 균형 분할하고(`Llama-3.3-70B`: `RTX 5090` 55L `12.2 ms` + `RTX 3090` 25L `12.3 ms`), 포터블 Pinned 비동기 바운스 버퍼로 스테이지를 연결합니다.
+  - **`hybrid`**: PCIe 접두사 스테이지와 NVLink `TP+EP` 아일랜드를 결합합니다(`RTX 3090 PCIe + 2× V100 NVLink`).
+- **교차 아키텍처·IOMMU 안전 인터커넥트 (`PeerLinkPolicy`)**: 직접 BAR1 P2P는 검증된 동일 아키텍처 네이티브 원자적 NVLink 클리크에서만 허용하고, 교차 아키텍처 및 PCIe IOMMU 쌍은 무동기화 매핑 호스트 링과 안전한 IEEE `FP16`/`FP32` 와이어로 자동 격리합니다.
+
+```bash
+# 로컬 GPU별 독립 아키텍처 팩 루트 및 페어 링크 정책 실시간 확인
+./build-cuda/vx arch-matrix --live
+
+# 프리셋 이종 카드 조합으로 Dense 분할 계획 드라이런 (GPU 없는 호스트에서도 실행 가능)
+./build-cuda/vx dense plan --preset llama3-70b --card rtx5090-32g,rtx3090-24g --ctx 8192 --drafter-mib 0
+
+# 이종 멀티-GPU MoE 서빙 (자동 최적 모드 선택 또는 peer/tp_ep/split + --gpu-share 강제)
+./build-cuda/vx serve /path/to/model.gguf --stages 0,1 --gpu-mode peer --gpu-share 75:25 --port 8080
+
+# 이종 멀티-GPU 범용 Dense 서빙
+./build-cuda/vx dense serve --model /path/to/model.fitq --devices 0,1 --gpu-share 70:30 --port 8080
 ```
 
 ---

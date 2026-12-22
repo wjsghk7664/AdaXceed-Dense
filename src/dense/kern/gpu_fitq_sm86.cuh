@@ -24,6 +24,7 @@
 
 #include "core/error.h"
 #include "core/ggml_types.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
@@ -3446,20 +3447,7 @@ inline void launch_generic_typed_gemv(cudaStream_t stream, uint32_t type,
 
 // ---- Host Architecture Query & Launch Wrappers ----
 inline int current_device_cc_major() {
-  static int cached[16] = {};
-  int dev = 0;
-  (void)cudaGetDevice(&dev);
-  if (dev >= 0 && dev < 16) {
-    if (cached[dev] == 0) {
-      int maj = 7;
-      if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
-      cached[dev] = maj;
-    }
-    return cached[dev];
-  }
-  int maj = 7;
-  (void)cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
-  return maj;
+  return vx::gpu::query_device_exec_info().cc_major;
 }
 
 inline bool device_prefers_wmma_fp16() {
@@ -3536,18 +3524,7 @@ inline void launch_sigmoid_gate_and_fitq_act(cudaStream_t stream,
 }
 
 inline int current_device_sms() {
-  static int cached[16] = {};
-  int dev = 0;
-  (void)cudaGetDevice(&dev);
-  if (dev >= 0 && dev < 16) {
-    if (cached[dev] == 0) {
-      int sms = 80;
-      if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 80;
-      cached[dev] = sms;
-    }
-    return cached[dev];
-  }
-  return 80;
+  return vx::gpu::query_device_exec_info().sm_count;
 }
 
 template <int FTYPE, int NP>
@@ -3555,7 +3532,9 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
                                       const __half* d_x_rot_f16, int M,
                                       const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(FitqSpTcSm70Smem<FTYPE, NP>);
-  static int cached_bps = 0;
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceIntCache cached_bps_dev;
+  int cached_bps = cached_bps_dev.load(dev);
   if (cached_bps == 0) {
     (void)cudaFuncSetAttribute(k_fitq_sp_tc_sm70<FTYPE, NP>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -3564,6 +3543,7 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
       bps = (NP == 1) ? 3 : 2;
     }
     cached_bps = bps;
+    cached_bps_dev.store(dev, bps);
   }
   const int sms = current_device_sms();
   const int n_tiles = (N + 63) / 64;
@@ -3612,8 +3592,9 @@ inline void launch_fitq_wmma_4blk_m16_sm70_typed(cudaStream_t stream, const uint
                                                  const __half* d_x_rot_f16, int M,
                                                  const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(Wmma4BlkM16Smem<FTYPE>);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_fitq_wmma_4blk_m16_sm70<FTYPE>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -3621,7 +3602,7 @@ inline void launch_fitq_wmma_4blk_m16_sm70_typed(cudaStream_t stream, const uint
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const unsigned grid = static_cast<unsigned>((N + 15) / 16);
   k_fitq_wmma_4blk_m16_sm70<FTYPE><<<grid, 512, smem_bytes, stream>>>(
@@ -3632,8 +3613,9 @@ template <int FTYPE, int MTILE, int NWARPS = 4>
 inline void launch_fitq_wmma_sm70_typed(cudaStream_t stream, const uint8_t* d_w, size_t rb, int N, int K,
                                         const __half* d_x_rot_f16, int M, float* d_y, int ldy, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(WmmaDenseSmem<FTYPE, MTILE, NWARPS>);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_fitq_wmma_gemm_sm70<FTYPE, MTILE, NWARPS>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -3641,7 +3623,7 @@ inline void launch_fitq_wmma_sm70_typed(cudaStream_t stream, const uint8_t* d_w,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   constexpr int kCtaRows = NWARPS * 16;
   const dim3 grid(static_cast<unsigned>((N + kCtaRows - 1) / kCtaRows),
@@ -3720,15 +3702,16 @@ inline void launch_fitq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8
                                                 const OutSeg4& out_segs, bool accumulate,
                                                 void* d_scratch, size_t scratch_bytes, bool is_sp) {
   constexpr size_t smem_bytes = sizeof(WmmaF16GemmSmem);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_unpack_fitq_sp_strip_f16<FTYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
       (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
@@ -3827,8 +3810,9 @@ inline void launch_fitq_sp8_imma_sm86_typed(cudaStream_t stream, const uint8_t* 
                                             const FitqAct128* d_xq, int M,
                                             const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(ImmaSp8Smem<MTILE>);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_fitq_sp8_imma_sm86<FTYPE, MTILE>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -3836,7 +3820,7 @@ inline void launch_fitq_sp8_imma_sm86_typed(cudaStream_t stream, const uint8_t* 
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const int n_tiles = (N + 63) / 64;
   const int nb = K >> 7;
@@ -3870,8 +3854,9 @@ inline void launch_fitq_sp8_imma_prefill_sm86_typed(cudaStream_t stream, const u
                                                     const FitqAct128* d_xq, int M,
                                                     const OutSeg4& out_segs, bool accumulate) {
   constexpr size_t smem_bytes = sizeof(ImmaSp8PrefillSmem);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_fitq_sp8_imma_prefill_sm86<FTYPE>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
@@ -3879,7 +3864,7 @@ inline void launch_fitq_sp8_imma_prefill_sm86_typed(cudaStream_t stream, const u
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const int n_tiles = (N + 63) / 64;
   const int m_tiles = (M + 127) / 128;
@@ -3918,12 +3903,13 @@ inline void launch_fitq_imma_typed(cudaStream_t stream, const uint8_t* d_w, size
                                    const FitqAct128* d_xq, int M,
                                    const OutSeg4& out_segs, bool accumulate, bool is_sp) {
   constexpr size_t smem_bytes = sizeof(ImmaDenseSmem<FTYPE, MTILE>);
-  static bool attr_set = false;
-  if (!attr_set && smem_bytes > 48 * 1024) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (smem_bytes > 48 * 1024 && attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(k_fitq_imma_gemm_sm86<FTYPE, MTILE>,
                                cudaFuncAttributeMaxDynamicSharedMemorySize,
                                static_cast<int>(smem_bytes));
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const dim3 grid(static_cast<unsigned>((N + 63) / 64), static_cast<unsigned>((M + MTILE - 1) / MTILE));
   k_fitq_imma_gemm_sm86<FTYPE, MTILE><<<grid, 128, smem_bytes, stream>>>(
@@ -4033,8 +4019,9 @@ template <int VTYPE>
 inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                         const __half* d_x_rot_qp_f16, int M,
                                         const OutSeg4& out_segs, bool accumulate) {
-  static bool attrs_init = false;
-  if (!attrs_init) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attrs_done;
+  if (attrs_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, false, true>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 0);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_m1_f16dot_sm70<VTYPE, OutSeg4, true, true>,
@@ -4075,7 +4062,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, true, false>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-    attrs_init = true;
+    attrs_done.mark_done(dev);
   }
 
   // Batch-invariant Split-K `S` for `M >= 2` depends ONLY on `(N, K, sms)` -> guarantees `M=2..8` vs `M=16` diff == `0.0f`!
@@ -4101,21 +4088,17 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   }
   const bool aligned8 = ((N & 7) == 0);
   if (cc_maj >= 8) {
-    static bool sm86_c100_done = false;
-    if (!sm86_c100_done) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                cap_st == cudaStreamCaptureStatusNone)) {
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        sm86_c100_done = true;
-      }
+    static vx::gpu::PerDeviceOnce sm86_c100_done;
+    if (sm86_c100_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 1, OutSeg4, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, false, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, false, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, true, true>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_tc_sm86<VTYPE, 2, OutSeg4, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      sm86_c100_done.mark_done(dev);
     }
   }
 
@@ -4292,15 +4275,16 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
                                                const OutSeg4& out_segs, bool accumulate,
                                                void* d_scratch, size_t scratch_bytes, bool is_qp) {
   constexpr size_t smem_bytes = sizeof(WmmaF16GemmSmem);
-  static bool attr_set = false;
-  if (!attr_set) {
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce attr_done;
+  if (attr_done.needs_init(dev, stream)) {
     (void)cudaFuncSetAttribute(vtq_gpu::k_unpack_vtq_strip_f16<VTYPE>, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
     if (smem_bytes > 48 * 1024) {
       (void)cudaFuncSetAttribute(k_wmma_gemm_f16_sm70, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  static_cast<int>(smem_bytes));
     }
-    attr_set = true;
+    attr_done.mark_done(dev);
   }
   const int max_rows = static_cast<int>(scratch_bytes / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
   const int half_rows = static_cast<int>((scratch_bytes / 2) / (static_cast<size_t>(K) * sizeof(__half))) & ~127;
@@ -4350,7 +4334,7 @@ inline void launch_vtq_wmma_prefill_sm70_typed(cudaStream_t stream, const uint8_
     const char* e = std::getenv("VXD_PROFILE_PREFILL");
     return e && e[0] == '1';
   }();
-  static int pf_prof_printed = 0;
+  static std::atomic<int> pf_prof_printed{0};
   if (ov) {
     __half* buf[2] = {d_w_f16, d_w_f16 + static_cast<size_t>(half_rows) * K};
     if (pf_hit) {
@@ -4429,21 +4413,18 @@ template <int VTYPE>
 inline void launch_vtq_qp_imma_sm86_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                           const FitqAct128* d_xq, int M,
                                           const OutSeg4& out_segs, bool accumulate) {
-  static bool imma_c100_set = false;
-  if (!imma_c100_set) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 1, OutSeg4, false, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 1, OutSeg4, true, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 2, OutSeg4, false, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 2, OutSeg4, true, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      imma_c100_set = true;
-    }
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce imma_c100_done;
+  if (imma_c100_done.needs_init(dev, stream)) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 1, OutSeg4, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 1, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 2, OutSeg4, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_sm86<VTYPE, 2, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    imma_c100_done.mark_done(dev);
   }
   const int sms = current_device_sms();
   const int n_tiles_64 = (N + 63) / 64;
@@ -4499,21 +4480,18 @@ template <int VTYPE>
 inline void launch_vtq_qp_imma_64x64_sm86_typed(cudaStream_t stream, const uint8_t* d_w_qp, int N, int K,
                                                 const FitqAct128* d_xq, int M,
                                                 const OutSeg4& out_segs, bool accumulate) {
-  static bool imma64_c100_set = false;
-  if (!imma64_c100_set) {
-    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-    if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                              cap_st == cudaStreamCaptureStatusNone)) {
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, false>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, false>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, true>,
-                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      imma64_c100_set = true;
-    }
+  const int dev = vx::gpu::current_device_ordinal();
+  static vx::gpu::PerDeviceOnce imma64_c100_done;
+  if (imma64_c100_done.needs_init(dev, stream)) {
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, true, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    (void)cudaFuncSetAttribute(vtq_gpu::k_vtq_qp_imma_64x64_sm86<VTYPE, OutSeg4, false, true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    imma64_c100_done.mark_done(dev);
   }
   const int n_tiles = (N + 63) / 64;
   const int m_tiles = (M + 63) / 64;
@@ -4909,8 +4887,9 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     }
   }
   if (is_sp && (M == 1 || cc_maj >= 8)) {
-    static bool nvfp4_attrs_init = false;
-    if (!nvfp4_attrs_init) {
+    const int dev = vx::gpu::current_device_ordinal();
+    static vx::gpu::PerDeviceOnce nvfp4_attrs_done;
+    if (nvfp4_attrs_done.needs_init(dev, stream)) {
       (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, false, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 0);
       (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_m1_sm120<OutSeg4, true, true>,
@@ -4939,7 +4918,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(nvfp4_gpu::k_nvfp4_sp_tc_sm120<OutSeg4, 4, true, false>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      nvfp4_attrs_init = true;
+      nvfp4_attrs_done.mark_done(dev);
     }
     const int sms = current_device_sms();
     const int n_tiles_64 = (N + 63) / 64;

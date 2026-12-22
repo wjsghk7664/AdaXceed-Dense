@@ -261,8 +261,59 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.pcie_h2d_bw_gbs = 24.5;
     e.cpu_avx2_bw_gbs = 62.0;
     e.cpu_workers = 16;
+  } else if (slug == "a100-80g") {
+    e.gpu_name = "NVIDIA A100-SXM4-80GB (sm_80, HBM2e)";
+    e.cc_major = 8;
+    e.cc_minor = 0;
+    e.is_wddm = false;
+    e.vram_total_bytes = 80ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 79200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 1935.0;
+    e.pcie_h2d_bw_gbs = 26.0;
+    e.cpu_avx2_bw_gbs = 80.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx4090-24g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4090 24GB (sm_89, GDDR6X)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 24ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 23000ull * 1024 * 1024;
+    e.gddr_bw_gbs = 960.0;
+    e.pcie_h2d_bw_gbs = 25.0;
+    e.cpu_avx2_bw_gbs = 64.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5070-12g") {
+    e.gpu_name = "NVIDIA GeForce RTX 5070 12GB (sm_120a, GDDR7)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 11400ull * 1024 * 1024;
+    e.gddr_bw_gbs = 672.0;
+    e.pcie_h2d_bw_gbs = 32.0;
+    e.cpu_avx2_bw_gbs = 64.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5080-16g") {
+    e.gpu_name = "NVIDIA GeForce RTX 5080 16GB (sm_120a, GDDR7)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 960.0;
+    e.pcie_h2d_bw_gbs = 45.0;
+    e.cpu_avx2_bw_gbs = 64.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx5090-32g") {
+    e.gpu_name = "NVIDIA GeForce RTX 5090 32GB (sm_120a, GDDR7)";
+    e.cc_major = 12;
+    e.cc_minor = 0;
+    e.vram_total_bytes = 32ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 31000ull * 1024 * 1024;
+    e.gddr_bw_gbs = 1792.0;
+    e.pcie_h2d_bw_gbs = 50.0;
+    e.cpu_avx2_bw_gbs = 80.0;
+    e.cpu_workers = 16;
   } else {
-    vx::fail("make_preset_card: unknown card '{}' (expected v100-16g, v100-32g, t4-16g, rtx3060-12g, rtx3070-8g, rtx3080-10g, rtx3090-24g)", slug);
+    vx::fail("make_preset_card: unknown card '{}' (expected v100-16g, v100-32g, t4-16g, rtx3060-12g, rtx3070-8g, rtx3080-10g, rtx3090-24g, a100-80g, rtx4090-24g, rtx5070-12g, rtx5080-16g, rtx5090-32g)", slug);
   }
   return e;
 }
@@ -279,49 +330,7 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   const uint64_t free_safe = (hw.vram_free_bytes > margin) ? (hw.vram_free_bytes - margin) : (hw.vram_free_bytes / 2);
   p.usable_vram_budget = std::min(cap_total, free_safe);
 
-  // Multi-GPU Pipeline Parallelism (`opts.devices.size() > 1`): sum usable VRAM across all selected GPUs and
-  // assign contiguous layer ranges proportionally to each GPU's free VRAM capacity (reserving head on the last GPU).
-  p.layer_device.assign(static_cast<size_t>(m.n_layer), opts.devices.empty() ? 0 : opts.devices[0]);
-  if (opts.devices.size() > 1) {
-    const size_t ng = opts.devices.size();
-    std::vector<uint64_t> dev_avail(ng, p.usable_vram_budget);
-    uint64_t total_multi_vram = 0;
-    for (size_t g = 0; g < ng; ++g) {
-      if (g < opts.device_vram_free_bytes.size() && opts.device_vram_free_bytes[g] > 0) {
-        const uint64_t raw_g = opts.device_vram_free_bytes[g];
-        dev_avail[g] = (raw_g > margin) ? (raw_g - margin) : (raw_g / 2);
-      }
-      total_multi_vram += dev_avail[g];
-    }
-    p.usable_vram_budget = total_multi_vram;
-    // Account for LM Head + workspace weight on last GPU when apportioning layers:
-    std::vector<double> w_share(ng, 0.0);
-    double w_sum = 0.0;
-    for (size_t g = 0; g < ng; ++g) {
-      uint64_t eff = dev_avail[g];
-      if (g + 1 == ng) {
-        const uint64_t head_res = m.bytes_head + m.bytes_norms;
-        eff = (eff > head_res) ? (eff - head_res) : (eff / 4);
-      }
-      w_share[g] = static_cast<double>(std::max<uint64_t>(1ull, eff));
-      w_sum += w_share[g];
-    }
-    int assigned = 0;
-    for (size_t g = 0; g < ng; ++g) {
-      const int end_l = (g + 1 == ng)
-                            ? m.n_layer
-                            : std::clamp(assigned + std::max(1, static_cast<int>(std::llround(
-                                            static_cast<double>(m.n_layer) * (w_share[g] / w_sum)))),
-                                         assigned + 1,
-                                         m.n_layer - static_cast<int>(ng - 1 - g));
-      for (int l = assigned; l < end_l; ++l) {
-        p.layer_device[static_cast<size_t>(l)] = opts.devices[g];
-      }
-      assigned = end_l;
-    }
-  }
-
-  // 2. Exact KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend allocations (`2 * kv_dim` per layer).
+  // 2. Exact per-layer KV Cache sizing matching HybridDenseEngine / Fitq1EngineBackend allocations (`2 * kv_dim` per layer).
   //    FP4-KV (NVFP4-E2M1 + FWHT-32 + 1 fp16 scale / 32 dims) = 0.5625 B/elem (-45.5% vs INT8, -71.9% vs FP16!).
   const double elem_bytes = opts.kv_fp4 ? 0.5625 : (opts.kv_fp8_or_q8 ? 1.03125 : 2.0);
   uint64_t kv_opt = 0;
@@ -334,13 +343,11 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     p.paged_kv_global_blocks = (pool_toks + 15) / 16;
     p.paged_kv_swa_blocks = (pool_toks + 15) / 16;
   }
+  std::vector<uint64_t> layer_kv_bytes(static_cast<size_t>(m.n_layer), 0);
   for (int l = 0; l < m.n_layer; ++l) {
     const auto& ls = m.layers[l];
-    // Naive baseline is always FP16 full-context (2 B * K + V on all layers).
     kv_naive += static_cast<uint64_t>(ctx) * 2ull * ls.kv_dim() * 2ull * static_cast<uint64_t>(slots);
 
-    // Engines allocate `sliding_window + 512 + spec_pad` for SWA layers and `ctx + spec_pad` for Global layers,
-    // with separate K and V buffers per concurrent KV slot (or unified paged block pool when `paged_kv_pool_tokens > 0`).
     uint64_t layer_tok_rows = 0;
     if (slots > 1 && opts.paged_kv_pool_tokens > 0) {
       const int pool_blks = ls.is_sliding ? p.paged_kv_swa_blocks : p.paged_kv_global_blocks;
@@ -351,52 +358,279 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                                  : (ctx + spec_pad);
       layer_tok_rows = static_cast<uint64_t>(eff_tokens) * static_cast<uint64_t>(slots);
     }
-    kv_opt += static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * ls.kv_dim() * elem_bytes));
+    const uint64_t lkv = static_cast<uint64_t>(std::ceil(static_cast<double>(layer_tok_rows) * 2.0 * ls.kv_dim() * elem_bytes));
+    layer_kv_bytes[static_cast<size_t>(l)] = lkv;
+    kv_opt += lkv;
   }
   p.kv_cache_vram_bytes = kv_opt;
   p.naive_kv_cache_bytes = kv_naive;
 
-  // 3. Exact Activation + Prefill/DMA Staging Workspace (accounts for 256-512 token prefill buffers + 2-slot prefill/DMA ping-pong!).
+  // 3. Exact Activation + Prefill/DMA Staging Workspace:
   uint64_t max_l_ffn = 0;
   for (uint64_t fb : m.layer_ffn_bytes) max_l_ffn = std::max(max_l_ffn, fb);
   const uint64_t batch_ws_extra = (slots > 1) ? (128ull * 1024 * 1024) : 0ull;
-  const uint64_t base_ws =
-      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra + opts.vision_vram_bytes;
+  const uint64_t core_stage_ws =
+      (m.is_fitq1_container ? (368ull * 1024 * 1024) : (224ull * 1024 * 1024)) + batch_ws_extra;
+  const uint64_t base_ws = core_stage_ws + opts.vision_vram_bytes;
   p.drafter_vram_bytes = (opts.spec_window_m > 1) ? opts.drafter_vram_bytes : 0;
-  const uint64_t all_vram_needed = p.kv_cache_vram_bytes + base_ws + p.drafter_vram_bytes +
-                                   m.bytes_head + m.bytes_norms + m.bytes_attn_total + m.bytes_ffn_total;
-  const bool fits_all_vram = (all_vram_needed <= p.usable_vram_budget);
 
-  // Reserve exact 2-layer prefill CPU-stream + decode DMA ping-pong buffers when model spills to host RAM:
-  p.dma_pingpong_vram_bytes = (!fits_all_vram) ? std::min<uint64_t>(360ull * 1024 * 1024, max_l_ffn * 3 + 16ull * 1024 * 1024) : 0ull;
-  p.workspace_vram_bytes = base_ws + p.dma_pingpong_vram_bytes;
+  // Build per-device descriptors & independent RankRoutes (supports homogeneous, intra-arch, and cross-arch multi-GPU!).
+  const bool multi_gpu = (opts.devices.size() > 1 && m.n_layer >= static_cast<int>(opts.devices.size()));
+  const size_t ng = multi_gpu ? opts.devices.size() : 1u;
+  std::vector<DeviceHint> devs(ng);
+  std::vector<uint64_t> dev_usable(ng, p.usable_vram_budget);
+  std::vector<vx::arch::RankRoute> rank_routes;
+  rank_routes.reserve(ng);
+
+  if (!multi_gpu) {
+    devs[0].device = opts.devices.empty() ? 0 : opts.devices[0];
+    devs[0].name = hw.gpu_name;
+    devs[0].cc_major = hw.cc_major;
+    devs[0].cc_minor = hw.cc_minor;
+    devs[0].is_wddm = hw.is_wddm;
+    devs[0].vram_total_bytes = hw.vram_total_bytes;
+    devs[0].vram_free_bytes = hw.vram_free_bytes;
+    devs[0].gddr_bw_gbs = std::max(10.0, hw.gddr_bw_gbs);
+    rank_routes.push_back(vx::arch::resolve_rank_route(
+        vx::arch::ModelFamily::Dense, 0, devs[0].device, devs[0].cc_major, devs[0].cc_minor,
+        devs[0].sm_count, 0, devs[0].vram_total_bytes, devs[0].gddr_bw_gbs, devs[0].name));
+  } else {
+    uint64_t total_multi_vram = 0;
+    for (size_t g = 0; g < ng; ++g) {
+      DeviceHint dh{};
+      dh.device = opts.devices[g];
+      dh.name = hw.gpu_name;
+      dh.cc_major = hw.cc_major;
+      dh.cc_minor = hw.cc_minor;
+      dh.is_wddm = hw.is_wddm;
+      dh.vram_total_bytes = hw.vram_total_bytes;
+      dh.vram_free_bytes = hw.vram_free_bytes;
+      dh.gddr_bw_gbs = std::max(10.0, hw.gddr_bw_gbs);
+      if (g < opts.device_hints.size()) {
+        const auto& h = opts.device_hints[g];
+        if (!h.name.empty()) dh.name = h.name;
+        if (h.cc_major > 0) { dh.cc_major = h.cc_major; dh.cc_minor = h.cc_minor; }
+        if (h.sm_count > 0) dh.sm_count = h.sm_count;
+        dh.is_wddm = h.is_wddm;
+        if (h.vram_total_bytes > 0) dh.vram_total_bytes = h.vram_total_bytes;
+        if (h.vram_free_bytes > 0) dh.vram_free_bytes = h.vram_free_bytes;
+        if (h.gddr_bw_gbs > 0.0) dh.gddr_bw_gbs = h.gddr_bw_gbs;
+      } else if (g < opts.device_vram_free_bytes.size() && opts.device_vram_free_bytes[g] > 0) {
+        dh.vram_free_bytes = opts.device_vram_free_bytes[g];
+        dh.vram_total_bytes = dh.vram_free_bytes;
+        uint64_t max_listed_vram = dh.vram_free_bytes;
+        for (uint64_t v : opts.device_vram_free_bytes) max_listed_vram = std::max(max_listed_vram, v);
+        if (max_listed_vram > 0 && dh.vram_free_bytes < max_listed_vram) {
+          // Without explicit DeviceHints, scale estimated GDDR BW sublinearly with VRAM tier
+          // (e.g. 12 GB 192-bit card paired with 24 GB 384-bit card -> ~0.64x BW).
+          const double v_ratio = static_cast<double>(dh.vram_free_bytes) / static_cast<double>(max_listed_vram);
+          dh.gddr_bw_gbs = std::max(64.0, std::max(10.0, hw.gddr_bw_gbs) * std::pow(v_ratio, 0.65));
+        }
+      }
+      const uint64_t mg = dh.is_wddm ? opts.wddm_margin_bytes : (256ull * 1024 * 1024);
+      const uint64_t ct = (dh.vram_total_bytes > mg) ? (dh.vram_total_bytes - mg) : 0;
+      const uint64_t fs = (dh.vram_free_bytes > mg) ? (dh.vram_free_bytes - mg) : (dh.vram_free_bytes / 2);
+      dev_usable[g] = std::min(ct > 0 ? ct : fs, fs);
+      total_multi_vram += dev_usable[g];
+      devs[g] = dh;
+      rank_routes.push_back(vx::arch::resolve_rank_route(
+          vx::arch::ModelFamily::Dense, static_cast<int>(g), dh.device, dh.cc_major, dh.cc_minor,
+          dh.sm_count, 0, dh.vram_total_bytes, dh.gddr_bw_gbs, dh.name));
+    }
+    p.usable_vram_budget = total_multi_vram;
+  }
+  p.route_summary = vx::arch::summarize_cluster_routes(std::move(rank_routes));
+
+  // Assign contiguous layers across GPUs (Heterogeneous 2-Pass Capacity x Bandwidth DP or explicit --gpu-share).
+  p.layer_device.assign(static_cast<size_t>(m.n_layer), devs[0].device);
+  std::vector<int> layer_owner_stage(static_cast<size_t>(m.n_layer), 0);
+  std::vector<int> stage_l_begin(ng, 0), stage_l_end(ng, m.n_layer);
+
+  if (multi_gpu) {
+    const int NL = m.n_layer;
+    const uint64_t head_and_norms_est = m.bytes_head + m.bytes_norms;
+    bool explicit_share_ok = (opts.gpu_share.size() == ng);
+    double share_sum = 0.0;
+    if (explicit_share_ok) {
+      for (double s : opts.gpu_share) {
+        if (!std::isfinite(s) || s <= 0.0) { explicit_share_ok = false; break; }
+        share_sum += s;
+      }
+    }
+
+    if (explicit_share_ok && share_sum > 0.0) {
+      int assigned = 0;
+      for (size_t g = 0; g < ng; ++g) {
+        const int end_l = (g + 1 == ng)
+                              ? NL
+                              : std::clamp(assigned + std::max(1, static_cast<int>(std::llround(
+                                              static_cast<double>(NL) * (opts.gpu_share[g] / share_sum)))),
+                                           assigned + 1,
+                                           NL - static_cast<int>(ng - 1 - g));
+        stage_l_begin[g] = assigned;
+        stage_l_end[g] = end_l;
+        assigned = end_l;
+      }
+    } else {
+      // Prefix sums for O(1) slice cost queries inside DP.
+      std::vector<uint64_t> pref_kv(static_cast<size_t>(NL + 1), 0);
+      std::vector<uint64_t> pref_wt(static_cast<size_t>(NL + 1), 0);
+      for (int l = 0; l < NL; ++l) {
+        pref_kv[static_cast<size_t>(l + 1)] = pref_kv[static_cast<size_t>(l)] + layer_kv_bytes[static_cast<size_t>(l)];
+        pref_wt[static_cast<size_t>(l + 1)] = pref_wt[static_cast<size_t>(l)] + m.layer_attn_bytes[l] + m.layer_ffn_bytes[l];
+      }
+
+      auto run_hetero_dp = [&](bool require_full_vram) -> std::vector<int> {
+        const double inf = std::numeric_limits<double>::infinity();
+        struct DpSt { double obj = std::numeric_limits<double>::infinity(); double sum_ms = 0.0; double max_ms = 0.0; int prev = -1; };
+        std::vector<std::vector<DpSt>> dp(ng + 1, std::vector<DpSt>(static_cast<size_t>(NL + 1)));
+        dp[0][0] = {0.0, 0.0, 0.0, -1};
+        const double pcie_bw = std::max(4.0, hw.pcie_h2d_bw_gbs);
+
+        for (size_t k = 1; k <= ng; ++k) {
+          const size_t g = k - 1;
+          const bool is_first = (g == 0);
+          const bool is_last = (k == ng);
+          const uint64_t fixed_extra = core_stage_ws + (is_first ? opts.vision_vram_bytes : 0ull) +
+                                       (is_last ? (head_and_norms_est + p.drafter_vram_bytes) : 0ull);
+          const double bw_g = std::max(10.0, devs[g].gddr_bw_gbs);
+          for (int j = static_cast<int>(k); j <= NL - static_cast<int>(ng - k); ++j) {
+            for (int i = static_cast<int>(k - 1); i < j; ++i) {
+              if (!std::isfinite(dp[k - 1][static_cast<size_t>(i)].obj)) continue;
+              const uint64_t kv_g = pref_kv[static_cast<size_t>(j)] - pref_kv[static_cast<size_t>(i)];
+              const uint64_t wt_g = pref_wt[static_cast<size_t>(j)] - pref_wt[static_cast<size_t>(i)];
+              const uint64_t need_fixed = kv_g + fixed_extra;
+              if (need_fixed > dev_usable[g]) continue;
+              const uint64_t rem_g = dev_usable[g] - need_fixed;
+              if (require_full_vram && wt_g > rem_g) continue;
+
+              const uint64_t res_wt = std::min(wt_g, rem_g);
+              const uint64_t spill_wt = (wt_g > rem_g) ? (wt_g - rem_g) : 0ull;
+              const double stage_ms = (static_cast<double>(res_wt + (is_last ? head_and_norms_est : 0ull)) / 1e9) / bw_g * 1000.0 +
+                                      (static_cast<double>(spill_wt) / 1e9) / pcie_bw * 1000.0;
+              const auto& prev = dp[k - 1][static_cast<size_t>(i)];
+              const double n_sum = prev.sum_ms + stage_ms;
+              const double n_max = std::max(prev.max_ms, stage_ms);
+              // Balance pipeline stage latency (0.75 * max * K) + total decode latency (0.25 * sum):
+              const double n_obj = 0.75 * n_max * static_cast<double>(k) + 0.25 * n_sum;
+              if (n_obj < dp[k][static_cast<size_t>(j)].obj) {
+                dp[k][static_cast<size_t>(j)] = {n_obj, n_sum, n_max, i};
+              }
+            }
+          }
+        }
+        if (!std::isfinite(dp[ng][static_cast<size_t>(NL)].obj)) return {};
+        std::vector<int> cuts(ng + 1, 0);
+        cuts[ng] = NL;
+        int cur = NL;
+        for (size_t k = ng; k >= 1; --k) {
+          cur = dp[k][static_cast<size_t>(cur)].prev;
+          cuts[k - 1] = cur;
+        }
+        return cuts;
+      };
+
+      std::vector<int> cuts = run_hetero_dp(/*require_full_vram=*/true);
+      if (cuts.empty()) cuts = run_hetero_dp(/*require_full_vram=*/false);
+      if (cuts.size() == ng + 1) {
+        for (size_t g = 0; g < ng; ++g) {
+          stage_l_begin[g] = cuts[g];
+          stage_l_end[g] = cuts[g + 1];
+        }
+      } else {
+        // Capacity-weighted proportional fallback if even fixed reservations are extremely tight.
+        std::vector<double> w_share(ng, 1.0);
+        double w_sum = 0.0;
+        for (size_t g = 0; g < ng; ++g) {
+          w_share[g] = std::max(1.0, static_cast<double>(dev_usable[g]) * std::sqrt(std::max(10.0, devs[g].gddr_bw_gbs)));
+          w_sum += w_share[g];
+        }
+        int assigned = 0;
+        for (size_t g = 0; g < ng; ++g) {
+          const int end_l = (g + 1 == ng)
+                                ? NL
+                                : std::clamp(assigned + std::max(1, static_cast<int>(std::llround(
+                                                static_cast<double>(NL) * (w_share[g] / w_sum)))),
+                                             assigned + 1,
+                                             NL - static_cast<int>(ng - 1 - g));
+          stage_l_begin[g] = assigned;
+          stage_l_end[g] = end_l;
+          assigned = end_l;
+        }
+      }
+    }
+
+    for (size_t g = 0; g < ng; ++g) {
+      for (int l = stage_l_begin[g]; l < stage_l_end[g]; ++l) {
+        p.layer_device[static_cast<size_t>(l)] = devs[g].device;
+        layer_owner_stage[static_cast<size_t>(l)] = static_cast<int>(g);
+      }
+    }
+  }
+
+  // Per-stage independent VRAM budgets (eliminates lumped-pool silent OOM on smaller heterogeneous GPUs!).
+  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms;
+  std::vector<uint64_t> stage_kv(ng, 0);
+  std::vector<uint64_t> stage_ws(ng, 0);
+  std::vector<uint64_t> stage_wt_total(ng, 0);
+  std::vector<uint64_t> dev_rem(ng, 0);
+  uint64_t total_ws_sum = 0;
+  uint64_t total_pp_sum = 0;
+
+  for (size_t g = 0; g < ng; ++g) {
+    const bool is_first = (g == 0);
+    const bool is_last = (g + 1 == ng);
+    uint64_t kv_g = 0, wt_g = 0, max_ffn_g = 0;
+    for (int l = stage_l_begin[g]; l < stage_l_end[g]; ++l) {
+      kv_g += layer_kv_bytes[static_cast<size_t>(l)];
+      wt_g += m.layer_attn_bytes[l] + m.layer_ffn_bytes[l];
+      max_ffn_g = std::max(max_ffn_g, m.layer_ffn_bytes[l]);
+    }
+    stage_kv[g] = kv_g;
+    stage_wt_total[g] = wt_g;
+    const uint64_t ws_base_g = core_stage_ws + (is_first ? opts.vision_vram_bytes : 0ull);
+    const uint64_t draft_g = is_last ? p.drafter_vram_bytes : 0ull;
+    const uint64_t head_g = is_last ? head_and_norms : 0ull;
+    const bool fits_all_g = (kv_g + ws_base_g + draft_g + head_g + wt_g <= dev_usable[g]);
+    const uint64_t pp_g = (!fits_all_g)
+                              ? std::min<uint64_t>(360ull * 1024 * 1024, max_ffn_g * 3 + 16ull * 1024 * 1024)
+                              : 0ull;
+    stage_ws[g] = ws_base_g + pp_g;
+    total_ws_sum += stage_ws[g];
+    total_pp_sum += pp_g;
+
+    if (kv_g + stage_ws[g] > dev_usable[g]) {
+      vx::fail("dense_planner: GPU {} (stage {}) KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
+               devs[g].device, g, (kv_g + stage_ws[g]) / 1073741824.0, dev_usable[g] / 1073741824.0);
+    }
+    dev_rem[g] = dev_usable[g] - (kv_g + stage_ws[g]);
+    if (is_last && p.drafter_vram_bytes > 0) {
+      if (dev_rem[g] >= p.drafter_vram_bytes) {
+        dev_rem[g] -= p.drafter_vram_bytes;
+      } else {
+        p.drafter_vram_bytes = 0;
+      }
+    }
+  }
+  p.dma_pingpong_vram_bytes = total_pp_sum;
+  p.workspace_vram_bytes = total_ws_sum;
   p.host_embd_ple_bytes = m.bytes_embd + m.bytes_ple_ram;
 
-  uint64_t rem_vram = p.usable_vram_budget;
-  auto consume_vram = [&](uint64_t need) -> bool {
-    if (rem_vram >= need) {
-      rem_vram -= need;
+  auto consume_dev_vram = [&](size_t g, uint64_t need) -> bool {
+    if (dev_rem[g] >= need) {
+      dev_rem[g] -= need;
       return true;
     }
     return false;
   };
 
-  if (!consume_vram(p.kv_cache_vram_bytes + p.workspace_vram_bytes)) {
-    vx::fail("dense_planner: KV cache + workspace ({:.2f} GiB) exceeds usable VRAM ({:.2f} GiB)",
-             (p.kv_cache_vram_bytes + p.workspace_vram_bytes) / 1073741824.0,
-             p.usable_vram_budget / 1073741824.0);
-  }
-  if (p.drafter_vram_bytes > 0 && !consume_vram(p.drafter_vram_bytes)) {
-    p.drafter_vram_bytes = 0;
-  }
-
-  // Pin Head + Norms + All Attention layers in VRAM.
-  const uint64_t head_and_norms = m.bytes_head + m.bytes_norms;
-  if (consume_vram(head_and_norms)) {
+  // Pin Head + Norms on the terminal stage (stage ng - 1), and All Attention layers on their owning GPU.
+  const size_t last_stage = ng - 1;
+  if (consume_dev_vram(last_stage, head_and_norms)) {
     p.pinned_head_vram_bytes = head_and_norms;
   } else {
     p.pinned_head_vram_bytes = m.bytes_norms;
-    consume_vram(std::min(rem_vram, m.bytes_norms));
+    consume_dev_vram(last_stage, std::min(dev_rem[last_stage], m.bytes_norms));
     p.host_avx2_ram_bytes += m.bytes_head;
   }
 
@@ -404,7 +638,8 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   for (int l = 0; l < m.n_layer; ++l) if (!m.layers[l].is_sliding) attn_order.push_back(l);
   for (int l = 0; l < m.n_layer; ++l) if (m.layers[l].is_sliding) attn_order.push_back(l);
   for (int l : attn_order) {
-    if (consume_vram(m.layer_attn_bytes[l])) {
+    const size_t g = static_cast<size_t>(layer_owner_stage[static_cast<size_t>(l)]);
+    if (consume_dev_vram(g, m.layer_attn_bytes[l])) {
       p.layers[l].attn_in_vram = true;
       p.pinned_attn_vram_bytes += m.layer_attn_bytes[l];
       ++p.attn_layers_in_vram;
@@ -500,17 +735,21 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
                                ? std::clamp(opts.dma_share_override, 0.0, 1.0)
                                : auto_dma_share;
 
-  // Compute how much VRAM we can devote to full VRAM blocks while reserving `1/3` gate bytes for any CPU-routed blocks!
-  uint64_t total_ffn_bytes = m.bytes_ffn_total;
-  double vram_frac = 1.0;
-  if (total_ffn_bytes > rem_vram) {
-    if (use_vram_gate_router) {
-      // Solve: v * Total + (1 - v) * (1 - dma_share) * (1/3) * Total <= rem_vram
-      const double gate_tax = (1.0 - dma_share) * (1.0 / 3.0);
-      const double rhs = static_cast<double>(rem_vram) / static_cast<double>(total_ffn_bytes);
-      vram_frac = std::clamp((rhs - gate_tax) / std::max(1e-6, 1.0 - gate_tax), 0.0, 1.0);
-    } else {
-      vram_frac = std::clamp(static_cast<double>(rem_vram) / static_cast<double>(total_ffn_bytes), 0.0, 1.0);
+  // Compute per-device FFN VRAM fraction independently so no single GPU can silently exceed its own budget!
+  std::vector<uint64_t> stage_ffn_bytes(ng, 0);
+  for (int l = 0; l < m.n_layer; ++l) {
+    stage_ffn_bytes[static_cast<size_t>(layer_owner_stage[static_cast<size_t>(l)])] += m.layer_ffn_bytes[l];
+  }
+  std::vector<double> stage_vram_frac(ng, 1.0);
+  for (size_t g = 0; g < ng; ++g) {
+    if (stage_ffn_bytes[g] > dev_rem[g] && stage_ffn_bytes[g] > 0) {
+      if (use_vram_gate_router) {
+        const double gate_tax = (1.0 - dma_share) * (1.0 / 3.0);
+        const double rhs = static_cast<double>(dev_rem[g]) / static_cast<double>(stage_ffn_bytes[g]);
+        stage_vram_frac[g] = std::clamp((rhs - gate_tax) / std::max(1e-6, 1.0 - gate_tax), 0.0, 1.0);
+      } else {
+        stage_vram_frac[g] = std::clamp(static_cast<double>(dev_rem[g]) / static_cast<double>(stage_ffn_bytes[g]), 0.0, 1.0);
+      }
     }
   }
 
@@ -518,6 +757,9 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
   uint64_t max_single_layer_dma = 0;
 
   for (int l = 0; l < m.n_layer; ++l) {
+    const size_t g = static_cast<size_t>(layer_owner_stage[static_cast<size_t>(l)]);
+    uint64_t& rem_vram = dev_rem[g];
+    const double vram_frac = stage_vram_frac[g];
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
     const int align = layer_eff_align[static_cast<size_t>(l)];
@@ -615,25 +857,30 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
     cpu_blks_sum += c_blk;
   }
 
-  // Exact-size the 2-slot DMA + 2-slot Prefill CPU ping-pong buffers and pour any reclaimed VRAM back into static VRAM FFN!
-  uint64_t max_single_layer_cpu = 0;
-  for (int l = 0; l < m.n_layer; ++l) {
-    const int tot = p.layers[l].total_ffn_blocks128;
-    const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
-    max_single_layer_cpu = std::max(max_single_layer_cpu, static_cast<uint64_t>(p.layers[l].cpu_ffn_blocks128) * b_per_blk);
-  }
-  const uint64_t exact_pp = ((dma_blks_sum > 0) ? (2ull * max_single_layer_dma) : 0ull) +
-                            ((cpu_blks_sum > 0) ? (2ull * max_single_layer_cpu) : 0ull) +
-                            ((dma_blks_sum + cpu_blks_sum > 0) ? (4ull * 1024 * 1024) : 0ull);
-  if (exact_pp < p.dma_pingpong_vram_bytes) {
-    const uint64_t refund = p.dma_pingpong_vram_bytes - exact_pp;
-    p.dma_pingpong_vram_bytes = exact_pp;
-    p.workspace_vram_bytes = base_ws + exact_pp;
-    rem_vram += refund;
+  // Exact-size the 2-slot DMA + 2-slot Prefill CPU ping-pong buffers (single-GPU exact parity + per-GPU multi-GPU!).
+  if (!multi_gpu) {
+    uint64_t max_single_layer_cpu = 0;
+    for (int l = 0; l < m.n_layer; ++l) {
+      const int tot = p.layers[l].total_ffn_blocks128;
+      const uint64_t b_per_blk = (tot > 0) ? (m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot)) : 0;
+      max_single_layer_cpu = std::max(max_single_layer_cpu, static_cast<uint64_t>(p.layers[l].cpu_ffn_blocks128) * b_per_blk);
+    }
+    const uint64_t exact_pp = ((dma_blks_sum > 0) ? (2ull * max_single_layer_dma) : 0ull) +
+                              ((cpu_blks_sum > 0) ? (2ull * max_single_layer_cpu) : 0ull) +
+                              ((dma_blks_sum + cpu_blks_sum > 0) ? (4ull * 1024 * 1024) : 0ull);
+    if (exact_pp < p.dma_pingpong_vram_bytes) {
+      const uint64_t refund = p.dma_pingpong_vram_bytes - exact_pp;
+      p.dma_pingpong_vram_bytes = exact_pp;
+      p.workspace_vram_bytes = base_ws + exact_pp;
+      stage_ws[0] = p.workspace_vram_bytes;
+      dev_rem[0] += refund;
+    }
   }
 
   for (int l : attn_order) {
-    if (rem_vram == 0) break;
+    const size_t g = static_cast<size_t>(layer_owner_stage[static_cast<size_t>(l)]);
+    uint64_t& rem_vram = dev_rem[g];
+    if (rem_vram == 0) continue;
     if (layer_atomic_unsplit[static_cast<size_t>(l)]) continue;
     auto& lp = p.layers[l];
     const int tot = lp.total_ffn_blocks128;
@@ -679,6 +926,34 @@ SplitPlan build_split_plan(const model::DenseModelSpec& m, const HardwareEnvelop
         p.host_pinned_dma_bytes -= step_b;
       }
     }
+  }
+
+  // Record exact per-GPU stage budgets & per-stage estimated latency for inspection and verification.
+  p.per_device_budgets.resize(ng);
+  for (size_t g = 0; g < ng; ++g) {
+    auto& b = p.per_device_budgets[g];
+    b.device = devs[g].device;
+    b.layer_begin = stage_l_begin[g];
+    b.layer_end = stage_l_end[g];
+    b.usable_vram_bytes = dev_usable[g];
+    b.kv_vram_bytes = stage_kv[g];
+    b.workspace_vram_bytes = stage_ws[g];
+    const uint64_t used_g = (dev_usable[g] >= dev_rem[g]) ? (dev_usable[g] - dev_rem[g]) : dev_usable[g];
+    const uint64_t fixed_g = b.kv_vram_bytes + b.workspace_vram_bytes;
+    b.weight_vram_bytes = (used_g > fixed_g) ? (used_g - fixed_g) : 0ull;
+    uint64_t ov_g = 0;
+    for (int l = b.layer_begin; l < b.layer_end; ++l) {
+      if (!p.layers[l].attn_in_vram) ov_g += m.layer_attn_bytes[l];
+      const int tot = p.layers[l].total_ffn_blocks128;
+      if (tot > 0) {
+        const uint64_t b_per_blk = m.layer_ffn_bytes[l] / static_cast<uint64_t>(tot);
+        ov_g += static_cast<uint64_t>(p.layers[l].dma_ffn_blocks128 + p.layers[l].cpu_ffn_blocks128) * b_per_blk;
+      }
+    }
+    b.overflow_ram_bytes = ov_g;
+    b.est_stage_ms = (static_cast<double>(b.weight_vram_bytes) / 1e9) / std::max(10.0, devs[g].gddr_bw_gbs) * 1000.0 +
+                     (static_cast<double>(b.overflow_ram_bytes) / 1e9) / std::max(4.0, hw.pcie_h2d_bw_gbs) * 1000.0;
+    if (g < p.route_summary.ranks.size()) b.route = p.route_summary.ranks[g];
   }
 
   p.total_vram_used_bytes = p.kv_cache_vram_bytes + p.workspace_vram_bytes + p.drafter_vram_bytes +
@@ -775,10 +1050,23 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   }
   const int n_dev = std::max(1, static_cast<int>(p.opts.devices.size()));
   if (n_dev > 1) {
-    out += std::format(" Target GPU     : {}x {} | Usable {:.2f} / {:.2f} GiB ({})\n",
-                       n_dev, p.hw.gpu_name, gib(p.usable_vram_budget),
-                       gib(p.hw.vram_total_bytes * static_cast<uint64_t>(n_dev)),
-                       p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+    uint64_t sum_phys = 0;
+    for (const auto& r : p.route_summary.ranks) sum_phys += r.vram_bytes;
+    if (sum_phys == 0) sum_phys = p.hw.vram_total_bytes * static_cast<uint64_t>(n_dev);
+    if (p.route_summary.is_heterogeneous() && !p.route_summary.ranks.empty()) {
+      std::string names;
+      for (size_t i = 0; i < p.route_summary.ranks.size(); ++i) {
+        if (i > 0) names += " + ";
+        names += p.route_summary.ranks[i].name.empty() ? "CUDA GPU" : p.route_summary.ranks[i].name;
+      }
+      out += std::format(" Target GPU     : {} GPUs ({}) | Usable {:.2f} / {:.2f} GiB ({})\n",
+                         n_dev, names, gib(p.usable_vram_budget), gib(sum_phys),
+                         p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+    } else {
+      out += std::format(" Target GPU     : {}x {} | Usable {:.2f} / {:.2f} GiB ({})\n",
+                         n_dev, p.hw.gpu_name, gib(p.usable_vram_budget), gib(sum_phys),
+                         p.hw.is_wddm ? "WDDM Guard" : "Linux TCC/HBM2");
+    }
   } else {
     out += std::format(" Target GPU     : {} | Usable {:.2f} / {:.2f} GiB ({})\n",
                        p.hw.gpu_name, gib(p.usable_vram_budget), gib(p.hw.vram_total_bytes),
@@ -841,6 +1129,21 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   out += std::format("   - Pure Prefill (4K)      : {:6.0f} tok/s  ({})\n",
                      p.est_prefill_tok_s,
                      (p.hw.cc_major == 7) ? "Volta sm_70 FP16 WMMA Tensor Core" : "Double-Buffered H2D + Tensor Core");
+  if (!p.per_device_budgets.empty()) {
+    out += std::format("--------------------------------------------------------------------------------\n");
+    out += p.route_summary.format_report(
+        p.per_device_budgets.size() > 1 ? "hetero-pp" : "single",
+        p.per_device_budgets.size() > 1 ? "Pinned Portable Host / Same-Arch NVLink P2P" : "local");
+    if (p.per_device_budgets.size() > 1) {
+      for (size_t g = 0; g < p.per_device_budgets.size(); ++g) {
+        const auto& b = p.per_device_budgets[g];
+        const uint64_t used_g = b.kv_vram_bytes + b.workspace_vram_bytes + b.weight_vram_bytes;
+        out += std::format("   Stage {} (GPU {}): layers [{:2d}, {:2d}) | VRAM {:.2f}/{:.2f} GiB | Overflow {:.2f} GiB | Est {:.1f} ms\n",
+                           g, b.device, b.layer_begin, b.layer_end, gib(used_g), gib(b.usable_vram_bytes),
+                           gib(b.overflow_ram_bytes), b.est_stage_ms);
+      }
+    }
+  }
   out += std::format("================================================================================\n");
   return out;
 }

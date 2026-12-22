@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "core/error.h"
 #include "core/ggml_types.h"
 #include "core/kv_mode.h"
@@ -42,7 +43,10 @@
 #include "gemma4/gemma4_dflash.h"
 #include "gemma4/gemma4_kernels.cuh"
 #include "gguf/gguf.h"
+#include "gpu/device_ctx.cuh"
 #include "mistral5/mistral5_fitq1.cuh"
+#include "multi/asym_expert_map.h"
+#include "multi/peer_link_policy.h"
 #include "mistral5/mistral5_kernels.cuh"
 #include "model/qwen4exp.h"
 #include "platform/platform.h"
@@ -791,16 +795,18 @@ struct Gemma4Engine::Impl {
     const int max_batch = std::max({cfg.max_rows, cfg.prefill_chunk, kMaxVerifyChain, eff_vis_batch});
     const int n_vocab = hp.effective_vocab();
 
-    // Probe symmetric GPU-to-GPU P2P peer access with rank 0 when running multi-GPU TP+EP.
+    // Probe cross-arch & IOMMU-safe GPU-to-GPU P2P peer access with rank 0 via unified PeerLinkPolicy.
+    // Never enables raw PCIe BAR1 P2P across cross-arch or non-native-atomic pairs unless explicitly opted in.
     p2p_enabled = false;
     if (world > 1) {
+      const char* p2p_env = std::getenv("VX_G4_P2P");
+      const bool p2p_force_on = (p2p_env && std::atoi(p2p_env) > 0);
+      const bool p2p_force_off = (p2p_env && std::strcmp(p2p_env, "0") == 0);
       bool all_p2p = true;
       for (int rk = 1; rk < world; ++rk) {
-        int a0 = 0, a1 = 0;
-        if (cudaDeviceCanAccessPeer(&a0, cfg.devices[0], cfg.devices[static_cast<size_t>(rk)]) != cudaSuccess ||
-            cudaDeviceCanAccessPeer(&a1, cfg.devices[static_cast<size_t>(rk)], cfg.devices[0]) != cudaSuccess ||
-            !a0 || !a1) {
-          (void)cudaGetLastError();
+        const auto dec = vx::multi::probe_live_pair_link(
+            cfg.devices[0], cfg.devices[static_cast<size_t>(rk)], p2p_force_on, p2p_force_off);
+        if (!dec.allow_bar1_p2p) {
           all_p2p = false;
           break;
         }
@@ -847,6 +853,66 @@ struct Gemma4Engine::Impl {
       resident_pct_override = std::clamp(std::atoi(rp), 0, 100);
     }
 
+    // Build heterogeneous-aware AsymmetricExpertMap across ranks:
+    // homogeneous GPUs get exact uniform slicing; heterogeneous GPUs (e.g. 24G+12G or 5090+3090)
+    // or explicit `VX_GPU_SHARE` get VRAM x compute-weighted contiguous slices `[e0, e0 + E_l)`.
+    std::vector<uint64_t> rk_free_vram(static_cast<size_t>(world), 0);
+    std::vector<double> rk_speed(static_cast<size_t>(world), 1.0);
+    std::vector<vx::arch::RankRoute> rk_routes;
+    rk_routes.reserve(static_cast<size_t>(world));
+    uint64_t min_vram = UINT64_MAX, max_vram = 0;
+    double min_spd = 1e9, max_spd = 0.0;
+    for (int rk = 0; rk < world; ++rk) {
+      const int dev = cfg.devices[static_cast<size_t>(rk)];
+      G4_CK(cudaSetDevice(dev));
+      size_t free_b = 0, tot_b = 0;
+      (void)cudaMemGetInfo(&free_b, &tot_b);
+      const auto dinfo = vx::gpu::query_device_exec_info(dev);
+      cudaDeviceProp prop{};
+      std::string dname;
+      if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
+      (void)cudaGetLastError();
+      rk_free_vram[static_cast<size_t>(rk)] = static_cast<uint64_t>(free_b > 0 ? free_b : tot_b);
+      const double spd = static_cast<double>(std::max(1, dinfo.sm_count)) *
+                         (dinfo.cc >= 120 ? 1.8 : (dinfo.cc >= 89 ? 1.35 : (dinfo.cc >= 80 ? 1.0 : 0.75)));
+      rk_speed[static_cast<size_t>(rk)] = spd;
+      min_vram = std::min(min_vram, static_cast<uint64_t>(tot_b));
+      max_vram = std::max(max_vram, static_cast<uint64_t>(tot_b));
+      min_spd = std::min(min_spd, spd);
+      max_spd = std::max(max_spd, spd);
+      rk_routes.push_back(vx::arch::resolve_rank_route(
+          vx::arch::ModelFamily::Gemma4Moe, rk, dev,
+          dinfo.cc_major, dinfo.cc_minor, dinfo.sm_count, dinfo.max_optin_smem,
+          static_cast<uint64_t>(tot_b), /*vram_bw_gbs=*/0.0, dname));
+    }
+    std::vector<double> env_share;
+    if (const char* gs = std::getenv("VX_GPU_SHARE"); gs && *gs) {
+      std::string s(gs);
+      size_t pos = 0;
+      while (pos < s.size()) {
+        const size_t sep = s.find_first_of(",:", pos);
+        const std::string tok = (sep == std::string::npos) ? s.substr(pos) : s.substr(pos, sep - pos);
+        if (!tok.empty()) {
+          const double v = std::atof(tok.c_str());
+          if (std::isfinite(v) && v > 0.0) env_share.push_back(v);
+        }
+        if (sep == std::string::npos) break;
+        pos = sep + 1;
+      }
+    }
+    const bool use_asym_ep = (world > 1) &&
+                             (env_share.size() == static_cast<size_t>(world) ||
+                              (max_vram > 0 && static_cast<double>(min_vram) < 0.85 * static_cast<double>(max_vram)) ||
+                              (max_spd > 0.0 && min_spd < 0.85 * max_spd));
+    std::vector<double> ep_w(static_cast<size_t>(world), 1.0 / static_cast<double>(world));
+    if (use_asym_ep) {
+      ep_w = vx::multi::compute_vram_capped_expert_weights(
+          rk_free_vram, rk_speed, /*total_expert_bytes=*/0,
+          env_share.size() == static_cast<size_t>(world) ? env_share : std::vector<double>{});
+    }
+    const auto exp_map = vx::multi::build_asymmetric_expert_map(
+        hp.n_expert, ep_w, /*popularity_order=*/{}, /*peer_tier_mode=*/false, /*min_per_rank=*/1);
+
     for (int rk = 0; rk < world; ++rk) {
       auto& rc = ranks[static_cast<size_t>(rk)];
       rc.rank = rk;
@@ -854,9 +920,8 @@ struct Gemma4Engine::Impl {
       rc.max_batch = max_batch;
       rc.Q_l = hp.n_head / world;
       rc.q0 = rk * rc.Q_l;
-      const int e_per = hp.n_expert / world;
-      rc.e0 = rk * e_per;
-      rc.E_l = (rk == world - 1) ? (hp.n_expert - rc.e0) : e_per;
+      rc.e0 = exp_map.rank_offsets[static_cast<size_t>(rk)];
+      rc.E_l = exp_map.rank_counts[static_cast<size_t>(rk)];
       const int v_per = n_vocab / world;
       rc.v0 = rk * v_per;
       rc.V_l = (rk == world - 1) ? (n_vocab - rc.v0) : v_per;
@@ -1437,6 +1502,11 @@ struct Gemma4Engine::Impl {
       ss << std::format(", DFlash B={} ({}L, {} taps)", dflash->block_size(), dflash->spec().n_layer, n_taps);
     }
     ss << std::format(" in {:.2f} s\n", stats.load_s);
+    if (!rk_routes.empty()) {
+      const auto cs = vx::arch::summarize_cluster_routes(std::move(rk_routes));
+      std::string links = (world <= 1) ? "single-GPU" : (p2p_enabled ? "NvLinkP2P" : "MappedHostZeroSync");
+      ss << cs.format_report(world > 1 ? (use_asym_ep ? "asym_tp_ep" : "tp_ep") : "single", links.c_str());
+    }
     info.load_report = ss.str();
   }
 

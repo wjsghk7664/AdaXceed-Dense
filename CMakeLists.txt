@@ -816,6 +816,24 @@ add_executable(vx-solo-fixture tests/solo_fixture.cpp)
 target_include_directories(vx-solo-fixture PRIVATE src)
 add_test(NAME vx-solo-fixture COMMAND vx-solo-fixture)
 
+add_executable(vx-hetero-fixture tests/hetero_fixture.cpp)
+target_include_directories(vx-hetero-fixture PRIVATE src)
+target_link_libraries(vx-hetero-fixture PRIVATE vxhost vxserve)
+if(CX_ENABLE_DENSE_MODELS)
+  target_include_directories(vx-hetero-fixture PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/dense")
+  target_compile_definitions(vx-hetero-fixture PRIVATE CX_ENABLE_DENSE_MODELS=1)
+  target_link_libraries(vx-hetero-fixture PRIVATE vxdense_host)
+endif()
+if(VX_CUDA)
+  target_compile_definitions(vx-hetero-fixture PRIVATE VX_HAVE_CUDA=1)
+  target_link_libraries(vx-hetero-fixture PRIVATE vxcuda)
+  if(CX_ENABLE_DENSE_MODELS)
+    target_link_libraries(vx-hetero-fixture PRIVATE vxdense_cuda)
+  endif()
+endif()
+add_test(NAME vx-hetero-fixture COMMAND vx-hetero-fixture)
+set_tests_properties(vx-hetero-fixture PROPERTIES TIMEOUT 60)
+
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)
   target_include_directories(vx-ds41-cpu-moe-fixture PRIVATE src)
@@ -874,6 +892,11 @@ if(Python3_Interpreter_FOUND)
       --script ${CMAKE_CURRENT_SOURCE_DIR}/scripts/vx_pull.py
   )
   set_tests_properties(vx-pull-offline PROPERTIES TIMEOUT 60)
+  add_test(
+    NAME vx-no-global-cuda-static
+    COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_no_global_cuda_static.py
+  )
+  set_tests_properties(vx-no-global-cuda-static PROPERTIES TIMEOUT 30)
 endif()
 
 set_tests_properties(vx-plan-fixture PROPERTIES TIMEOUT 120)

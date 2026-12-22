@@ -179,6 +179,49 @@ std::vector<int> parse_int_csv(std::string_view csv) {
   return out;
 }
 
+std::vector<double> parse_double_csv(std::string_view csv) {
+  std::vector<double> out;
+  size_t pos = 0;
+  while (pos < csv.size()) {
+    const size_t sep = csv.find_first_of(",:", pos);
+    const std::string_view tok = (sep == std::string_view::npos) ? csv.substr(pos) : csv.substr(pos, sep - pos);
+    if (!tok.empty()) {
+      const double v = std::stod(std::string(tok));
+      if (!std::isfinite(v) || v <= 0.0) vx::fail("--gpu-share values must be positive finite numbers");
+      out.push_back(v);
+    }
+    if (sep == std::string_view::npos) break;
+    pos = sep + 1;
+  }
+  return out;
+}
+
+void populate_dense_device_hints(axd::plan::PlanOptions& popts, const vx::probe::Result& pr) {
+  popts.device_vram_free_bytes.clear();
+  popts.device_hints.clear();
+  for (int d : popts.devices) {
+    const auto dh = axd::plan::envelope_from_probe(pr, d);
+    popts.device_vram_free_bytes.push_back(dh.vram_free_bytes);
+    axd::plan::DeviceHint hint;
+    hint.device = d;
+    hint.name = dh.gpu_name;
+    hint.cc_major = dh.cc_major;
+    hint.cc_minor = dh.cc_minor;
+    hint.is_wddm = dh.is_wddm;
+    hint.vram_total_bytes = dh.vram_total_bytes;
+    hint.vram_free_bytes = dh.vram_free_bytes;
+    hint.gddr_bw_gbs = dh.gddr_bw_gbs;
+    for (const auto& g : pr.gpus) {
+      if (g.index == d) {
+        hint.sm_count = g.sm_count;
+        if (!g.name.empty()) hint.name = g.name;
+        break;
+      }
+    }
+    popts.device_hints.push_back(std::move(hint));
+  }
+}
+
 #if defined(AXD_HAVE_CUDA)
 std::vector<axd::model::LoraAdapter> load_lora_specs(const std::vector<std::string>& specs,
                                                      const axd::model::DenseModelSpec& model_spec) {
@@ -251,9 +294,9 @@ void print_usage() {
       "  axd probe\n"
       "      Measure local GPU (sm_86/sm_80), GDDR6/HBM2e BW, PCIe H2D/D2H BW, and Per-NUMA AVX2 RAM BW.\n"
       "  axd plan [--model <file.fitq|file.gguf> | --preset muse-glimmer-30b|gemma4-31b|gemma4-12b|qwen3-32b|llama3-70b]\n"
-      "           [--card live|rtx3060-12g|rtx3070-8g|rtx3080-10g|rtx3090-24g|all-sm86|v100-16g|all-volta]\n"
+      "           [--card live|rtx3060-12g|rtx3090-24g|rtx4090-24g|rtx5090-32g|a100-80g|v100-16g|cardA,cardB|all-sm86|all-volta]\n"
       "           [--attn-type FITQ_T4] [--ffn-type FITQ_T3P5] [--global-ffn-type FITQ_T3P5]\n"
-      "           [--ctx 32768] [--spec-m 16] [--max-slots 1] [--paged-kv-tokens 0] [--devices 0,1]\n"
+      "           [--ctx 32768] [--spec-m 16] [--max-slots 1] [--paged-kv-tokens 0] [--devices 0,1] [--gpu-share 70:30]\n"
       "           [--drafter-mib 1380] [--vram-margin-mb 640] [--geglu-skip 0.0] [--kv-mode auto|fp16|int8|fp4]\n"
       "      Compute exact Full-VRAM, Multi-GPU Pipeline, or 3-Way Hybrid Offload + DFlash-2 split & roofline tok/s.\n"
       "  axd kcheck [--device 0]\n"
@@ -341,6 +384,7 @@ int cmd_plan(int argc, char** argv) {
     else if (a == "--max-slots") popts.max_slots = std::max(1, std::stoi(std::string(next())));
     else if (a == "--paged-kv-tokens") popts.paged_kv_pool_tokens = std::max(0, std::stoi(std::string(next())));
     else if (a == "--devices") popts.devices = parse_int_csv(next());
+    else if (a == "--gpu-share") popts.gpu_share = parse_double_csv(next());
     else if (a == "--no-dma") popts.enable_pcie_dma_overlap = false;
     else if (a == "--no-cpu") popts.enable_cpu_avx2_overlap = false;
     else if (a == "--dma-ratio") popts.dma_share_override = std::stod(std::string(next()));
@@ -368,14 +412,52 @@ int cmd_plan(int argc, char** argv) {
   std::vector<axd::plan::HardwareEnvelope> cards;
   if (card == "live") {
     vx::probe::Options o;
+    if (!popts.devices.empty()) o.devices = popts.devices;
     auto pr = vx::probe::probe_host(o);
 #if defined(AXD_HAVE_CUDA)
     vx::probe::probe_gpus(pr, o);
 #else
     vx::probe::probe_gpus_driver_fallback(pr, o);
 #endif
-    if (!pr.gpus.empty()) cards.push_back(axd::plan::envelope_from_probe(pr, 0));
-    else cards.push_back(axd::plan::make_preset_card("v100-16g"));
+    if (!pr.gpus.empty()) {
+      const int primary_dev = !popts.devices.empty() ? popts.devices.front() : pr.gpus.front().index;
+      cards.push_back(axd::plan::envelope_from_probe(pr, primary_dev));
+      if (popts.devices.size() > 1) populate_dense_device_hints(popts, pr);
+    } else {
+      cards.push_back(axd::plan::make_preset_card("v100-16g"));
+    }
+  } else if (card.find(',') != std::string::npos) {
+    // Heterogeneous multi-GPU dry-run preset list (e.g. `--card rtx5090-32g,rtx3090-24g` or `rtx3090-24g,rtx3060-12g`)
+    std::vector<axd::plan::HardwareEnvelope> hetero_cards;
+    size_t pos = 0;
+    while (pos < card.size()) {
+      const size_t comma = card.find(',', pos);
+      const std::string_view tok = (comma == std::string_view::npos) ? std::string_view(card).substr(pos)
+                                                                     : std::string_view(card).substr(pos, comma - pos);
+      if (!tok.empty()) hetero_cards.push_back(axd::plan::make_preset_card(tok));
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+    }
+    if (hetero_cards.empty()) vx::fail("axd plan: empty --card list");
+    popts.devices.clear();
+    popts.device_vram_free_bytes.clear();
+    popts.device_hints.clear();
+    for (size_t idx = 0; idx < hetero_cards.size(); ++idx) {
+      const auto& hc = hetero_cards[idx];
+      popts.devices.push_back(static_cast<int>(idx));
+      popts.device_vram_free_bytes.push_back(hc.vram_free_bytes);
+      axd::plan::DeviceHint h;
+      h.device = static_cast<int>(idx);
+      h.name = hc.gpu_name;
+      h.cc_major = hc.cc_major;
+      h.cc_minor = hc.cc_minor;
+      h.is_wddm = hc.is_wddm;
+      h.vram_total_bytes = hc.vram_total_bytes;
+      h.vram_free_bytes = hc.vram_free_bytes;
+      h.gddr_bw_gbs = hc.gddr_bw_gbs;
+      popts.device_hints.push_back(std::move(h));
+    }
+    cards.push_back(hetero_cards.front());
   } else if (card == "all-volta") {
     for (std::string_view slug : {"t4-16g", "v100-16g", "v100-32g"}) {
       cards.push_back(axd::plan::make_preset_card(slug));
@@ -1071,6 +1153,7 @@ int cmd_run(int argc, char** argv) {
   int max_ctx = 4096;
   int device = 0;
   std::vector<int> devices_list;
+  std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   bool allow_remote_images = false;
   int threads = 0;
@@ -1113,6 +1196,7 @@ int cmd_run(int argc, char** argv) {
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--allow-remote-images") allow_remote_images = true;
     else if (a == "--threads") threads = std::stoi(std::string(next()));
@@ -1256,9 +1340,8 @@ int cmd_run(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
-  for (int d : devices_list) {
-    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
-  }
+  popts.gpu_share = gpu_share;
+  populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
@@ -1622,6 +1705,7 @@ int cmd_serve(int argc, char** argv) {
   int prefill_chunk = axd::engine::kPrefillChunkSize;
   int device = 0;
   std::vector<int> devices_list;
+  std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   int threads = 0;
   int spec_m = 0;  // 0 = auto (32 on 3-Way Offload for Wide SpecTree, 16 on Full-VRAM!)
@@ -1655,6 +1739,7 @@ int cmd_serve(int argc, char** argv) {
     else if (a == "--prefill-chunk") prefill_chunk = std::clamp(std::stoi(std::string(next())), 32, axd::engine::kPrefillChunkSize);
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
@@ -1765,9 +1850,8 @@ int cmd_serve(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
-  for (int d : devices_list) {
-    popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
-  }
+  popts.gpu_share = gpu_share;
+  populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.vision_vram_bytes = vision_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
@@ -1889,6 +1973,7 @@ int cmd_chat(int argc, char** argv) {
   float temperature = 0.7f;
   int device = 0;
   std::vector<int> devices_list;
+  std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   int threads = 0;
   int spec_m = 0;
@@ -1911,6 +1996,7 @@ int cmd_chat(int argc, char** argv) {
     else if (a == "--ctx") max_ctx = std::stoi(std::string(next()));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--spec-m") spec_m = std::stoi(std::string(next()));
@@ -1970,7 +2056,8 @@ int cmd_chat(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
-  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.gpu_share = gpu_share;
+  populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);
@@ -2226,6 +2313,7 @@ int cmd_bench_serve(int argc, char** argv) {
   float temperature = 0.0f;
   int device = 0;
   std::vector<int> devices_list;
+  std::vector<double> gpu_share;
   std::vector<std::string> lora_specs;
   int threads = 0;
   uint64_t vram_margin_bytes = 640ull * 1024 * 1024;
@@ -2262,6 +2350,7 @@ int cmd_bench_serve(int argc, char** argv) {
     else if (a == "--shared-prefix-repeats") shared_prefix_repeats = std::max(0, std::stoi(std::string(next())));
     else if (a == "--device") device = std::stoi(std::string(next()));
     else if (a == "--devices") devices_list = parse_int_csv(next());
+    else if (a == "--gpu-share") gpu_share = parse_double_csv(next());
     else if (a == "--lora") lora_specs.push_back(std::string(next()));
     else if (a == "--threads") threads = std::stoi(std::string(next()));
     else if (a == "--vram-margin-mb" || a == "--wddm-margin-mib") {
@@ -2330,7 +2419,8 @@ int cmd_bench_serve(int argc, char** argv) {
   popts.kv_fp8_or_q8 = kv_q8;
   popts.kv_fp4 = kv_fp4;
   popts.devices = devices_list;
-  for (int d : devices_list) popts.device_vram_free_bytes.push_back(axd::plan::envelope_from_probe(pr, d).vram_free_bytes);
+  popts.gpu_share = gpu_share;
+  populate_dense_device_hints(popts, pr);
   popts.drafter_vram_bytes = drafter_vram_reserve;
   popts.wddm_margin_bytes = vram_margin_bytes;
   auto splan = axd::plan::build_split_plan(model_spec, hw, popts);

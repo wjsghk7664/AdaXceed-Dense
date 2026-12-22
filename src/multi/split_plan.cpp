@@ -919,16 +919,66 @@ PlanOut plan_split_pass(const PlanIn& in, const std::vector<int>& raw_order, boo
   return out;
 }
 
+void populate_plan_route_summary(const PlanIn& in, PlanOut& out) {
+  out.route_summary = {};
+  if (!out.fits || out.stages.empty()) return;
+  std::vector<arch::RankRoute> routes;
+  routes.reserve(out.stages.size());
+  for (size_t i = 0; i < out.stages.size(); ++i) {
+    const int ci = out.stages[i].card;
+    if (ci < 0 || static_cast<size_t>(ci) >= in.cards.size()) continue;
+    const CardIn& cd = in.cards[static_cast<size_t>(ci)];
+    const int cc = (cd.arch_cc > 0) ? cd.arch_cc : 70;
+    const int maj = cc / 10;
+    const int minr = cc % 10;
+    routes.push_back(arch::resolve_rank_route(
+        arch::ModelFamily::Qwen4Exp, static_cast<int>(i), cd.device, maj, minr,
+        /*sm_count=*/0, /*optin_smem_bytes=*/0,
+        cd.phys_vram > 0 ? cd.phys_vram : cd.vram, cd.vram_bw_gbs, cd.label));
+  }
+  out.route_summary = arch::summarize_cluster_routes(std::move(routes));
+}
+
+std::vector<double> parse_gpu_share_str(const std::string& raw) {
+  std::vector<double> out;
+  if (raw.empty()) return out;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const size_t sep = raw.find_first_of(",:", pos);
+    const std::string tok = (sep == std::string::npos) ? raw.substr(pos) : raw.substr(pos, sep - pos);
+    if (!tok.empty()) {
+      const double v = parse_double_strict(tok, "--gpu-share");
+      if (v <= 0.0) fail("--gpu-share: weights must be positive, got '{}'", tok);
+      out.push_back(v);
+    }
+    if (sep == std::string::npos) break;
+    pos = sep + 1;
+  }
+  return out;
+}
+
 }  // namespace
 
 std::string PlanOut::describe(const PlanIn& in) const {
   if (!fits) return "does not fit: " + why;
-  const char* mode_tag = mode == ParallelMode::TpEp ? "tp_ep " : (mode == ParallelMode::Hybrid ? "hybrid " : "");
+  const char* mode_tag = mode == ParallelMode::TpEp
+                             ? "tp_ep "
+                             : (mode == ParallelMode::Hybrid
+                                    ? "hybrid "
+                                    : (mode == ParallelMode::Peer ? "peer " : ""));
   std::string s = std::format("{:.2f} ms/token [{}{}]:", token_ms, mode_tag, "model");
   for (const auto& st : stages) {
     const CardIn& c = in.cards[static_cast<size_t>(st.card)];
-    s += std::format(" | dev {} [{},{}) f {:.2f} h {:.3f} dense {:.2f} + miss {:.2f} ms", c.device, st.layer_begin, st.layer_end, st.resident,
-                     st.hit, st.dense_ms, st.miss_ms);
+    const char* role_tag = st.is_peer_tier ? " [PEER]" : (mode == ParallelMode::Peer ? " [PRIMARY]" : "");
+    if (st.expert_share > 0.0 && (mode == ParallelMode::TpEp || mode == ParallelMode::Peer)) {
+      s += std::format(" | dev {}{} [{},{}) share {:.0f}% f {:.2f} h {:.3f} dense {:.2f} + miss {:.2f} ms",
+                       c.device, role_tag, st.layer_begin, st.layer_end, st.expert_share * 100.0,
+                       st.resident, st.hit, st.dense_ms, st.miss_ms);
+    } else {
+      s += std::format(" | dev {}{} [{},{}) f {:.2f} h {:.3f} dense {:.2f} + miss {:.2f} ms",
+                       c.device, role_tag, st.layer_begin, st.layer_end, st.resident,
+                       st.hit, st.dense_ms, st.miss_ms);
+    }
   }
   s += "\n    ledger per card (GB): card | fixed + dense + state + Tree + MTP + workspace = held | expert cache / its layers' experts";
   for (const auto& st : stages) {
@@ -965,6 +1015,13 @@ std::string PlanOut::describe(const PlanIn& in) const {
       else
         s += std::format("; PLX/upstream grp {} ({} active miss stages sharing {:.2f} GB/s cap)", grp, info.first, info.second);
     }
+  }
+  if (!route_summary.ranks.empty() && (route_summary.ranks.size() >= 2 || route_summary.is_heterogeneous())) {
+    const char* link_note = route_summary.is_heterogeneous_arch
+                                ? "Cross-arch safe MappedHostZeroSync (no raw BAR1 P2P)"
+                                : "Auto NVLink/MappedHostZeroSync policy";
+    s += "\n" + route_summary.format_report(parallel_mode_name(mode), link_note);
+    if (!s.empty() && s.back() == '\n') s.pop_back();
   }
   if (startup) {
     const auto& b = startup->budget;
@@ -1220,6 +1277,7 @@ PlanOut plan_split(const PlanIn& in, const std::vector<int>& order) {
   // If physically feasible, never allow compute-speed balancing to spill any stage into offloading.
   PlanOut pass1 = plan_split_pass(in, order, true);
   if (pass1.fits) {
+    populate_plan_route_summary(in, pass1);
     if (const char* dbg = std::getenv("VX_PLAN_DEBUG"); dbg && std::atoi(dbg) != 0)
       std::fprintf(stderr, "s7: plan_split (pass1, K=%zu) elapsed %.3f ms\n", order.size(),
                    static_cast<double>(platform::now_ns() - t0_ns) * 1e-6);
@@ -1227,6 +1285,7 @@ PlanOut plan_split(const PlanIn& in, const std::vector<int>& order) {
   }
   // Pass 2: offloading is physically unavoidable for this card sequence; optimize split with S3 cliff & upstream caps.
   PlanOut pass2 = plan_split_pass(in, order, false);
+  populate_plan_route_summary(in, pass2);
   if (const char* dbg = std::getenv("VX_PLAN_DEBUG"); dbg && std::atoi(dbg) != 0)
     std::fprintf(stderr, "s7: plan_split (pass2, K=%zu) elapsed %.3f ms\n", order.size(),
                  static_cast<double>(platform::now_ns() - t0_ns) * 1e-6);
@@ -1386,10 +1445,28 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   };
 
   double max_stage_ms = 0.0;
-  out.stages.reserve(static_cast<size_t>(K));
+  std::vector<StagePlan> draft_stages;
+  draft_stages.reserve(static_cast<size_t>(K));
+  std::vector<uint64_t> avail_exps(static_cast<size_t>(K), 0);
+  std::vector<double> rank_speeds(static_cast<size_t>(K), 1.0);
+  std::vector<double> explicit_ord_share;
+  if (in.gpu_share.size() == in.cards.size()) {
+    explicit_ord_share.reserve(static_cast<size_t>(K));
+    for (int ci : order) explicit_ord_share.push_back(in.gpu_share[static_cast<size_t>(ci)]);
+  } else if (in.gpu_share.size() == static_cast<size_t>(K)) {
+    explicit_ord_share = in.gpu_share;
+  }
+
+  uint64_t min_card_vram = std::numeric_limits<uint64_t>::max(), max_card_vram = 0;
+  double min_card_spd = 1e9, max_card_spd = 0.0;
   for (int k = 0; k < K; ++k) {
     const int c_idx = order[static_cast<size_t>(k)];
     const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+    min_card_vram = std::min(min_card_vram, cd.vram);
+    max_card_vram = std::max(max_card_vram, cd.vram);
+    min_card_spd = std::min(min_card_spd, std::max(0.1, cd.speed));
+    max_card_spd = std::max(max_card_spd, std::max(0.1, cd.speed));
+    rank_speeds[static_cast<size_t>(k)] = std::max(0.1, cd.speed);
     const bool terminal = has_head && (k == K - 1);
     StagePlan st;
     st.card = c_idx;
@@ -1437,13 +1514,11 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         st.mtp += resolve_dflash2_plan_bytes(in, target_dev, /*for_engine2=*/true);
       }
     }
-    st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
     const uint64_t held = st.fixed + st.dense + st.state + st.tree + st.mtp + st.workspace;
     if (held >= cd.vram) {
       out.fits = false;
       out.why = std::format("tp_ep rank {} (dev {}) held {:.2f} GB exceeds VRAM {:.2f} GB",
                             k, cd.device, held / 1e9, cd.vram / 1e9);
-      out.stages.clear();
       return out;
     }
     uint64_t avail_exp = cd.vram - held;
@@ -1457,14 +1532,49 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
         avail_exp = std::min<uint64_t>(avail_exp, cap_b);
       }
     }
+    avail_exps[static_cast<size_t>(k)] = avail_exp;
+    draft_stages.push_back(st);
+  }
+
+  // Activate Asymmetric EP when cards have heterogeneous VRAM/speed OR explicit `--gpu-share` was passed.
+  // Homogeneous identical-card rigs keep exact uniform `experts_all / K` slicing.
+  const bool is_hetero_ep = !explicit_ord_share.empty() ||
+                            (max_card_vram > 0 && static_cast<double>(min_card_vram) < 0.85 * static_cast<double>(max_card_vram)) ||
+                            (max_card_spd > 0.0 && min_card_spd < 0.85 * max_card_spd);
+  std::vector<double> ep_shares(static_cast<size_t>(K), 1.0 / static_cast<double>(K));
+  if (is_hetero_ep) {
+    ep_shares = compute_vram_capped_expert_weights(avail_exps, rank_speeds, experts_all, explicit_ord_share);
+  }
+
+  out.stages.reserve(static_cast<size_t>(K));
+  uint64_t assigned_exp_bytes = 0;
+  for (int k = 0; k < K; ++k) {
+    const int c_idx = order[static_cast<size_t>(k)];
+    const CardIn& cd = in.cards[static_cast<size_t>(c_idx)];
+    StagePlan st = draft_stages[static_cast<size_t>(k)];
+    const uint64_t avail_exp = avail_exps[static_cast<size_t>(k)];
+    if (!is_hetero_ep) {
+      st.expert_total = slice_experts_base + (static_cast<uint64_t>(k) < slice_experts_rem ? 1ull : 0ull);
+      st.expert_share = 1.0 / static_cast<double>(K);
+    } else {
+      st.expert_share = ep_shares[static_cast<size_t>(k)];
+      if (k == K - 1) {
+        st.expert_total = (experts_all > assigned_exp_bytes) ? (experts_all - assigned_exp_bytes) : 0ull;
+      } else {
+        const uint64_t want = static_cast<uint64_t>(std::llround(static_cast<double>(experts_all) * st.expert_share));
+        const uint64_t rem = (experts_all > assigned_exp_bytes) ? (experts_all - assigned_exp_bytes) : 0ull;
+        st.expert_total = std::min<uint64_t>(want, rem);
+      }
+      assigned_exp_bytes += st.expert_total;
+    }
     st.expert_vram = std::min<uint64_t>(avail_exp, st.expert_total);
     st.resident = st.expert_total > 0 ? static_cast<double>(st.expert_vram) / static_cast<double>(st.expert_total) : 1.0;
     st.hit = st.resident >= 0.999999 ? 1.0 : interp(in.hit, st.resident);
     const double spd = std::max(0.1, cd.speed);
-    const double read_bytes = static_cast<double>(st.dense) + routed_active_bytes / static_cast<double>(K);
+    const double read_bytes = static_cast<double>(st.dense) + routed_active_bytes * st.expert_share;
     st.dense_ms = read_bytes / (in.dense_gbs * spd * 1e6) + static_cast<double>(NL_span) * (in.layer_us * 1e-3 + reduce_ms_per_layer);
     if (st.expert_vram < st.expert_total) {
-      const double miss_bytes = (1.0 - st.hit) * (routed_active_bytes / static_cast<double>(K));
+      const double miss_bytes = (1.0 - st.hit) * (routed_active_bytes * st.expert_share);
       st.miss_ms = miss_bytes / (std::max(0.5, cd.link_gbs) * 1e6);
     }
     max_stage_ms = std::max(max_stage_ms, st.dense_ms + st.miss_ms);
@@ -1472,12 +1582,222 @@ PlanOut plan_tp_ep_range(const PlanIn& in, const std::vector<int>& order, int la
   }
   out.fits = true;
   out.token_ms = max_stage_ms;
+  populate_plan_route_summary(in, out);
   return out;
 }
 
 PlanOut plan_tp_ep(const PlanIn& in, const std::vector<int>& order) {
   PlanOut out = plan_tp_ep_range(in, order, 0, static_cast<int>(in.layers.size()), true, true);
   if (out.fits) evaluate_startup_budget(in, out);
+  return out;
+}
+
+PlanOut plan_peer_expert_tier(const PlanIn& in, const std::vector<int>& order) {
+  PlanOut out;
+  out.mode = ParallelMode::Peer;
+  const int K = static_cast<int>(order.size());
+  const int NL = static_cast<int>(in.layers.size());
+  if (K < 2) {
+    out.why = "peer mode requires >= 2 cards";
+    return out;
+  }
+  if (NL < 1) {
+    out.why = "no layers";
+    return out;
+  }
+
+  // Place the fastest/largest GPU first as Primary (rank 0), unless explicit `gpu_share` specifies rank 0 as primary.
+  std::vector<int> ranked = order;
+  const bool has_explicit_share = (in.gpu_share.size() == in.cards.size() || in.gpu_share.size() == static_cast<size_t>(K));
+  if (!has_explicit_share) {
+    std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+      const auto& ca = in.cards[static_cast<size_t>(a)];
+      const auto& cb = in.cards[static_cast<size_t>(b)];
+      if (std::abs(ca.speed - cb.speed) > 0.05) return ca.speed > cb.speed;
+      return ca.vram > cb.vram;
+    });
+  }
+
+  // Aggregate model footprint across all layers [0, NL).
+  uint64_t dense_all = in.head_bytes + ((in.ple_layer >= 0 && in.ple_layer < NL) ? in.ple_bytes : 0ull);
+  uint64_t state_all = (in.ple_layer >= 0 && in.ple_layer < NL) ? in.ple_history_bytes : 0ull;
+  uint64_t experts_all = 0;
+  uint64_t tree_scratch_all = 0;
+  double routed_active_bytes = 0.0;
+  for (int l = 0; l < NL; ++l) {
+    const LayerIn& L = in.layers[static_cast<size_t>(l)];
+    dense_all += L.dense;
+    experts_all += L.experts;
+    state_all += L.qsa ? (in.kv_per_qsa_layer + in.indexer_ring_per_qsa_layer) : in.state_per_gdn_layer;
+    tree_scratch_all += L.tree_scratch;
+    routed_active_bytes += static_cast<double>(L.blob) * static_cast<double>(std::max(1, in.n_used));
+  }
+
+  const int prim_ci = ranked[0];
+  const CardIn& prim = in.cards[static_cast<size_t>(prim_ci)];
+  StagePlan st0;
+  st0.card = prim_ci;
+  st0.layer_begin = 0;
+  st0.layer_end = NL;
+  st0.is_peer_tier = false;
+  st0.fixed = in.per_card_fixed;
+  st0.dense = dense_all;
+  st0.state = state_all;
+  st0.workspace = in.per_card_workspace;
+  st0.tree = in.tree_stage_bytes + in.tree_first_bytes + in.tree_last_bytes + tree_scratch_all;
+  st0.mtp = in.mtp_last_bytes;
+  if (in.prefer_tp_for_dflash2) {
+    if (dflash2_primary_on_card(in, prim.device, prim.device)) {
+      st0.mtp += resolve_dflash2_plan_bytes(in, prim.device, /*for_engine2=*/false, prim.device);
+    }
+  }
+  const uint64_t held0 = st0.fixed + st0.dense + st0.state + st0.tree + st0.mtp + st0.workspace;
+  if (held0 >= prim.vram) {
+    out.fits = false;
+    out.why = std::format("peer primary dev {} held {:.2f} GB exceeds VRAM {:.2f} GB",
+                          prim.device, held0 / 1e9, prim.vram / 1e9);
+    return out;
+  }
+
+  std::vector<StagePlan> stages(static_cast<size_t>(K));
+  std::vector<uint64_t> avail_exps(static_cast<size_t>(K), 0);
+  stages[0] = st0;
+  avail_exps[0] = prim.vram - held0;
+
+  // Secondary peer tiers: zero Dense/KV/Head duplication, minimal fixed CUDA + mapped ring reserve!
+  const uint64_t peer_fixed_base = std::min<uint64_t>(in.per_card_fixed, 500'000'000ull);
+  for (int k = 1; k < K; ++k) {
+    const int ci = ranked[static_cast<size_t>(k)];
+    const CardIn& cd = in.cards[static_cast<size_t>(ci)];
+    StagePlan st;
+    st.card = ci;
+    st.layer_begin = 0;
+    st.layer_end = NL;
+    st.is_peer_tier = true;
+    st.fixed = std::min<uint64_t>(peer_fixed_base, cd.vram / 4);
+    st.dense = 0;
+    st.state = 0;
+    st.tree = 0;
+    st.mtp = 0;
+    st.workspace = 0;
+    avail_exps[static_cast<size_t>(k)] = (cd.vram > st.fixed) ? (cd.vram - st.fixed) : 0ull;
+    stages[static_cast<size_t>(k)] = st;
+  }
+
+  // Apply optional per-card expert VRAM caps.
+  for (int k = 0; k < K; ++k) {
+    const int ci = ranked[static_cast<size_t>(k)];
+    if (static_cast<size_t>(ci) < in.expert_vram_caps_gb.size()) {
+      const double cap = in.expert_vram_caps_gb[static_cast<size_t>(ci)];
+      if (std::isfinite(cap) && cap >= 0.0) {
+        const double scaled = cap * 1e9;
+        const uint64_t cap_b = (!std::isfinite(scaled) || scaled >= static_cast<double>(std::numeric_limits<uint64_t>::max()))
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : static_cast<uint64_t>(scaled);
+        avail_exps[static_cast<size_t>(k)] = std::min<uint64_t>(avail_exps[static_cast<size_t>(k)], cap_b);
+      }
+    }
+  }
+
+  // Fill hottest experts onto Primary first (up to avail_exps[0] or explicit gpu_share[0]),
+  // then warm experts onto Peer 1..K-1 in descending speed order.
+  std::vector<double> explicit_share;
+  if (in.gpu_share.size() == in.cards.size()) {
+    for (int ci : ranked) explicit_share.push_back(in.gpu_share[static_cast<size_t>(ci)]);
+  } else if (in.gpu_share.size() == static_cast<size_t>(K)) {
+    explicit_share = in.gpu_share;
+  }
+
+  uint64_t rem_exp = experts_all;
+  if (!explicit_share.empty()) {
+    std::vector<double> spds(static_cast<size_t>(K), 1.0);
+    for (int k = 0; k < K; ++k) spds[static_cast<size_t>(k)] = std::max(0.1, in.cards[static_cast<size_t>(ranked[static_cast<size_t>(k)])].speed);
+    const auto weights = compute_vram_capped_expert_weights(avail_exps, spds, experts_all, explicit_share);
+    uint64_t assigned = 0;
+    for (int k = 0; k < K; ++k) {
+      const uint64_t want = (k == K - 1)
+                                ? (experts_all > assigned ? experts_all - assigned : 0ull)
+                                : std::min<uint64_t>(experts_all - assigned,
+                                                     static_cast<uint64_t>(std::llround(static_cast<double>(experts_all) * weights[static_cast<size_t>(k)])));
+      stages[static_cast<size_t>(k)].expert_total = want;
+      stages[static_cast<size_t>(k)].expert_vram = std::min<uint64_t>(avail_exps[static_cast<size_t>(k)], want);
+      assigned += want;
+    }
+  } else {
+    for (int k = 0; k < K; ++k) {
+      const uint64_t take = std::min<uint64_t>(rem_exp, avail_exps[static_cast<size_t>(k)]);
+      stages[static_cast<size_t>(k)].expert_vram = take;
+      stages[static_cast<size_t>(k)].expert_total = take;
+      rem_exp -= take;
+    }
+    // Any remaining cold experts beyond aggregate GPU VRAM stay on Primary's host-RAM S3 overflow tier.
+    if (rem_exp > 0) {
+      stages[0].expert_total += rem_exp;
+    }
+  }
+
+  // If Primary alone holds 100% of experts (all peer tiers received 0 experts), Peer mode is redundant:
+  // single-card execution on Primary is strictly faster and uses fewer GPUs.
+  uint64_t peer_assigned = 0;
+  for (int k = 1; k < K; ++k) peer_assigned += stages[static_cast<size_t>(k)].expert_total;
+  if (peer_assigned == 0 && experts_all > 0) {
+    out.fits = false;
+    out.why = "primary GPU fits 100% of experts alone; peer expert tier unnecessary";
+    return out;
+  }
+
+  // Cost model using Zipfian hit curve h(f): Primary serves hottest h(f0) locally with 0 hop;
+  // each Peer serves cumulative incremental hit fraction (h(cum) - h(prev_cum)) with zero-hit skip + MappedHostZeroSync.
+  const double prim_spd = std::max(0.1, prim.speed);
+  const double dense_ms0 =
+      static_cast<double>(st0.dense) / (in.dense_gbs * prim_spd * 1e6) +
+      static_cast<double>(NL) * (in.layer_us * 1e-3);
+
+  double cum_f = 0.0;
+  double prev_h = 0.0;
+  double prim_exp_ms = 0.0;
+  double max_peer_ms = 0.0;
+  for (int k = 0; k < K; ++k) {
+    auto& st = stages[static_cast<size_t>(k)];
+    const CardIn& cd = in.cards[static_cast<size_t>(st.card)];
+    st.expert_share = (experts_all > 0) ? (static_cast<double>(st.expert_total) / static_cast<double>(experts_all)) : 0.0;
+    st.resident = (st.expert_total > 0) ? (static_cast<double>(st.expert_vram) / static_cast<double>(st.expert_total)) : 1.0;
+    const double f_vram = (experts_all > 0) ? (static_cast<double>(st.expert_vram) / static_cast<double>(experts_all)) : 0.0;
+    cum_f = std::min(1.0, cum_f + f_vram);
+    const double cur_h = (cum_f >= 0.999999) ? 1.0 : interp(in.hit, cum_f);
+    const double hit_slice = std::max(0.0, cur_h - prev_h);
+    prev_h = cur_h;
+    st.hit = (k == 0) ? cur_h : st.resident;
+    const double spd = std::max(0.1, cd.speed);
+    if (k == 0) {
+      prim_exp_ms = (routed_active_bytes * hit_slice) / (in.dense_gbs * spd * 1e6);
+      st.dense_ms = dense_ms0 + prim_exp_ms;
+    } else if (st.expert_vram > 0) {
+      // Zero-hit skip: probability that at least 1 of n_used routed experts lands on this peer tier.
+      const double p_active_layer = 1.0 - std::pow(std::clamp(1.0 - hit_slice, 0.0, 1.0),
+                                                   static_cast<double>(std::max(1, in.n_used)));
+      const double link_bw = std::max(4.0, std::min(prim.link_gbs, cd.link_gbs));
+      // MappedHostZeroSync round-trip (~14 us) + small FP16 activation vector (~16 KB/row).
+      const double hop_per_layer_ms =
+          p_active_layer * (0.014 + (static_cast<double>(std::max(1, in.rows)) * 16384.0) / (link_bw * 1e6));
+      const double compute_ms = (routed_active_bytes * hit_slice) / (in.dense_gbs * spd * 1e6);
+      st.dense_ms = compute_ms + static_cast<double>(NL) * hop_per_layer_ms;
+      max_peer_ms = std::max(max_peer_ms, st.dense_ms);
+    }
+  }
+
+  // Cold overflow beyond aggregate GPU VRAM (if any) pulls over Primary's host link.
+  if (cum_f < 0.999999 && experts_all > 0) {
+    const double miss_bytes = (1.0 - prev_h) * routed_active_bytes;
+    stages[0].miss_ms = miss_bytes / (std::max(0.5, prim.link_gbs) * 1e6);
+  }
+
+  out.stages = std::move(stages);
+  out.fits = true;
+  // Primary dense runs sequentially with overlapped max(primary_experts, peer_experts) + cold misses.
+  out.token_ms = dense_ms0 + std::max(prim_exp_ms, max_peer_ms) + out.stages[0].miss_ms;
+  populate_plan_route_summary(in, out);
+  evaluate_startup_budget(in, out);
   return out;
 }
 
@@ -1586,6 +1906,7 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
   if (order.size() < 2) return ParallelMode::Pipeline;
   if (req == ParallelMode::Pipeline) return ParallelMode::Pipeline;
   if (req == ParallelMode::TpEp) return ParallelMode::TpEp;
+  if (req == ParallelMode::Peer) return ParallelMode::Peer;
 
   const size_t K = order.size();
   const bool valid_nv_k = (K == 2 || K == 4 || K == 8);
@@ -1606,9 +1927,9 @@ ParallelMode select_parallel_mode(const PlanIn& in, const std::vector<int>& orde
       max_v = std::max(max_v, cd.vram);
     }
     const bool fast_pcie = (min_link >= 6.0);
-    // When standalone DFlash2/DMTP is active (`prefer_tp_for_dflash2`), `full_vram` already guarantees the smallest
-    // card fits 100% of its expert slice — allow heterogeneous VRAM (e.g. 16+32 GB PCIe) if compute speed matches.
-    const bool hom_vram = in.prefer_tp_for_dflash2 ||
+    // When standalone DFlash2/DMTP or explicit `--gpu-share` is active, Asymmetric EP guarantees each card
+    // fits 100% of its expert slice without overflowing smaller GPUs.
+    const bool hom_vram = in.prefer_tp_for_dflash2 || !in.gpu_share.empty() ||
                           (max_v > 0 && static_cast<double>(min_v) >= 0.85 * static_cast<double>(max_v));
     const bool hom_spd = (max_spd > 0.0 && min_spd >= 0.70 * max_spd);
     if (fast_pcie && hom_vram && hom_spd) return ParallelMode::TpEp;
@@ -1753,6 +2074,7 @@ PlanOut plan_dual_tpep_pair(const PlanIn& in, const std::vector<int>& isl_a, con
     }
   }
   if (best.fits) evaluate_startup_budget(in, best);
+  populate_plan_route_summary(in, best);
   return best;
 }
 
@@ -1807,6 +2129,7 @@ PlanOut plan_hybrid_prefix_island(const PlanIn& in, const std::vector<int>& pref
     }
   }
   if (best.fits) evaluate_startup_budget(in, best);
+  populate_plan_route_summary(in, best);
   return best;
 }
 
@@ -1865,6 +2188,7 @@ PlanOut plan_hybrid_prefix_dual_tpep(const PlanIn& in, const std::vector<int>& p
     }
   }
   if (best.fits) evaluate_startup_budget(in, best);
+  populate_plan_route_summary(in, best);
   return best;
 }
 
@@ -1883,7 +2207,7 @@ bool better_global_plan(const PlanIn& in, const PlanOut& cand, const PlanOut& cu
   // tap layers on one rank and activate DFlash2 (+47-80% over PP @embedded MTP), whereas PP/Hybrid cannot attach it.
   auto eff_ms = [&](const PlanOut& p) -> double {
     if (!in.prefer_tp_for_dflash2) return p.token_ms;
-    const bool d2_ok = (p.stages.size() == 1 || p.mode == ParallelMode::TpEp);
+    const bool d2_ok = (p.stages.size() == 1 || p.mode == ParallelMode::TpEp || p.mode == ParallelMode::Peer);
     return d2_ok ? (p.token_ms * 0.70) : p.token_ms;
   };
   const double c_eff = eff_ms(cand);
@@ -1911,6 +2235,9 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
       ParallelMode parsed = ParallelMode::Auto;
       if (try_parse_parallel_mode(env_pm, parsed)) req = parsed;
     }
+  }
+  if (pool.size() >= 2 && req == ParallelMode::Peer) {
+    return plan_peer_expert_tier(in, pool);
   }
   if (pool.size() >= 2 && req == ParallelMode::TpEp) {
     PlanOut p = plan_tp_ep(in, pool);
@@ -1959,6 +2286,7 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
   }
 
   if (pool.size() < 2 || req == ParallelMode::Pipeline || (req == ParallelMode::Auto && !allow_auto_tpep)) {
+    populate_plan_route_summary(in, best);
     return best;
   }
 
@@ -2165,6 +2493,33 @@ PlanOut select_optimal_auto_plan(const PlanIn& in, const std::vector<int>& pool,
     }
   }
 
+  // Family 5: Basalt-inspired Primary + Peer Expert Tier (`ParallelMode::Peer`) for strongly asymmetric
+  // mixed-generation / mixed-tier rigs (e.g. RTX 5090 + RTX 3060, RTX 4090 + RTX 3060, A100 + T4) where
+  // keeping Dense+KV+Head+DFlash2+hot experts on the flagship Primary GPU avoids slowing dense compute down
+  // to the weaker card while still harvesting 100% of the secondary card's VRAM as a warm expert tier.
+  // Never add a slower peer GPU when a single GPU already fits 100% in VRAM under `allow_subset`.
+  const bool single_card_already_full =
+      allow_subset && best.fits && best.stages.size() == 1 && all_stages_full_resident(best);
+  if (req == ParallelMode::Auto && pool.size() >= 2 && !single_card_already_full) {
+    double min_spd = 1e9, max_spd = 0.0;
+    for (int ci : pool) {
+      const double sp = std::max(0.1, in.cards[static_cast<size_t>(ci)].speed);
+      min_spd = std::min(min_spd, sp);
+      max_spd = std::max(max_spd, sp);
+    }
+    if (max_spd > 0.0 && min_spd < 0.55 * max_spd) {
+      PlanOut peer_cand = plan_peer_expert_tier(in, pool);
+      if (peer_cand.fits) {
+        if (all_stages_full_resident(peer_cand)) {
+          consider(std::move(peer_cand));
+        } else if ((!best.fits || !all_stages_full_resident(best)) && better_global_plan(in, peer_cand, best)) {
+          best = std::move(peer_cand);
+        }
+      }
+    }
+  }
+
+  populate_plan_route_summary(in, best);
   return best;
 }
 
@@ -2537,16 +2892,22 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
   ParallelMode req_pm = ParallelMode::Auto;
   if (const char* env_pm = std::getenv("VX_PARALLEL_MODE"); env_pm && *env_pm) {
     if (!try_parse_parallel_mode(env_pm, req_pm))
-      fail("VX_PARALLEL_MODE={}: expected auto, pp, tp_ep, or hybrid", env_pm);
+      fail("VX_PARALLEL_MODE={}: expected auto, pp/split, tp_ep, hybrid, or peer", env_pm);
+  }
+  const std::string gpu_mode_opt = o.count("gpu-mode") ? get("gpu-mode", "") : std::string{};
+  if (!gpu_mode_opt.empty()) {
+    if (!try_parse_parallel_mode(gpu_mode_opt, req_pm))
+      fail("--gpu-mode {}: expected auto, pp, split, tp_ep, hybrid, or peer", gpu_mode_opt);
   }
   if (o.count("parallel")) {
     const std::string pm_str = get("parallel", "");
     if (!pm_str.empty()) {
       const bool numeric = std::all_of(pm_str.begin(), pm_str.end(), [](unsigned char ch) { return ch >= '0' && ch <= '9'; });
       if (!numeric && !try_parse_parallel_mode(pm_str, req_pm))
-        fail("--parallel {}: expected auto, pp, tp_ep, hybrid, or a replica count", pm_str);
+        fail("--parallel {}: expected auto, pp, split, tp_ep, hybrid, peer, or a replica count", pm_str);
     }
   }
+  const std::vector<double> gpu_share_opt = parse_gpu_share_str(get("gpu-share", ""));
   std::vector<std::pair<int, int>> ranges;
   std::vector<int> chosen_order(static_cast<size_t>(n));
   for (int i = 0; i < n; ++i) chosen_order[static_cast<size_t>(i)] = i;
@@ -2790,6 +3151,7 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
     in.host_physical_cores = ci_auto.physical_cores;
     in.topo_pairs = mtopo.pairs;
     in.parallel_mode = req_pm;
+    in.gpu_share = gpu_share_opt;
     {
       const auto d2m_opt = platform::env_utf8("VX_DFLASH2_MODEL");
       // Only S2 callers (spec_cfg != nullptr with allow_dflash2) ever attach a DFlash2 session;
@@ -2974,6 +3336,22 @@ PipelineConfig pipeline_from_options(const std::map<std::string, std::string>& o
       }
       if (!quiet_preselect) {
         std::printf("s7 planner (auto hybrid): %s\n", opt_plan.describe(in).c_str());
+      }
+    } else if ((req_pm == ParallelMode::Peer || (opt_plan.fits && opt_plan.mode == ParallelMode::Peer)) &&
+               (req_pm == ParallelMode::Peer ? full_pool.size() : opt_plan.stages.size()) >= 2) {
+      PlanOut peer_p = (req_pm == ParallelMode::Peer)
+                           ? ((opt_plan.fits && opt_plan.mode == ParallelMode::Peer) ? std::move(opt_plan) : plan_peer_expert_tier(in, full_pool))
+                           : std::move(opt_plan);
+      if (!peer_p.fits) fail("--parallel peer: {}", peer_p.why);
+      pc.mode = ParallelMode::Peer;
+      if (!quiet_preselect) {
+        std::printf("s7 planner (peer): %s\n", peer_p.describe(in).c_str());
+      }
+      chosen_order.clear();
+      ranges.clear();
+      for (const auto& st : peer_p.stages) {
+        chosen_order.push_back(st.card);
+        ranges.emplace_back(st.layer_begin, st.layer_end);
       }
     } else if ((req_pm == ParallelMode::TpEp || (opt_plan.fits && opt_plan.mode == ParallelMode::TpEp)) &&
                (req_pm == ParallelMode::TpEp ? full_pool.size() : opt_plan.stages.size()) >= 2) {

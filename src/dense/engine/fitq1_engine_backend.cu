@@ -1392,24 +1392,24 @@ class Fitq1EngineBackend final : public EngineBackend {
     AXD_F1_CK(cudaMallocHost(&h_slots_glob_pin_, slot_buf_cap * sizeof(int32_t)));
     AXD_F1_CK(cudaMallocHost(&h_tree_mask_pin_, bcap * sizeof(uint32_t)));
     AXD_F1_CK(cudaMallocHost(&h_step_meta_pin_, sizeof(Fitq1StepMeta)));
-    if (max_slots_ > 1) {
-      AXD_F1_CK(cudaMalloc(&d_batch_seqs_swa_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMalloc(&d_batch_seqs_glob_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMalloc(&d_tok_seq_id_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_src_swa_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_swa_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_src_glob_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_glob_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMalloc(&d_gather_rows_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_swa_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_seqs_glob_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
-      AXD_F1_CK(cudaMallocHost(&h_tok_seq_id_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_swa_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_swa_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_glob_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_glob_pin_, bcap * sizeof(int32_t)));
-      AXD_F1_CK(cudaMallocHost(&h_gather_rows_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
-    }
+    // Always allocate lightweight batch-descriptor buffers so PipelineEngineBackend::decode_one /
+    // evaluate_tree and single-slot evaluate_batch work safely even when max_slots_ == 1.
+    AXD_F1_CK(cudaMalloc(&d_batch_seqs_swa_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMalloc(&d_batch_seqs_glob_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMalloc(&d_tok_seq_id_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_src_swa_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_swa_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_src_glob_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_batch_commit_dst_glob_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMalloc(&d_gather_rows_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_seqs_swa_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_seqs_glob_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(kern::gpu::BatchSeqDesc)));
+    AXD_F1_CK(cudaMallocHost(&h_tok_seq_id_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_swa_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_swa_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_src_glob_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_batch_commit_dst_glob_pin_, bcap * sizeof(int32_t)));
+    AXD_F1_CK(cudaMallocHost(&h_gather_rows_pin_, static_cast<size_t>(kMaxBatchSlots) * sizeof(int32_t)));
 
     if (const char* cg = std::getenv("VXD_DISABLE_CUDA_GRAPH"); cg && cg[0] == '1') {
       cuda_graph_disabled_ = true;
@@ -2855,7 +2855,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   void commit_batch_paths(std::span<const BatchSlotCommit> commits) override {
     if (commits.empty()) return;
-    if (max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0) {
+    if (max_slots_ == 1 && commits.size() == 1 && commits[0].slot_id == 0 && last_batch_recs_.empty()) {
       commit_tree_path(commits[0].accepted_nodes);
       return;
     }
@@ -2972,6 +2972,7 @@ class Fitq1EngineBackend final : public EngineBackend {
             d_batch_commit_src_glob_, d_batch_commit_dst_glob_, n_glob);
       }
     }
+    last_batch_recs_.clear();
     stats_.decode_tokens += total_accepted;
   }
 

@@ -107,7 +107,7 @@ Notes:
     or set VX_CUBLAS_LIB).
   - On 8-12 GB RTX 3060 / 3060 Ti / 3070 / 3080 cards, single-user serving defaults
     to 1 slot with 8K-16K context out of the box. Override with --slots N --ctx N.
-  - Documentation: https://github.com/wjsghk7664/cudaxceed
+  - Documentation: https://github.com/wjsghk7664/CUDAXceed
 "@
 Set-Content -Path (Join-Path $StageDir "README-Windows.txt") -Value $WinReadme -Encoding UTF8
 

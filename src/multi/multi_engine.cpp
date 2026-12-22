@@ -25,9 +25,12 @@
 #include <immintrin.h>
 #endif
 
+#include "arch/rank_route.h"
 #include "core/error.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/kcommon.cuh"
 #include "multi/peer_lifetime.h"
+#include "multi/peer_link_policy.h"
 #include "plan/ledger.h"
 #include "plan/loss_identity.h"
 #include "serve/sha256.h"
@@ -566,11 +569,8 @@ MultiEngine::MultiEngine(const gguf::ModelFiles& mf, const model::ModelBinding& 
               const int da = cfg_.stages[a].device;
               const int db = cfg_.stages[b].device;
               if (da == db) continue;
-              int ok = 0, native_atomic = 0;
-              if (cudaDeviceCanAccessPeer(&ok, da, db) != cudaSuccess || !ok ||
-                  cudaDeviceGetP2PAttribute(&native_atomic, cudaDevP2PAttrNativeAtomicSupported, da, db) != cudaSuccess ||
-                  !native_atomic) {
-                (void)cudaGetLastError();
+              const auto dec = probe_live_pair_link(da, db, /*p2p_force_on=*/false, /*p2p_force_off=*/false);
+              if (!dec.is_nvlink) {
                 tp_host = true;
               }
             }
@@ -1711,6 +1711,30 @@ std::string MultiEngine::load_report() const {
   } else {
     s += std::format("pipeline: {} stage(s), links checked (pattern through every inbox slot), load {:.1f} s\n",
                      st_.size(), t_load_);
+  }
+  if (!cfg_.stages.empty()) {
+    std::vector<arch::RankRoute> routes;
+    routes.reserve(cfg_.stages.size());
+    for (size_t k = 0; k < cfg_.stages.size(); ++k) {
+      const int dev = cfg_.stages[k].device;
+      const auto info = gpu::query_device_exec_info(dev);
+      cudaDeviceProp prop{};
+      std::string dname;
+      if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) dname = prop.name;
+      (void)cudaGetLastError();
+      routes.push_back(arch::resolve_rank_route(
+          arch::ModelFamily::Qwen4Exp, static_cast<int>(k), dev,
+          info.cc_major, info.cc_minor, info.sm_count, info.max_optin_smem,
+          cfg_.stages[k].card_vram, /*vram_bw_gbs=*/0.0, dname));
+    }
+    const auto cs = arch::summarize_cluster_routes(std::move(routes));
+    std::string links;
+    for (size_t k = 0; k + 1 < cfg_.stages.size(); ++k) {
+      const auto lk = probe_live_pair_link(cfg_.stages[k].device, cfg_.stages[k + 1].device, false, false);
+      if (!links.empty()) links += ", ";
+      links += std::format("s{}->s{}:{}", k, k + 1, peer_link_kind_name(lk.kind));
+    }
+    s += cs.format_report(parallel_mode_name(cfg_.mode), links.empty() ? "single-stage" : links.c_str());
   }
   return s;
 }

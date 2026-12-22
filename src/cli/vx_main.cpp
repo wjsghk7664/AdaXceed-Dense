@@ -34,7 +34,9 @@
 #endif
 
 #include "arch/execution_tier.h"
+#include "arch/rank_route.h"
 #include "core/env_registry.h"
+#include "multi/peer_link_policy.h"
 #if defined(CX_ENABLE_DS41)
 #include "ds41/ds41_config.h"
 #include "ds41/ds41_remote_aux.h"
@@ -123,7 +125,7 @@ const std::set<std::string> kMainValueOpts = {
     "stage-stop-gap", "stage-link", "choice-out", "device", "expert-vram-gb", "expert-ram-gb",
     "vram-margin-gb", "popularity", "pull-ctas", "load-threads", "load-cpus", "ple-cache-gb",
     "ple-io-threads", "stop-ids", "max-active", "registry-json", "kl-dump", "tokens-out", "dump-kv",
-    "stages", "split", "parallel", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
+    "stages", "split", "parallel", "gpu-mode", "gpu-share", "draft", "draft-depth", "drafter", "dflash", "draft-vocab", "mtp-resident", "arm", "reps", "prefill-ws-mb", "route-tau", "pf-far-topk", "pf-far-near",
     "lang-guard", "lang-profile"};
 
 Args parse(int argc, char** argv, int from, const std::set<std::string>& flags) {
@@ -2239,7 +2241,7 @@ void usage() {
       "  vx plan <model.gguf> [--cards 32,16|2x16 --ram GB] [--probe] [--notice] [--ctx N] [--kv f16|k32|f32|i8|q4] [--mtp-gb X] [--bw-cpu GB/s]\n"
       "  vx stage-plan <model.gguf> --cards D0,D1,.. | --what-if 16x8,32x8,.. [--max-context N] [--max-requests N] [--keep K]\n"
       "  vx stage-trial <model.gguf> --cards D0,D1,.. --prompts FILE[,..] [--bench N] [--keep K] [--choice-out FILE]\n"
-      "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel auto|pp|tp_ep|hybrid] [--kv f16|k32|f32|i8|q4]\n"
+      "  vx split <model.gguf> [--stages auto|0,1] [--split auto] [--parallel|--gpu-mode auto|pp|split|tp_ep|hybrid|peer] [--gpu-share 70:30] [--kv f16|k32|f32|i8|q4]\n"
       "  vx run <model.gguf> --prompts FILE[,..] [--gen N] [--batch] [--bench N] [--stages 0,1] [--kv f16|k32|f32|i8|q4] [--kv-ram]\n"
       "  vx gpu-kcheck <model.gguf>|--synthetic [--device D] [--rows N]\n"
       "  vx serve <model.gguf> [--host 127.0.0.1] [--port 8080] [--drafter <vxd>] [--kv f16|k32|f32|i8|q4] [--kv-ram] [--max-active N]\n"
@@ -2253,7 +2255,7 @@ void usage() {
       "  vx pull [<preset|owner/repo>] [--list] [--dir DIR] [--check] [--yes]\n"
       "  vx ds41-aux-worker [--bind 0.0.0.0] [--port 29410] [--gpus 0,1,2] [--once]\n"
       "  vx env [--json FILE|-]                         list supported public VX_* environment variables\n"
-      "  vx arch-matrix [--json FILE|-]                 show compiled Architecture x Model support matrix\n"
+      "  vx arch-matrix [--live] [--json FILE|-]        show compiled Architecture x Model support matrix & live GPU routes\n"
       "  vx version | --version | -V\n");
 }
 
@@ -2355,8 +2357,9 @@ int cmd_env(const Args& a) {
 int cmd_arch_matrix(const Args& a) {
   if (!a.pos.empty()) fail("vx arch-matrix: unexpected positional argument '{}'", a.pos.front());
   for (const auto& [k, _] : a.opt) {
-    if (k != "json") fail("vx arch-matrix: unsupported option '--{}'", k);
+    if (k != "json" && k != "live") fail("vx arch-matrix: unsupported option '--{}'", k);
   }
+  const bool live = a.has("live");
   struct FamRow { vx::arch::ModelFamily fam; const char* id; const char* label; };
   struct ArchCol { int maj; int min; const char* id; const char* label; };
   static constexpr FamRow kFams[] = {
@@ -2411,6 +2414,54 @@ int cmd_arch_matrix(const Args& a) {
     const auto s3 = vx::arch::query_model_support(f.fam, 8, 9);
     std::printf("%-28s %-20s %-20s %-22s %-20s\n",
                 f.label, s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug);
+  }
+  if (live) {
+    vx::probe::Options po;
+    po.measure_memory = false;
+    po.measure_links = false;
+    auto pr = vx::probe::probe_host(po);
+#if defined(VX_HAVE_CUDA)
+    vx::probe::probe_gpus(pr, po);
+#else
+    vx::probe::probe_gpus_driver_fallback(pr, po);
+#endif
+    std::printf("\nLive Hardware Per-GPU Independent Routes (%zu GPU%s detected):\n",
+                pr.gpus.size(), pr.gpus.size() == 1 ? "" : "s");
+    if (pr.gpus.empty()) {
+      std::printf("  (no CUDA GPUs detected on this host)\n");
+    } else {
+      for (const auto& f : kFams) {
+        std::vector<vx::arch::RankRoute> routes;
+        routes.reserve(pr.gpus.size());
+        for (size_t idx = 0; idx < pr.gpus.size(); ++idx) {
+          const auto& g = pr.gpus[idx];
+          routes.push_back(vx::arch::resolve_rank_route(
+              f.fam, static_cast<int>(idx), g.index, g.cc_major, g.cc_minor,
+              g.sm_count, /*optin_smem_bytes=*/0, g.vram_total, /*vram_bw_gbs=*/0.0, g.name));
+        }
+        const auto cs = vx::arch::summarize_cluster_routes(std::move(routes));
+        std::string link_info = "single-GPU";
+        if (pr.gpus.size() >= 2) {
+          link_info.clear();
+          for (size_t i = 0; i + 1 < pr.gpus.size(); ++i) {
+            vx::multi::PairLinkInput pli{};
+            pli.dev_a = pr.gpus[i].index;
+            pli.dev_b = pr.gpus[i + 1].index;
+            pli.cc_a = pr.gpus[i].cc_major * 10 + pr.gpus[i].cc_minor;
+            pli.cc_b = pr.gpus[i + 1].cc_major * 10 + pr.gpus[i + 1].cc_minor;
+#if defined(VX_HAVE_CUDA)
+            const auto dec = vx::multi::probe_live_pair_link(pli.dev_a, pli.dev_b, false, false);
+#else
+            const auto dec = vx::multi::evaluate_pair_link(pli);
+#endif
+            if (!link_info.empty()) link_info += ", ";
+            link_info += std::format("GPU{}<->GPU{}:{}", pli.dev_a, pli.dev_b, vx::multi::peer_link_kind_name(dec.kind));
+          }
+        }
+        const std::string rep = cs.format_report(f.id, link_info.c_str());
+        std::fwrite(rep.data(), 1, rep.size(), stdout);
+      }
+    }
   }
   return 0;
 }
@@ -2499,7 +2550,7 @@ int main(int argc, char** argv) {
       usage();
       return 1;
     }
-    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "help"};
+    const std::set<std::string> flags = {"no-mem", "no-link", "no-gpu", "no-prefill", "probe", "remeasure", "tensors", "lookahead", "skip-renorm", "batch", "check-invariance", "timing", "synthetic", "registry", "stage2", "ple-map", "drop-file-cache", "allow-hdd", "notice", "raw", "think", "once", "live", "help"};
     const Args a = parse(argc, argv, 2, flags);
     if (a.has("help")) {
       usage();

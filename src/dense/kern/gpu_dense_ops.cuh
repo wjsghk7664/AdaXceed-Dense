@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 
+#include "gpu/device_ctx.cuh"
 #include "kern/arch_policy.cuh"
 #include "model/dense_model.h"
 
@@ -2738,20 +2739,11 @@ inline void launch_flash_attention(
     const int32_t* d_prefix_len_ptr = nullptr,
     FlashSpecDeferCombine* defer_combine = nullptr,
     const int32_t* d_block_table = nullptr) {
-  static int cached_cc = 0;
-  static int cached_cc_min = 0;
-  static int cached_sms = 0;
-  if (cached_cc == 0) {
-    int dev = 0;
-    (void)cudaGetDevice(&dev);
-    int maj = 7, min_v = 0, sms = 28;
-    if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) maj = 7;
-    if (cudaDeviceGetAttribute(&min_v, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || min_v < 0) min_v = 0;
-    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sms <= 0) sms = 28;
-    cached_cc = maj;
-    cached_cc_min = min_v;
-    cached_sms = sms;
-  }
+  const auto dev_info = vx::gpu::query_device_exec_info();
+  const int dev = dev_info.device;
+  const int cached_cc = dev_info.cc_major;
+  const int cached_cc_min = dev_info.cc_minor;
+  const int cached_sms = dev_info.sm_count;
   if (M >= 16 && d_tree_mask == nullptr && d_kv_slots == nullptr && d_prefix_len_ptr == nullptr &&
       head_dim <= FlashPrefillWmmaSmem::kMaxD && (head_dim % 16 == 0) &&
       n_head_kv > 0 && (n_head % n_head_kv == 0) && cached_cc >= 7) {
@@ -2760,11 +2752,11 @@ inline void launch_flash_attention(
     const dim3 grid(static_cast<unsigned>(n_head_kv),
                     static_cast<unsigned>((total_q + FlashPrefillWmmaSmem::kBQ - 1) / FlashPrefillWmmaSmem::kBQ));
     if (cached_cc >= 8 && head_dim == 128) {
-      static bool sm86_attr_set = false;
-      if (!sm86_attr_set) {
+      static vx::gpu::PerDeviceOnce sm86_attr_done;
+      if (sm86_attr_done.needs_init(dev, stream)) {
         (void)cudaFuncSetAttribute(k_flash_prefill_m16n8k16_d128_sm86<KV_INT8>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        sm86_attr_set = true;
+        sm86_attr_done.mark_done(dev);
       }
       const dim3 sm86_grid(static_cast<unsigned>(n_head_kv),
                            static_cast<unsigned>((total_q + 127) / 128));
@@ -2775,11 +2767,11 @@ inline void launch_flash_attention(
       return;
     }
     if (cached_cc == 7 && cached_cc_min == 0 && head_dim == 128 && d_block_table == nullptr) {
-      static bool sm70_attr_set = false;
-      if (!sm70_attr_set) {
+      static vx::gpu::PerDeviceOnce sm70_attr_done;
+      if (sm70_attr_done.needs_init(dev, stream)) {
         (void)cudaFuncSetAttribute(k_flash_prefill_m8n8k4_d128_sm70<KV_INT8>,
                                    cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        sm70_attr_set = true;
+        sm70_attr_done.mark_done(dev);
       }
       const dim3 sm70_grid(static_cast<unsigned>(n_head_kv),
                            static_cast<unsigned>((total_q + 127) / 128));
@@ -2790,8 +2782,8 @@ inline void launch_flash_attention(
       return;
     }
     constexpr size_t smem_bytes = sizeof(FlashPrefillWmmaSmem);
-    static bool attr_set = false;
-    if (!attr_set) {
+    static vx::gpu::PerDeviceOnce attr_done;
+    if (attr_done.needs_init(dev, stream)) {
       auto cfg_fn = [&](auto fn_ptr) {
         (void)cudaFuncSetAttribute(fn_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         if (smem_bytes >= 48 * 1024) {
@@ -2802,7 +2794,7 @@ inline void launch_flash_attention(
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 0>);
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 8>);
       cfg_fn(k_flash_prefill_wmma_gqa<KV_INT8, 16>);
-      attr_set = true;
+      attr_done.mark_done(dev);
     }
     if (head_dim == 128) {
       k_flash_prefill_wmma_gqa<KV_INT8, 8><<<grid, 128, smem_bytes, stream>>>(
@@ -2826,15 +2818,11 @@ inline void launch_flash_attention(
   // Exact 0.0e+00 M=1 vs M=16 parity + 8x KV reuse + Split-KV (up to 16 splits) + 100% CUDA-Graph safe!
   if (cached_cc >= 8 && head_dim == 128 && M >= 1 && M <= 32 && d_positions != nullptr &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
-    static bool spec_c100_set = false;
-    if (!spec_c100_set) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                cap_st == cudaStreamCaptureStatusNone)) {
-        (void)cudaFuncSetAttribute(k_flash_spec_m16n8k16_d128_sm86<KV_INT8>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        spec_c100_set = true;
-      }
+    static vx::gpu::PerDeviceOnce spec_c100_done;
+    if (spec_c100_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(k_flash_spec_m16n8k16_d128_sm86<KV_INT8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      spec_c100_done.mark_done(dev);
     }
     const int gqa = n_head / n_head_kv;
     const int total_q = M * gqa;
@@ -3963,18 +3951,9 @@ static __global__ void __launch_bounds__(256, 2) k_flash_batch_prefill_m16n8k16_
 inline int compute_flash_batch_splits(int total_M, int n_seqs, int max_seq_toks, int max_prefix_len,
                                       int n_head, int n_head_kv, int head_dim,
                                       bool is_sliding, int sliding_window) {
-  static int cached_cc = -1;
-  static int cached_sms = 28;
-  if (cached_cc < 0) {
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      cached_cc = prop.major;
-      cached_sms = std::max(1, prop.multiProcessorCount);
-    } else {
-      cached_cc = 7;
-    }
-  }
+  const auto dev_info = vx::gpu::query_device_exec_info();
+  const int cached_cc = dev_info.cc_major;
+  const int cached_sms = dev_info.sm_count;
   if (!(cached_cc >= 8 && head_dim == 128 && n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 &&
         n_head_kv > 0 && (n_head % n_head_kv == 0))) {
     return 1;
@@ -4018,30 +3997,17 @@ inline void launch_flash_attention_batch(
     const int32_t* d_block_tables = nullptr,
     int block_table_stride = 0) {
   if (defer_combine) *defer_combine = FlashSpecDeferCombine{};
-  static int cached_cc = -1;
-  static int cached_sms = 28;
-  if (cached_cc < 0) {
-    int dev = 0;
-    cudaDeviceProp prop{};
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-      cached_cc = prop.major;
-      cached_sms = std::max(1, prop.multiProcessorCount);
-    } else {
-      cached_cc = 7;
-    }
-  }
+  const auto dev_info = vx::gpu::query_device_exec_info();
+  const int dev = dev_info.device;
+  const int cached_cc = dev_info.cc_major;
   // Batched Multi-Sequence Causal Prefill fast path (`max_seq_toks > 32`, `tree_mask == nullptr`, Ampere `head_dim == 128`)!
   if (cached_cc >= 8 && head_dim == 128 && d_tree_mask == nullptr && n_seqs >= 1 && max_seq_toks > 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
-    static bool batch_pf_c100_set = false;
-    if (!batch_pf_c100_set) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                cap_st == cudaStreamCaptureStatusNone)) {
-        (void)cudaFuncSetAttribute(k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        batch_pf_c100_set = true;
-      }
+    static vx::gpu::PerDeviceOnce batch_pf_c100_done;
+    if (batch_pf_c100_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(k_flash_batch_prefill_m16n8k16_d128_sm86<KV_INT8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      batch_pf_c100_done.mark_done(dev);
     }
     const int gqa = n_head / n_head_kv;
     const int tiles_per_seq = (max_seq_toks * gqa + 127) / 128;
@@ -4055,15 +4021,11 @@ inline void launch_flash_attention_batch(
   }
   if (cached_cc >= 8 && head_dim == 128 && n_seqs >= 1 && max_seq_toks >= 1 && max_seq_toks <= 32 &&
       n_head_kv > 0 && (n_head % n_head_kv == 0)) {
-    static bool batch_c100_set = false;
-    if (!batch_c100_set) {
-      cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-      if (stream == nullptr || (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess &&
-                                cap_st == cudaStreamCaptureStatusNone)) {
-        (void)cudaFuncSetAttribute(k_flash_batch_m16n8k16_d128_sm86<KV_INT8>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-        batch_c100_set = true;
-      }
+    static vx::gpu::PerDeviceOnce batch_c100_done;
+    if (batch_c100_done.needs_init(dev, stream)) {
+      (void)cudaFuncSetAttribute(k_flash_batch_m16n8k16_d128_sm86<KV_INT8>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+      batch_c100_done.mark_done(dev);
     }
     const int gqa = n_head / n_head_kv;
     const int tiles_per_seq = (max_seq_toks * gqa + 63) / 64;

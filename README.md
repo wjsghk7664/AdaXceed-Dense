@@ -76,7 +76,7 @@ flowchart TD
 
 | Project / Fork Profile | Public Repository | Target GPU Architecture | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | Emitted Binaries |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **CUDAXceed** *(default hub)* | [`wjsghk7664/cudaxceed`](https://github.com/wjsghk7664/cudaxceed) | All nvcc-supported SMs (`sm_61..sm_121a`) | `all` *(auto-filtered)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
+| **CUDAXceed** *(default hub)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | All nvcc-supported SMs (`sm_61..sm_121a`) | `all` *(auto-filtered)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
 | **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ suite)* |
 | **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ suite)* |
 | **`blackwellxceed`** | Built-in profile (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ suite)* |
@@ -137,7 +137,7 @@ cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCX_FORK_PROFILE=amperexceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# Host-only build & full unit test suite (17/17 CTests, no GPU required)
+# Host-only build & full unit test suite (19/19 CTests, no GPU required)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 ```
@@ -158,7 +158,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# Host-only unit tests (17/17 CTests)
+# Host-only unit tests (19/19 CTests)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
@@ -175,8 +175,8 @@ docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
 ### 2. Verify Support Matrix, Kernels & Prompt Integrity
 
 ```bash
-# Print compiled Architecture x Model support matrix (or add --json -)
-./build-cuda/vx arch-matrix
+# Print compiled Architecture x Model support matrix (add --live to inspect per-GPU routes, or --json -)
+./build-cuda/vx arch-matrix --live
 
 # Synthetic GPU kernel self-checks (MoE/Core + Universal Dense/VLM — 0 failures expected)
 ./build-cuda/vx gpu-kcheck --synthetic
@@ -251,6 +251,34 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 .\build-cuda\vx.exe serve .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
+```
+
+---
+
+## Heterogeneous Multi-GPU Execution (Intra-Arch & Cross-Arch)
+
+CUDAXceed runs **mixed-GPU rigs** — whether same-generation cards with different VRAM/bandwidth (`RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`) or cross-generation mixes (`RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`) — **without ever downgrading newer or faster cards to the lowest common denominator**:
+
+- **Independent Per-GPU Optimal Routing (`RankRoute` + `PerDeviceOnce`)**: Every GPU independently resolves its own compiled arch pack (`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA path, `cp.async` stage depth, and opt-in shared memory limit (`164 KB` on `sm_80`, `100 KB` on `sm_86`, `99 KB` on `sm_120a`, `96 KB` on `sm_70`) with zero shared single-GPU static caches (enforced by CI lint `vx-no-global-cuda-static`).
+- **Four Heterogeneous Execution Topologies (`--gpu-mode` / `--parallel` + `--gpu-share`)**:
+  - **`peer` (Primary + Peer Expert Tier)**: Keeps Dense layers, KV cache, LM head, `DFlash2` drafter, and the hottest MoE experts on the fastest Primary GPU while dedicating `100%` of secondary GPU VRAM to warm experts with zero-hit skip — auto-selected on strongly asymmetric mixes (`RTX 5090 + RTX 3060`, `A100 + T4`).
+  - **`tp_ep` (Asymmetric EP + TP)**: Water-fills MoE experts proportionally across each GPU's post-dense VRAM and speed (or explicit `--gpu-share 70:30` / `VX_GPU_SHARE`), achieving `100%` VRAM residency on asymmetric pairs (`24 GB + 12 GB`) where uniform `50/50` would overflow the smaller GPU.
+  - **`pp` / `split` (Heterogeneous Pipeline Parallelism)**: Independent per-GPU VRAM budgets and 2-pass `VRAM × BW` DP balance layer latency across mixed cards (`RTX 5090` 55L @ `12.2 ms` + `RTX 3090` 25L @ `12.3 ms` on Llama-3.3-70B) over portable pinned async bounce buffers.
+  - **`hybrid`**: Combines PCIe prefix stages with an NVLink `TP+EP` island (`RTX 3090 PCIe + 2× V100 NVLink`).
+- **Cross-Arch & IOMMU-Safe Interconnect (`PeerLinkPolicy`)**: Automatically restricts direct BAR1 P2P to verified same-arch native-atomic NVLink cliques, routing cross-arch and PCIe IOMMU pairs through zero-sync mapped host rings with safe IEEE `FP16`/`FP32` wire types.
+
+```bash
+# Inspect live per-GPU independent arch-pack routes & pairwise link policy
+./build-cuda/vx arch-matrix --live
+
+# Dry-run heterogeneous Dense planning across any preset card mix (even on CPU-only hosts)
+./build-cuda/vx dense plan --preset llama3-70b --card rtx5090-32g,rtx3090-24g --ctx 8192 --drafter-mib 0
+
+# Serve MoE across a mixed rig (auto-picks Peer / Asymmetric TP+EP / Hybrid / PP, or force mode & share)
+./build-cuda/vx serve /path/to/model.gguf --stages 0,1 --gpu-mode peer --gpu-share 75:25 --port 8080
+
+# Serve Universal Dense across mixed GPUs with explicit workload share
+./build-cuda/vx dense serve --model /path/to/model.fitq --devices 0,1 --gpu-share 70:30 --port 8080
 ```
 
 ---

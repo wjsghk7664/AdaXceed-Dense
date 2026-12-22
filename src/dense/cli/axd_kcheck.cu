@@ -11,9 +11,11 @@
 #include <random>
 #include <vector>
 
+#include "arch/rank_route.h"
 #include "core/ggml_types.h"
 #include "engine/hybrid_engine.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq1_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
@@ -2375,6 +2377,63 @@ int run_gpu_kcheck(int device) {
       if (!ok_pipe) ++failures;
       std::printf(" [%s] Multi-GPU PipelineEngineBackend (2-stage virtual) vs 1-Stage: max_logit_diff=%.2e, emb_cos=%.7f\n",
                   ok_pipe ? "PASS" : "FAIL", max_pipe_diff, cos_emb);
+
+      // 2b) Tier 2 Virtual Heterogeneous Multi-Rank Parity (`devices={device, device}`, 75:25 asymmetric split
+      //     via `per_device_budgets` + virtual CC override verification `sm_86` vs `sm_70` + decode_one + eval_batch)
+      {
+        const auto phys_info = vx::gpu::query_device_exec_info(device);
+        vx::gpu::set_virtual_device_override(device, 70, 28);
+        const auto virt_v100 = vx::gpu::query_device_exec_info(device);
+        const auto virt_route = vx::arch::resolve_rank_route(
+            vx::arch::ModelFamily::Dense, 1, device, virt_v100.cc_major, virt_v100.cc_minor, virt_v100.sm_count);
+        vx::gpu::clear_virtual_device_override(device);
+        const auto restored_info = vx::gpu::query_device_exec_info(device);
+        const bool ok_vov = (virt_v100.cc == 70 && virt_v100.sm_count == 28 &&
+                             !virt_route.supports_bf16_wire &&
+                             restored_info.cc == phys_info.cc && restored_info.sm_count == phys_info.sm_count);
+
+        plan::SplitPlan p_het = p1;
+        p_het.opts.devices = {device, device};
+        p_het.layer_device = {device, device, device, device};
+        plan::DeviceStageBudget b0{}, b1{};
+        b0.device = device;
+        b0.layer_begin = 0;
+        b0.layer_end = 3;  // 75% fast primary stage (3 layers)
+        b0.route = vx::arch::resolve_rank_route(vx::arch::ModelFamily::Dense, 0, device,
+                                                phys_info.cc_major, phys_info.cc_minor, phys_info.sm_count);
+        b1.device = device;
+        b1.layer_begin = 3;
+        b1.layer_end = 4;  // 25% compact secondary stage (1 layer)
+        b1.route = virt_route;
+        p_het.per_device_budgets = {b0, b1};
+        p_het.route_summary = vx::arch::summarize_cluster_routes({b0.route, b1.route}, /*deterministic_fp32=*/true);
+
+        engine::EngineConfig cfg_het = cfg1;
+        cfg_het.devices = {device, device};
+        engine::HybridDenseEngine eng_het(syn, p_het, cfg_het);
+
+        std::vector<float> het_lg(V), ref_dec_lg(V), het_dec_lg(V);
+        const int32_t het_top = eng_het.prefill(ptoks, het_lg.data());
+        // Verify AR decode_one step parity across the asymmetric 3L->1L pinned bounce boundary
+        eng1.reset_kv();
+        (void)eng1.prefill(ptoks, nullptr);
+        const int32_t ref_dec_tok = eng1.decode_one(g_top, ref_dec_lg.data());
+        const int32_t het_dec_tok = eng_het.decode_one(het_top, het_dec_lg.data());
+
+        float max_pf_diff = 0.0f, max_dec_diff = 0.0f;
+        for (int i = 0; i < V; ++i) {
+          max_pf_diff = std::max(max_pf_diff, std::fabs(g_lg[static_cast<size_t>(i)] - het_lg[static_cast<size_t>(i)]));
+          max_dec_diff = std::max(max_dec_diff, std::fabs(ref_dec_lg[static_cast<size_t>(i)] - het_dec_lg[static_cast<size_t>(i)]));
+        }
+        std::vector<float> emb_het(H);
+        eng_het.extract_embedding(ptoks, emb_het.data(), true, true);
+        const double cos_het_emb = cosine_similarity(emb1, emb_het);
+        const bool ok_het = ok_vov && (max_pf_diff < 1e-4f) && (max_dec_diff < 1e-4f) &&
+                            (het_top == g_top) && (het_dec_tok == ref_dec_tok) && (cos_het_emb > 0.999999);
+        if (!ok_het) ++failures;
+        std::printf(" [%s] Tier 2 Virtual Hetero Asymmetric Pipeline (75:25 3L+1L, sm_%d%d+vsm_70): pf_diff=%.2e, dec_diff=%.2e, emb_cos=%.7f\n",
+                    ok_het ? "PASS" : "FAIL", phys_info.cc_major, phys_info.cc_minor, max_pf_diff, max_dec_diff, cos_het_emb);
+      }
 
       // 3) ContinuousBatchScheduler (C=4, Paged KV + Radix Prefix Sharing + Logprobs) vs C=1 exact parity
       plan::SplitPlan pbatch = p1;

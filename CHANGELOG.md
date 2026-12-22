@@ -4,7 +4,21 @@ All notable changes to **CUDAXceed** (the canonical all-architecture, all-model 
 
 ---
 
-## [0.7.0] - 2026-12-22 — Unified All-Architecture & All-Model Ecosystem Hub
+## [0.7.0] - 2026-12-22 — Unified All-Architecture Hub & Heterogeneous Multi-GPU Execution
+
+### Heterogeneous Multi-GPU Support (Intra-Architecture & Cross-Architecture)
+- **Per-GPU Independent Optimal Routing & Zero Global Static Caches (`src/gpu/device_ctx.cuh`, `src/arch/rank_route.h`, `tests/test_no_global_cuda_static.py`)**:
+  - Replaced all single-GPU mutable `static` CUDA attribute and CC/SM caches across `src/dense/kern/gpu_dense_ops.cuh`, `src/dense/kern/gpu_fitq_sm86.cuh`, and `src/arch/blackwell/gpu_mxfp8_gemm_sm120.cuh` with lock-free per-device `DeviceExecInfo`, `PerDeviceOnce`, and `PerDeviceIntCache`, enforced in CI by `vx-no-global-cuda-static`.
+  - Added `vx::arch::resolve_rank_route()` and `ClusterRouteSummary` so every GPU in a mixed rig (`RTX 5090 + RTX 3090`, `A100 + V100`, `RTX 3090 + RTX 3060`) independently selects its own compiled arch pack, MMA route, `cp.async` depth, and opt-in SMEM cap without lowest-common-denominator downgrades, surfaced via **`vx arch-matrix --live`** and engine startup reports.
+- **Unified Cross-Arch & IOMMU-Safe Interconnect Policy (`src/multi/peer_link_policy.h`)**:
+  - Unified P2P/host-ring link selection across `multi_engine.cpp`, `gemma4_engine.cu`, `mistral5_engine.cu`, and `hybrid_engine.cu`, restricting raw BAR1 P2P to verified same-arch native-atomic NVLink pairs and routing cross-arch/PCIe pairs through `MappedHostZeroSync` with safe IEEE `FP16`/`FP32` wire types.
+- **Universal Dense Heterogeneous Planner & Multi-GPU Pipeline Hardening (`src/dense/plan/dense_planner.{h,cpp}`, `src/dense/engine/{hybrid_engine,fitq1_engine_backend}.cu`, `src/dense/cli/axd_main.cpp`, `src/serve/dense_backend.cpp`)**:
+  - Fixed lumped multi-GPU VRAM accounting by tracking independent per-GPU budgets (`per_device_budgets`), implemented 2-pass `VRAM × BW` DP layer partitioning with `--gpu-share` and dry-run `--card cardA,cardB` presets (`a100-80g`, `rtx4090-24g`, `rtx5070/5080/5090`), and migrated `PipelineEngineBackend` bounce transfers (`prefill_slot`, `evaluate_batch`, `extract_embedding`) to `cudaHostAllocPortable` pinned host buffers.
+  - Caught and fixed two pre-existing P0 multi-GPU Dense `decode_one()` crashes (`max_slots == 1` unallocated batch descriptors and `commit_batch_paths()` misrouting into `commit_tree_path()`) across both `hybrid_engine.cu` and `fitq1_engine_backend.cu`.
+- **MoE Asymmetric EP & Basalt-Inspired `Primary + Peer` Expert Tier (`src/multi/asym_expert_map.h`, `src/multi/{multi_engine.h,split_plan.{h,cpp}}`, `src/gemma4/gemma4_engine.cu`, `src/mistral5/mistral5_engine.cu`)**:
+  - Added `AsymmetricExpertMap` with strict bijection validation, popularity-ordered hot-expert placement, and VRAM-capped water-filling across heterogeneous GPUs (wired into `split_plan`, `gemma4_engine.cu`, and `mistral5_engine.cu`).
+  - Added `ParallelMode::Peer` (`--gpu-mode auto|pp|split|tp_ep|hybrid|peer`, `--gpu-share`, `VX_GPU_SHARE`), auto-selecting `Primary + Peer` on strongly asymmetric rigs (`RTX 5090 + RTX 3060`, `A100 + T4`) while keeping Dense+KV+Head+`DFlash2` on Primary and dedicating 100% of secondary GPU VRAM to warm experts.
+- **Verification**: Added `vx-hetero-fixture` (Tier 1, 16+ intra/cross-arch topologies) and `vx-no-global-cuda-static` to CTest (**19/19 PASS** on both Host and CUDA), plus Tier 2 single-GPU virtual heterogeneous asymmetric pipeline parity (`75:25 3L+1L, sm_86+vsm_70`, `pf_diff=0.00e+00`, `dec_diff=0.00e+00`, `emb_cos=1.0000000`) verified live on RTX 3060 12GB (`vx dense kcheck` & `vx gpu-kcheck --synthetic` `0 failure(s)`).
 
 ### Unified Hub-and-Spoke Core (`sm_61..sm_121a` × MoE/Hybrid + Universal Dense/VLM)
 - **Two-Axis Multi-Pack Build System & 6 Fork Profiles (`cmake/arch_pack.cmake`, `CMakeLists.txt`, `fork/profiles/*.cmake`, `docs/ARCH_FORK_GUIDE.md`)**:
