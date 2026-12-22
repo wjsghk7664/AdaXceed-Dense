@@ -740,7 +740,30 @@ void test_dflash_shared_act_state() {
   const auto p5 = plan_dflash_shared_act(t_fitq, true, true, true, st);
   AXD_EXPECT(p5.run_quant_act && st.f16 == DFlashActF16Kind::FitqRot128,
              "FITQ after F16 refreshes FitqRot128 cleanly");
-  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/F16)\n");
+  // 4) Ada sm_89 mixed transitions: AdaPair VTQ -> legacy QP M=1 -> NVFP4 -> legacy QP M=1 -> legacy QP M=16 -> AdaPair
+  const uint32_t t_nvfp4 = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+  DFlashSharedActState st_ada;
+  const auto a1 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/true, /*M=*/16);
+  AXD_EXPECT(a1.run_quant_act && a1.quant_vtq_r64 && a1.quant_allow_adapair &&
+                 st_ada.xq == DFlashActXqKind::VtqAdaPair && st_ada.f16 == DFlashActF16Kind::None,
+             "AdaPair VTQ populates VtqAdaPair in d_xq");
+  const auto a2 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a2.run_quant_act && a2.quant_vtq_r64 && !a2.quant_allow_adapair &&
+                 st_ada.f16 == DFlashActF16Kind::VtqRot64,
+             "Legacy QP M=1 after AdaPair prepares VtqRot64");
+  const auto a3 = plan_dflash_shared_act(t_nvfp4, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a3.run_cast_raw_f16 && st_ada.f16 == DFlashActF16Kind::RawF16,
+             "NVFP4 marks shared FP16 buffer RawF16");
+  const auto a4 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/1);
+  AXD_EXPECT(a4.run_quant_act && a4.quant_vtq_r64 && st_ada.f16 == DFlashActF16Kind::VtqRot64,
+             "Legacy QP M=1 after NVFP4 refreshes VtqRot64 instead of consuming stale RawF16");
+  const auto a5 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/false, /*M=*/16);
+  AXD_EXPECT(a5.run_quant_act && !a5.quant_allow_adapair && st_ada.xq == DFlashActXqKind::VtqQp,
+             "Legacy QP M=16 refreshes d_xq from VtqAdaPair to VtqQp");
+  const auto a6 = plan_dflash_shared_act(t_vtq, true, false, true, st_ada, /*allow_adapair=*/true, /*M=*/16);
+  AXD_EXPECT(a6.run_quant_act && a6.quant_allow_adapair && st_ada.xq == DFlashActXqKind::VtqAdaPair,
+             "Switching back to AdaPair refreshes d_xq from VtqQp to VtqAdaPair");
+  std::printf(" [PASS] DFlash Mixed-Precision Shared Activation State Machine (FITQ/VTQ/AdaPair/NVFP4/F16)\n");
 }
 
 void test_v051_planner_wddm_and_ampere() {

@@ -1282,6 +1282,7 @@ static __global__ void __launch_bounds__(256, 4) k_fuse_adapair_vtq_to_e4m3_128_
     for (int r = 0; r < 8; ++r) {
       reinterpret_cast<uint32_t*>(dst_r0 + static_cast<size_t>(r) * K)[lane] = s_w_e4m3[warp][r][lane];
     }
+    __syncwarp();  // Guard SMEM transpose buffer before next grid-stride iteration overwrites s_w_e4m3[warp].
     if (q == 0) {
       w_scales_out[static_cast<size_t>(b) * static_cast<size_t>(n_rows) + r_loc] = d_row * kFromWgtFp8;
     }
@@ -1300,8 +1301,10 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
       !d_w_ada || !d_xq || !d_scratch || !tel.compiled_has_fp8) {
     return false;
   }
-  if (!ada_feature_enabled(env.enable_ada_pack, env.enable_vtq_fp8_pf,
-                           resolve_fp8_accum_mode(tel, env) == Fp8AccumMode::F16Block128)) {
+  const bool vtq_fp8_hw = (tel.cc() >= 89 && tel.compiled_has_fp8) &&
+                          ((env.enable_vtq_fp8_pf == AdaTriState::On) ||
+                           (resolve_fp8_accum_mode(tel, env) == Fp8AccumMode::F16Block128));
+  if (!ada_feature_enabled(env.enable_ada_pack, env.enable_vtq_fp8_pf, vtq_fp8_hw)) {
     return false;
   }
 
@@ -1394,7 +1397,8 @@ inline void launch_adapair_s8_linear_sm89(
     const OutSegT& out_segs, bool accumulate,
     float* d_split_ws = nullptr, unsigned int* d_split_cnt = nullptr,
     int max_ws_splits = 1, int max_ws_rows = 0, size_t ws_elems = 0,
-    void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0) {
+    void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
+    int max_ws_tiles = 1024) {
   if (N <= 0 || K <= 0 || M <= 0 || !d_w_ada || !d_xq) return;
   const int dev = vx::gpu::current_device_ordinal();
   const AdaDeviceTelemetry tel = query_ada_telemetry(dev, stream);
@@ -1419,7 +1423,7 @@ inline void launch_adapair_s8_linear_sm89(
 
   if (M == 1) {
     const int n_tiles = (N + 63) / 64;
-    const int ws_cap = (d_split_ws && d_split_cnt && N <= max_ws_rows && n_tiles <= 1024) ? max_ws_splits : 1;
+    const int ws_cap = (d_split_ws && d_split_cnt && N <= max_ws_rows && n_tiles <= max_ws_tiles) ? max_ws_splits : 1;
     const int S1 = plan_adaptive_split_k(N, K, 1, 64, 1, 128, tel, ws_cap, 4);
     if (S1 <= 1) {
       k_adapair_s8_m1_dp4a_sm89<VTYPE, OutSegT, false><<<n_tiles, 128, 0, stream>>>(
@@ -1435,7 +1439,7 @@ inline void launch_adapair_s8_linear_sm89(
   const bool aligned8 = ((N & 7) == 0);
   if (M <= 32) {
     const int n_tiles = (N + 63) / 64;
-    const int ws_cap = (d_split_ws && d_split_cnt && N <= max_ws_rows) ? max_ws_splits : 1;
+    const int ws_cap = (d_split_ws && d_split_cnt && N <= max_ws_rows && n_tiles <= max_ws_tiles) ? max_ws_splits : 1;
     const int S = plan_adaptive_split_k(N, K, std::min(M, 16), 64, 16, 128, tel, ws_cap, 5);
     const int nb = K >> 7;
     for (int m0 = 0; m0 < M; m0 += 16) {
@@ -1474,8 +1478,10 @@ inline void launch_adapair_s8_linear_sm89(
   // Prefill (M > 32): 64x64 zero-SMEM-weight AdaPair-S8 GEMM with wave-optimal Split-K.
   const int n_tiles = (N + 63) / 64;
   const int m_tiles = (M + 63) / 64;
+  const int64_t total_tiles = static_cast<int64_t>(n_tiles) * static_cast<int64_t>(m_tiles);
   const size_t per_split = static_cast<size_t>(M) * static_cast<size_t>(N);
-  const int ws_splits = (d_split_ws && d_split_cnt && per_split > 0 && ws_elems >= per_split * 2)
+  const int ws_splits = (d_split_ws && d_split_cnt && per_split > 0 && ws_elems >= per_split * 2 &&
+                         total_tiles > 0 && total_tiles <= static_cast<int64_t>(max_ws_tiles))
                             ? static_cast<int>(std::min<size_t>(static_cast<size_t>(max_ws_splits), ws_elems / per_split))
                             : 1;
   const int S = plan_adaptive_split_k(N, K, M, 64, 64, 128, tel, ws_splits, 4);

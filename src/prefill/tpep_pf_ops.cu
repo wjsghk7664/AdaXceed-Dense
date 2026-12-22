@@ -6003,6 +6003,7 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 #endif
         vx::arch::ampere_pf_imma::launch_gu_fused(
             sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+        VX_CK(cudaGetLastError());
       }
       const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
       {
@@ -6017,9 +6018,9 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
 #endif
         vx::arch::ampere_pf_imma::launch_down(
             sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+        VX_CK(cudaGetLastError());
       }
       g_fitq_moe_used_imma[dev].store(true, std::memory_order_release);
-      VX_CK(cudaGetLastError());
       return true;
     }
   }

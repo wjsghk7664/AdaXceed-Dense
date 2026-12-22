@@ -1112,8 +1112,21 @@ std::string format_split_plan(const model::DenseModelSpec& m, const SplitPlan& p
   }
 
   std::string out;
+  const char* brand_name =
+#ifdef CX_BRAND_NAME
+      CX_BRAND_NAME;
+#else
+      "CUDAXceed-Dense";
+#endif
+  const char* ver_str =
+#ifdef VX_VERSION_STR
+      VX_VERSION_STR;
+#else
+      "0.8.0";
+#endif
+  const std::string arch_tag = std::format("sm_{}{}", p.hw.cc_major, p.hw.cc_minor);
   out += std::format("================================================================================\n");
-  out += std::format(" AmpereXceed-Dense v0.7 (`axd`) sm_86 / sm_80 Full-VRAM & 3-Way Offload Plan\n");
+  out += std::format(" {} v{} ({}) Full-VRAM & 3-Way Offload Plan\n", brand_name, ver_str, arch_tag);
   out += std::format("================================================================================\n");
   out += std::format(" Model          : {} ({}, {}, {:.2f}B params, {} layers)\n",
                      m.name, model::family_name(m.family), model::act_name(m.act),

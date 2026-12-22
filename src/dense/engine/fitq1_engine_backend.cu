@@ -1852,6 +1852,7 @@ class Fitq1EngineBackend final : public EngineBackend {
 
   SharedHeadView shared_output_head() const override {
     SharedHeadView v;
+    v.device = cfg_.device;
     v.d_weight = head_.is_plain8 ? head_.d_u8 : reinterpret_cast<const uint8_t*>(head_.d_streams);
     v.n_vocab = spec_.n_vocab;
     v.n_embd = spec_.n_embd;

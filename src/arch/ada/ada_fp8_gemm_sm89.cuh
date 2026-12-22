@@ -7,7 +7,7 @@
 //        - Consumer GeForce Ada (measured f32/f16 cycle ratio >= 1.35): uses FULL-RATE
 //          `mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16` (660.6 TFLOPS on RTX 4090, 2x vs f32-acc!)
 //          with per-K=128 FP32 promotion (`peak_w <= 4.0`, `peak_x <= 16.0` => max intra-block sum 8,192 < 65,504,
-//          0% overflow risk and 0.00 dB loss vs full f32 accumulation!).
+//          provably overflow-free; empirically verified lossless parity vs f32-acc on RTX 4060 Ti / RTX 4090 `sparkDash`).
 //        - Datacenter Ada (e.g. L40S, measured ratio < 1.35): automatically selects native
 //          `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32` (733 TFLOPS).
 //   2. 1-cycle hardware `cvt.rn.satfinite.e4m3x2.f32` activation quantization (`k_quantize_act_e4m3_128_sm89`)
@@ -444,7 +444,7 @@ inline bool launch_ada_fp8_block128_gemm(
                     static_cast<unsigned>((M + BM - 1) / BM));
     k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN><<<grid, 256, kSmem, stream>>>(
         d_b_codes, d_b_scales, N_strip, K, row_offset, d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
-    return true;
+    return (cudaPeekAtLastError() == cudaSuccess);
   };
 
   if (tp.use_f16_acc) {

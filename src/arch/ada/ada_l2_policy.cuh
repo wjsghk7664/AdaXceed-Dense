@@ -276,6 +276,9 @@ class AdaL2PersistGuard {
 
   ~AdaL2PersistGuard() {
     if (!active_) return;
+    // Never call cudaGetLastError() here so a pending kernel launch error from the guarded scope
+    // is preserved for the caller to observe and propagate.
+    if (cudaPeekAtLastError() != cudaSuccess) return;
     cudaStreamAttrValue attr{};
     attr.accessPolicyWindow.base_ptr = nullptr;
     attr.accessPolicyWindow.num_bytes = 0;
@@ -283,7 +286,6 @@ class AdaL2PersistGuard {
     attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
     attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
     (void)cudaStreamSetAttribute(stream_, cudaStreamAttributeAccessPolicyWindow, &attr);
-    (void)cudaGetLastError();
   }
 
   AdaL2PersistGuard(const AdaL2PersistGuard&) = delete;

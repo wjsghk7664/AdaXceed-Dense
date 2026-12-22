@@ -1313,56 +1313,141 @@ struct VoltaSplitKScratch {
   int max_toks = kMaxToks;
   int max_splits = kMaxSplits;
   int max_rows = kMaxRows;
+  int max_tiles = kMaxTiles;
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   size_t ws_elems = 0;
 };
 
-inline VoltaSplitKScratch get_volta_splitk_scratch() {
-  static std::mutex mu;
-  static VoltaSplitKScratch per_dev[16] = {};
+struct SplitKScratchRegistry {
+  static constexpr int kMaxStreamSlots = 32;
+  struct Slot {
+    bool in_use = false;
+    uintptr_t stream_key = 0;
+    VoltaSplitKScratch sc{};
+  };
+  std::mutex mu;
+  Slot slots[vx::gpu::kMaxDeviceContexts][kMaxStreamSlots]{};
+};
+
+inline SplitKScratchRegistry& splitk_scratch_registry() {
+  static SplitKScratchRegistry reg;
+  return reg;
+}
+
+inline bool normalize_splitk_stream_key(cudaStream_t stream, uintptr_t& key_out) {
+  // cudaStreamPerThread is a thread-local sentinel sharing one handle value across threads;
+  // disable split-K cleanly instead of aliasing across concurrent host threads.
+  if (stream == cudaStreamPerThread) return false;
+  if (stream == cudaStreamLegacy) {
+    key_out = 0;
+    return true;
+  }
+  key_out = reinterpret_cast<uintptr_t>(stream);
+  return true;
+}
+
+inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr) {
   int dev = 0;
-  (void)cudaGetDevice(&dev);
-  if (dev < 0 || dev >= 16) return {};
-  std::lock_guard<std::mutex> lk(mu);
-  auto& sc = per_dev[dev];
-  if (!sc.d_ws) {
-    size_t free_b = 0, total_b = 0;
-    const bool big_vram = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
-                          (total_b >= (22ull << 30)) && (free_b >= (768ull << 20));
-    sc.max_toks = big_vram ? 32 : VoltaSplitKScratch::kMaxToks;
-    sc.max_splits = big_vram ? 16 : VoltaSplitKScratch::kMaxSplits;
-    sc.max_rows = big_vram ? 52480 : VoltaSplitKScratch::kMaxRows;
-    const size_t dyn_elems = static_cast<size_t>(sc.max_splits) *
-                             static_cast<size_t>(sc.max_toks) *
-                             static_cast<size_t>(sc.max_rows);
-    size_t want_elems = std::max(VoltaSplitKScratch::kHighBatchWsElems, dyn_elems);
-    if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-      (void)cudaGetLastError();
-      sc.max_toks = VoltaSplitKScratch::kMaxToks;
-      sc.max_splits = VoltaSplitKScratch::kMaxSplits;
-      sc.max_rows = VoltaSplitKScratch::kMaxRows;
-      want_elems = VoltaSplitKScratch::kBaseWsElems;
-      if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-        (void)cudaGetLastError();
-        sc.d_ws = nullptr;
-        return {};
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) {
+    (void)cudaGetLastError();
+    return {};
+  }
+  uintptr_t skey = 0;
+  if (!normalize_splitk_stream_key(stream, skey)) return {};
+
+  auto& reg = splitk_scratch_registry();
+  std::lock_guard<std::mutex> lk(reg.mu);
+  int free_idx = -1;
+  int active_count = 0;
+  for (int i = 0; i < SplitKScratchRegistry::kMaxStreamSlots; ++i) {
+    const auto& sl = reg.slots[dev][i];
+    if (sl.in_use) {
+      ++active_count;
+      if (sl.stream_key == skey) {
+        return sl.sc;  // Stable address across CUDA Graph capture & replay; exclusively owned by `stream`.
       }
-    }
-    const int max_tiles = std::max(VoltaSplitKScratch::kMaxTiles, (sc.max_rows + 31) / 32);
-    const size_t cnt_b = static_cast<size_t>(max_tiles) * sizeof(unsigned int);
-    if (cudaMalloc(&sc.d_cnt, cnt_b) == cudaSuccess) {
-      (void)cudaMemset(sc.d_cnt, 0, cnt_b);
-      sc.ws_elems = want_elems;
-    } else {
-      (void)cudaGetLastError();
-      (void)cudaFree(sc.d_ws);
-      sc.d_ws = nullptr;
-      sc.d_cnt = nullptr;
-      sc.ws_elems = 0;
+    } else if (free_idx < 0) {
+      free_idx = i;
     }
   }
+  if (free_idx < 0) return {};  // Never share split-K scratch across distinct streams.
+
+  // Never allocate or memset during CUDA Graph capture (if unallocated, fall back cleanly to S=1).
+  if (stream != nullptr) {
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+      (void)cudaGetLastError();
+      return {};
+    }
+  }
+
+  VoltaSplitKScratch sc{};
+  size_t free_b = 0, total_b = 0;
+  const bool big_vram = (active_count == 0) &&
+                        (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) &&
+                        (total_b >= (22ull << 30)) && (free_b >= (768ull << 20));
+  sc.max_toks = big_vram ? 32 : VoltaSplitKScratch::kMaxToks;
+  sc.max_splits = big_vram ? 16 : VoltaSplitKScratch::kMaxSplits;
+  sc.max_rows = big_vram ? 52480 : VoltaSplitKScratch::kMaxRows;
+  const size_t dyn_elems = static_cast<size_t>(sc.max_splits) *
+                           static_cast<size_t>(sc.max_toks) *
+                           static_cast<size_t>(sc.max_rows);
+  size_t want_elems = std::max(VoltaSplitKScratch::kHighBatchWsElems, dyn_elems);
+  if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
+    (void)cudaGetLastError();
+    sc.max_toks = VoltaSplitKScratch::kMaxToks;
+    sc.max_splits = VoltaSplitKScratch::kMaxSplits;
+    sc.max_rows = VoltaSplitKScratch::kMaxRows;
+    want_elems = VoltaSplitKScratch::kBaseWsElems;
+    if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return {};
+    }
+  }
+  const int max_tiles = std::max(VoltaSplitKScratch::kMaxTiles, (sc.max_rows + 31) / 32);
+  const size_t cnt_b = static_cast<size_t>(max_tiles) * sizeof(unsigned int);
+  if (cudaMalloc(&sc.d_cnt, cnt_b) != cudaSuccess ||
+      cudaMemsetAsync(sc.d_cnt, 0, cnt_b, stream) != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (sc.d_cnt) (void)cudaFree(sc.d_cnt);
+    (void)cudaFree(sc.d_ws);
+    return {};
+  }
+  sc.max_tiles = max_tiles;
+  sc.ws_elems = want_elems;
+  reg.slots[dev][free_idx].in_use = true;
+  reg.slots[dev][free_idx].stream_key = skey;
+  reg.slots[dev][free_idx].sc = sc;
   return sc;
+}
+
+// Frees stream-exclusive Split-K scratch after the owning stream has synchronized and before destruction.
+inline void release_volta_splitk_scratch(int dev, cudaStream_t stream) noexcept {
+  if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts || stream == nullptr) return;
+  uintptr_t skey = 0;
+  if (!normalize_splitk_stream_key(stream, skey)) return;
+  VoltaSplitKScratch to_free{};
+  {
+    auto& reg = splitk_scratch_registry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    for (int i = 0; i < SplitKScratchRegistry::kMaxStreamSlots; ++i) {
+      auto& sl = reg.slots[dev][i];
+      if (sl.in_use && sl.stream_key == skey) {
+        to_free = sl.sc;
+        sl = {};
+        break;
+      }
+    }
+  }
+  if (to_free.d_ws || to_free.d_cnt) {
+    int prev_dev = -1;
+    const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    (void)cudaSetDevice(dev);
+    if (to_free.d_cnt) (void)cudaFree(to_free.d_cnt);
+    if (to_free.d_ws) (void)cudaFree(to_free.d_ws);
+    if (had_prev && prev_dev >= 0 && prev_dev != dev) (void)cudaSetDevice(prev_dev);
+  }
 }
 
 // Legacy row-major fallback for non-SP synthetic kcheck (`fitq_sp == false`) on `sm_70`:
@@ -3582,7 +3667,7 @@ inline void launch_fitq_sp_tc_sm70_np(cudaStream_t stream, const uint8_t* d_w_sp
   unsigned int* d_cnt = nullptr;
   // Batch-invariant Split-K (`S` depends ONLY on `(N, K)`, never on `M` or `NP` -> `M=1` vs `M=16` diff == 0.0f!):
   if (N <= VoltaSplitKScratch::kMaxRows && M <= VoltaSplitKScratch::kMaxToks && nb_split >= 2 && n_tiles < 2 * sms) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       S = std::min({VoltaSplitKScratch::kMaxSplits, nb_split, std::max(1, (2 * sms + n_tiles / 2) / std::max(1, n_tiles))});
       d_ws = sc.d_ws;
@@ -3859,7 +3944,7 @@ inline void launch_fitq_sp8_imma_sm86_typed(cudaStream_t stream, const uint8_t* 
     float* d_ws = nullptr;
     unsigned int* d_cnt = nullptr;
     if (N <= VoltaSplitKScratch::kMaxRows && nb >= 4 && n_tiles < 4 * sms) {
-      const auto sc = get_volta_splitk_scratch();
+      const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt) {
         const int target_ctas = 4 * sms;
         S = std::min({4, nb, std::max(1, (target_ctas + n_tiles / 2) / std::max(1, n_tiles))});
@@ -3912,7 +3997,7 @@ inline void launch_fitq_sp8_dp4a_sm86_typed(cudaStream_t stream, const uint8_t* 
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (N <= VoltaSplitKScratch::kMaxRows && nb >= 4 && n_tiles < 6 * sms) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const int target_ctas = (K >= 16384) ? (8 * sms) : (6 * sms);
       S = std::min({VoltaSplitKScratch::kMaxSplits, nb,
@@ -4105,7 +4190,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
   unsigned int* d_cnt = nullptr;
   const int target_ctas = (cc_maj >= 8) ? (5 * sms) : (2 * sms);
   if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_64 < target_ctas) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const int max_s = (cc_maj >= 8) ? std::min(VoltaSplitKScratch::kMaxSplits, std::max(1, nb / 8)) : std::min(VoltaSplitKScratch::kMaxSplits, nb_split);
       S = std::min({max_s,
@@ -4141,7 +4226,7 @@ inline void launch_vtq_qp_tc_sm70_typed(cudaStream_t stream, const uint8_t* d_w_
       // Dedicated power-cool FP16x2->FP32 `M=1` kernel (`750-790 GB/s`, ZERO 300W Tensor Core throttle!):
       int S1 = S;
       if (N <= VoltaSplitKScratch::kMaxRows && nb_split >= 2 && n_tiles_32 < 4 * sms) {
-        const auto sc = get_volta_splitk_scratch();
+        const auto sc = get_volta_splitk_scratch(stream);
         if (sc.d_ws && sc.d_cnt) {
           const int target_ctas = (K >= 16384) ? (6 * sms) : (4 * sms);
           S1 = std::min({VoltaSplitKScratch::kMaxSplits, nb_split,
@@ -4462,7 +4547,7 @@ inline void launch_vtq_qp_imma_sm86_typed(cudaStream_t stream, const uint8_t* d_
   unsigned int* d_cnt = nullptr;
   const int target_ctas = 5 * sms;
   if (N <= VoltaSplitKScratch::kMaxRows && nb >= 16 && n_tiles_64 < target_ctas) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const int max_s = std::min(VoltaSplitKScratch::kMaxSplits, std::max(1, nb / 8));
       S = std::min(max_s, std::max(1, (target_ctas + n_tiles_64 / 2) / std::max(1, n_tiles_64)));
@@ -4530,7 +4615,7 @@ inline void launch_vtq_qp_imma_64x64_sm86_typed(cudaStream_t stream, const uint8
   float* d_ws = nullptr;
   unsigned int* d_cnt = nullptr;
   if (base_ctas > 0 && base_ctas < 3 * sms && base_ctas <= VoltaSplitKScratch::kMaxTiles && nb >= 16) {
-    const auto sc = get_volta_splitk_scratch();
+    const auto sc = get_volta_splitk_scratch(stream);
     if (sc.d_ws && sc.d_cnt) {
       const size_t per_split_elems = static_cast<size_t>(M) * static_cast<size_t>(N);
       const int max_ws_s = (per_split_elems > 0) ? static_cast<int>(sc.ws_elems / per_split_elems) : 1;
@@ -4604,11 +4689,11 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
       if (M >= 128 && d_w_unpack_scratch != nullptr) {
         drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
       }
-      const auto sc = get_volta_splitk_scratch();
+      const auto sc = get_volta_splitk_scratch(stream);
       vx::arch::ada::launch_adapair_s8_linear_sm89<VTYPE, OutSeg4>(
           stream, d_w, N, K, reinterpret_cast<const vx::arch::ada::AdapairAct128*>(d_xq), M,
           out_segs, accumulate, sc.d_ws, sc.d_cnt, sc.max_splits, sc.max_rows, sc.ws_elems,
-          d_w_unpack_scratch, unpack_scratch_bytes);
+          d_w_unpack_scratch, unpack_scratch_bytes, sc.max_tiles);
       return;
     }
   }
@@ -4906,7 +4991,8 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                         bool exact_fp32, bool allow_tc,
                                         void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
                                         bool is_sp, bool prefer_two_term = false,
-                                        bool pre_quant_nvfp4 = false) {
+                                        bool pre_quant_nvfp4 = false,
+                                        bool force_wmma_fp16 = false) {
   if (N <= 0 || M <= 0) return;
   if (exact_fp32 || !allow_tc || (K & 63) != 0) {
     const int grid = (N + 7) / 8;
@@ -4916,7 +5002,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
   }
   const int cc_maj = current_device_cc_major();
   const int w4a4_mode = bxd_w4a4_mode();
-  if (device_supports_sm120a_fp4(stream) && w4a4_mode != 0 && is_sp && M > 32 && (K & 127) == 0 && (N & 7) == 0 &&
+  if (!force_wmma_fp16 && device_supports_sm120a_fp4(stream) && w4a4_mode != 0 && is_sp && M > 32 && (K & 127) == 0 && (N & 7) == 0 &&
       d_w_unpack_scratch != nullptr) {
     drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
     const bool two_term = (w4a4_mode == 3) || (w4a4_mode == 1 && prefer_two_term);
@@ -4927,7 +5013,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     }
   }
 #if defined(CX_ARCH_PACK_ADA)
-  if (!device_supports_sm120a_fp4(stream) && M > 32 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+  if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && M > 32 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
     const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
     if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
       drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
@@ -5001,7 +5087,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                    : (2 * sms);
     const int max_s_tc = (sms >= 100) ? 8 : 16;
     if (nb_split >= 2 && n_tiles_64 < target_ctas_tc) {
-      const auto sc = get_volta_splitk_scratch();
+      const auto sc = get_volta_splitk_scratch(stream);
       if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
         S = std::min({sc.max_splits, max_s_tc, nb_split,
                       std::max(1, (target_ctas_tc + n_tiles_64 / 2) / std::max(1, n_tiles_64))});
@@ -5025,11 +5111,12 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                        : ((K >= 16384) ? (6 * sms) : (4 * sms));
         const int max_s_m1 = (sms >= 100) ? 6 : 8;
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
-          const auto sc = get_volta_splitk_scratch();
+          const auto sc = get_volta_splitk_scratch(stream);
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
 #if defined(CX_ARCH_PACK_ADA)
+            const auto& ada_env = vx::arch::ada::cached_ada_env_config();
             const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
-            if (ada_tel.is_ada_exact()) {
+            if (ada_env.enable_ada_pack != vx::arch::ada::AdaTriState::Off && ada_tel.is_ada_exact()) {
               S1 = vx::arch::ada::plan_adaptive_split_k(
                   N, K, 1, 32, 1, 64, ada_tel,
                   std::min({sc.max_splits, max_s_m1, nb_split}), 4);
@@ -5140,10 +5227,11 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
                                        const float* d_x, int ldx, const __half* d_x_f16,
                                        int M, const OutSeg4& out_segs, bool accumulate,
                                        bool exact_fp32, bool allow_tc,
-                                       void* d_w_unpack_scratch, size_t unpack_scratch_bytes) {
+                                       void* d_w_unpack_scratch, size_t unpack_scratch_bytes,
+                                       bool force_wmma_fp16 = false) {
   if (N <= 0 || M <= 0) return;
   const bool is_fp8 = (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
-  if (is_fp8 && !exact_fp32 && allow_tc && M >= 32 && (K & 127) == 0 &&
+  if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 32 && (K & 127) == 0 &&
       device_supports_sm120a_fp4(stream) && bxd_mxfp8_native_gemm() &&
       d_w_unpack_scratch != nullptr &&
       ((reinterpret_cast<uintptr_t>(d_w) & 3u) == 0u) && ((rb & 3u) == 0u)) {
@@ -5155,7 +5243,7 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
     }
   }
 #if defined(CX_ARCH_PACK_ADA)
-  if (is_fp8 && !exact_fp32 && allow_tc && M >= 16 && (K & 127) == 0 &&
+  if (is_fp8 && !exact_fp32 && allow_tc && !force_wmma_fp16 && M >= 16 && (K & 127) == 0 &&
       !device_supports_sm120a_fp4(stream) && d_w_unpack_scratch != nullptr) {
     const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
     if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
@@ -5236,13 +5324,13 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
                                 exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp,
-                                prefer_two_term, pre_quant_nvfp4);
+                                prefer_two_term, pre_quant_nvfp4, force_wmma_fp16);
     return;
   }
   if (type == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||
       type == static_cast<uint32_t>(vx::GgmlType::MXFP8)) {
     dispatch_mxfp_linear_sm120(stream, type, d_w, rb, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
-                               exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes);
+                               exact_fp32, allow_tc, d_w_unpack_scratch, unpack_scratch_bytes, force_wmma_fp16);
     return;
   }
   if (vx::quant::fitq::is_fitq(static_cast<int>(type))) {

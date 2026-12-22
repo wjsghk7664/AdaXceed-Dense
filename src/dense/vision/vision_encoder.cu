@@ -407,19 +407,30 @@ std::vector<uint8_t> prepare_weight_host(const vx::gguf::ModelFiles& mf, const v
     if ((K % 128) != 0) vx::fail("vision: VTQ weight '{}' has K={} not divisible by 128", ti.name, K);
     const size_t src_rb = vx::quant::row_bytes(ti.type, K);
     std::vector<uint8_t> packed(ti.nbytes);
-    if (vx::arch::ada::device_uses_adapair_s8()) {
-      const std::pair<const uint8_t*, int> one{raw, N};
-      vx::arch::ada::pack_vtq_concat_adapair(
-          ti.type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, packed.data(), K / 128);
-    } else {
-      axd::kern::vtq_gpu::pack_vtq_qp(ti.type, raw, N, src_rb, packed.data(), K / 128);
-    }
+    // Vision encoder feeds rotated FP16 activations (`d_chunk_x_f16`, `d_xq == nullptr`) to WMMA/TC kernels;
+    // keep canonical Quadpair packing unconditionally so weights and activations match on all SM architectures.
+    axd::kern::vtq_gpu::pack_vtq_qp(ti.type, raw, N, src_rb, packed.data(), K / 128);
     out_is_qp = true;
     return packed;
   }
   std::vector<uint8_t> buf(ti.nbytes);
   std::memcpy(buf.data(), raw, ti.nbytes);
   return buf;
+}
+
+float load_optional_scale2(const vx::gguf::ModelFiles& mf, const vx::gguf::TensorInfo& ti) {
+  if (!vx::quant::nvfp4::is_nvfp4(static_cast<int>(ti.type))) return 1.0f;
+  const auto* s2 = mf.tensor(ti.name + ".scale2");
+  if (!s2 || s2->n_elems == 0) return 1.0f;
+  const uint8_t* raw = mf.tensor_data(*s2);
+  if (!raw) return 1.0f;
+  float val = 1.0f;
+  if (s2->type == static_cast<uint32_t>(vx::GgmlType::F32)) {
+    std::memcpy(&val, raw, sizeof(float));
+  } else {
+    vx::quant::dequant_row(s2->type, raw, 1, &val);
+  }
+  return val;
 }
 
 const vx::gguf::TensorInfo& require_tensor(const vx::gguf::ModelFiles& mf, const std::string& name) {
@@ -479,6 +490,7 @@ struct VisionEncoder::Impl {
     int N = 0;
     int K = 0;
     bool is_qp = false;
+    float scale2 = 1.0f;
     uint8_t* d_ptr = nullptr;
   };
   MatWeight w_adapter_fc1;
@@ -505,6 +517,7 @@ struct VisionEncoder::Impl {
     size_t qkv_rb = 0, out_rb = 0, up_rb = 0, down_rb = 0;
     size_t qkv_off = 0, out_off = 0, up_off = 0, down_off = 0;
     bool qkv_qp = false, out_qp = false, up_qp = false, down_qp = false;
+    float qkv_scale2 = 1.0f, out_scale2 = 1.0f, up_scale2 = 1.0f, down_scale2 = 1.0f;
     size_t slab_bytes = 0;
   };
   std::vector<LayerMatLayout> layer_layouts;
@@ -617,6 +630,7 @@ struct VisionEncoder::Impl {
       out.K = static_cast<int>(ti.shape[0]);
       out.N = static_cast<int>(ti.shape[1]);
       out.rb = vx::quant::row_bytes(ti.type, out.K);
+      out.scale2 = load_optional_scale2(mf, ti);
       auto host_buf = prepare_weight_host(mf, ti, out.is_qp);
       VXD_VIS_CK(cudaMalloc(&out.d_ptr, host_buf.size()));
       VXD_VIS_CK(cudaMemcpy(out.d_ptr, host_buf.data(), host_buf.size(), cudaMemcpyHostToDevice));
@@ -669,7 +683,10 @@ struct VisionEncoder::Impl {
 
     // 3. Measure per-layer matrix slab sizes across all 50 encoder layers.
     const auto needs_unpack = [](uint32_t t) {
-      return vx::quant::vtq::is_vtq(static_cast<int>(t));
+      return vx::quant::vtq::is_vtq(static_cast<int>(t)) ||
+             vx::quant::nvfp4::is_nvfp4(static_cast<int>(t)) ||
+             t == static_cast<uint32_t>(vx::GgmlType::MXFP4) ||
+             t == static_cast<uint32_t>(vx::GgmlType::MXFP8);
     };
     bool any_vtq = needs_unpack(w_adapter_fc1.type) ||
                    needs_unpack(w_adapter_fc2.type) ||
@@ -688,10 +705,10 @@ struct VisionEncoder::Impl {
       }
 
       auto& ly = layer_layouts[static_cast<size_t>(l)];
-      ly.qkv_type = tqkv.type; ly.qkv_rb = vx::quant::row_bytes(tqkv.type, spec.n_embd);
-      ly.out_type = tout.type; ly.out_rb = vx::quant::row_bytes(tout.type, spec.n_embd);
-      ly.up_type = tup.type;   ly.up_rb = vx::quant::row_bytes(tup.type, spec.n_embd);
-      ly.down_type = tdn.type; ly.down_rb = vx::quant::row_bytes(tdn.type, spec.n_ff);
+      ly.qkv_type = tqkv.type; ly.qkv_rb = vx::quant::row_bytes(tqkv.type, spec.n_embd); ly.qkv_scale2 = load_optional_scale2(mf, tqkv);
+      ly.out_type = tout.type; ly.out_rb = vx::quant::row_bytes(tout.type, spec.n_embd); ly.out_scale2 = load_optional_scale2(mf, tout);
+      ly.up_type = tup.type;   ly.up_rb = vx::quant::row_bytes(tup.type, spec.n_embd);   ly.up_scale2 = load_optional_scale2(mf, tup);
+      ly.down_type = tdn.type; ly.down_rb = vx::quant::row_bytes(tdn.type, spec.n_ff);   ly.down_scale2 = load_optional_scale2(mf, tdn);
 
       size_t off = 0;
       ly.qkv_off = off;  off = align256(off + tqkv.nbytes);
@@ -920,7 +937,11 @@ struct VisionEncoder::Impl {
       if (ev_dma_ready[pp]) { (void)cudaEventDestroy(ev_dma_ready[pp]); ev_dma_ready[pp] = nullptr; }
       if (ev_dma_consumed[pp]) { (void)cudaEventDestroy(ev_dma_consumed[pp]); ev_dma_consumed[pp] = nullptr; }
     }
-    if (compute_stream) { (void)cudaStreamDestroy(compute_stream); compute_stream = nullptr; }
+    if (compute_stream) {
+      axd::kern::gpu::release_volta_splitk_scratch(cfg.device, compute_stream);
+      (void)cudaStreamDestroy(compute_stream);
+      compute_stream = nullptr;
+    }
     if (dma_stream) { (void)cudaStreamDestroy(dma_stream); dma_stream = nullptr; }
   }
 
@@ -928,19 +949,19 @@ struct VisionEncoder::Impl {
 
   // Linear projection for a chunk of `m` rows (m <= chunk_cap): Y[m, N_out] = X[m, K] @ W[N_out, K]^T
   void run_linear_chunk(uint32_t type, const uint8_t* d_w, size_t rb, int N_out, int K, bool is_qp,
-                        const float* d_x_f32, int m, float* d_y_f32) {
+                        const float* d_x_f32, int m, float* d_y_f32, float scale2 = 1.0f) {
     if (m <= 0) return;
     if (vx::quant::vtq::is_vtq(static_cast<int>(type))) {
       axd::kern::gpu::launch_quantize_fitq_act(
           compute_stream, d_x_f32, K, m, K,
-          nullptr, nullptr, nullptr, d_chunk_x_f16, /*vtq_r64=*/true);
+          nullptr, nullptr, nullptr, d_chunk_x_f16, /*vtq_r64=*/true, /*allow_adapair=*/false);
       axd::kern::gpu::launch_dense_linear_cuda(
           compute_stream, type, d_w, rb, N_out, K,
           d_x_f32, K, nullptr, nullptr, nullptr,
           m, d_y_f32, N_out,
           /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
           d_chunk_x_f16, /*force_wmma_fp16=*/false,
-          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp);
+          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, /*allow_adapair=*/false, scale2);
       return;
     }
     if (type == static_cast<uint32_t>(vx::GgmlType::F16)) {
@@ -968,13 +989,13 @@ struct VisionEncoder::Impl {
           nullptr, nullptr, nullptr, m, d_y_f32, N_out,
           /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
           d_chunk_x_f16, /*force_wmma_fp16=*/false,
-          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp);
+          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp, /*allow_adapair=*/false, scale2);
       return;
     }
     axd::kern::gpu::launch_dense_linear_cuda(
         compute_stream, type, d_w, rb, N_out, K, d_x_f32, K,
         nullptr, nullptr, nullptr, m, d_y_f32, N_out,
-        false, false, false);
+        false, false, false, nullptr, false, nullptr, 0, false, false, scale2);
   }
 
   std::vector<AttnTile> build_attn_tiles(const std::vector<int32_t>& cu_seqlens) const {
@@ -1158,7 +1179,7 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.qkv_type, slab + ly.qkv_off, ly.qkv_rb, 3 * D, D, ly.qkv_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.qkv_scale2);
         const int half_pairs = spec.n_head * (spec.head_dim / 2);
         const dim3 g_rope(static_cast<unsigned>((half_pairs + 255) / 256), static_cast<unsigned>(m));
         k_vision_qkv_bias_rope_f16<<<g_rope, 256, 0, compute_stream>>>(
@@ -1183,7 +1204,7 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.out_type, slab + ly.out_off, ly.out_rb, D, D, ly.out_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.out_scale2);
         const dim3 g_res(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(m));
         k_vision_add_bias_residual_f32<<<g_res, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, d_chunk_y_f32, lv.b_out, m, D);
@@ -1195,12 +1216,12 @@ struct VisionEncoder::Impl {
       for (int t0 = 0; t0 < N; t0 += chunk_cap) {
         const int m = std::min(chunk_cap, N - t0);
         run_linear_chunk(ly.up_type, slab + ly.up_off, ly.up_rb, spec.n_ff, D, ly.up_qp,
-                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32);
+                         b.d_work + static_cast<size_t>(t0) * D, m, d_chunk_y_f32, ly.up_scale2);
         const dim3 g_gelu(static_cast<unsigned>((spec.n_ff + 255) / 256), static_cast<unsigned>(m));
         k_vision_bias_gelu_f32<<<g_gelu, 256, 0, compute_stream>>>(d_chunk_y_f32, lv.b_up, m, spec.n_ff);
         // Output of fc2 fits in b.d_work[t0 .. t0+m) safely since we've already consumed b.d_work[t0..t0+m)!
         run_linear_chunk(ly.down_type, slab + ly.down_off, ly.down_rb, D, spec.n_ff, ly.down_qp,
-                         d_chunk_y_f32, m, b.d_work + static_cast<size_t>(t0) * D);
+                         d_chunk_y_f32, m, b.d_work + static_cast<size_t>(t0) * D, ly.down_scale2);
         const dim3 g_res(static_cast<unsigned>((D + 255) / 256), static_cast<unsigned>(m));
         k_vision_add_bias_residual_f32<<<g_res, 256, 0, compute_stream>>>(
             b.d_hidden + static_cast<size_t>(t0) * D, b.d_work + static_cast<size_t>(t0) * D, lv.b_down, m, D);
@@ -1246,7 +1267,7 @@ struct VisionEncoder::Impl {
       run_linear_chunk(w_adapter_fc1.type, w_adapter_fc1.d_ptr, w_adapter_fc1.rb,
                        spec.projector_hidden_size, spec.out_hidden_size, w_adapter_fc1.is_qp,
                        b.d_merged + static_cast<size_t>(t0) * spec.out_hidden_size, m,
-                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size);
+                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, w_adapter_fc1.scale2);
       const dim3 g_act(static_cast<unsigned>((spec.projector_hidden_size + 255) / 256), static_cast<unsigned>(m));
       k_vision_bias_gelu_f32<<<g_act, 256, 0, compute_stream>>>(
           b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, nullptr, m, spec.projector_hidden_size);
@@ -1254,13 +1275,13 @@ struct VisionEncoder::Impl {
       // fc2: [m, 4096] -> [m, 4096] (via d_chunk_y_f32, then exact GELU)
       run_linear_chunk(w_adapter_fc2.type, w_adapter_fc2.d_ptr, w_adapter_fc2.rb,
                        spec.projector_hidden_size, spec.projector_hidden_size, w_adapter_fc2.is_qp,
-                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, m, d_chunk_y_f32);
+                       b.d_proj_mid + static_cast<size_t>(t0) * spec.projector_hidden_size, m, d_chunk_y_f32, w_adapter_fc2.scale2);
       k_vision_bias_gelu_f32<<<g_act, 256, 0, compute_stream>>>(d_chunk_y_f32, nullptr, m, spec.projector_hidden_size);
 
       // projection: [m, 4096] -> [m, 6656]
       run_linear_chunk(w_projection.type, w_projection.d_ptr, w_projection.rb,
                        spec.text_hidden_size, spec.projector_hidden_size, w_projection.is_qp,
-                       d_chunk_y_f32, m, b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size);
+                       d_chunk_y_f32, m, b.d_out_embeds + static_cast<size_t>(t0) * spec.text_hidden_size, w_projection.scale2);
     }
 
     // perception_emb_norm: RMSNorm without scale (eps = text_rms_norm_eps = 1e-5)

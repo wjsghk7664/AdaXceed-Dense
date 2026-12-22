@@ -618,6 +618,12 @@ if(NOT CX_ENABLE_MOE_MODELS)
   add_test(NAME axd-host-tests COMMAND axd-host-tests)
   set_tests_properties(axd-host-tests PROPERTIES TIMEOUT 60)
 
+  add_executable(vx-ada-policy-fixture tests/ada_policy_fixture.cpp)
+  target_include_directories(vx-ada-policy-fixture PRIVATE src)
+  target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
+  add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
+  set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
+
   include(GNUInstallDirs)
   set(_VX_INSTALL_BINS vx)
   if(MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/utf8.manifest")

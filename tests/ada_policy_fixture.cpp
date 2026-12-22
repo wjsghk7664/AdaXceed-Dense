@@ -251,32 +251,78 @@ int main() {
       transcode_qp_to_adapair(static_cast<uint32_t>(tp), w_qp.data(), w_ada_from_qp.data(), rows, nb);
       check(w_ada == w_ada_from_qp, "T4.5: transcode_qp_to_adapair matches pack_vtq_concat_adapair bit-for-bit");
 
-      // Check exact integer dot-product parity between canonical rotated decode and AdaPair s8 = m^0x80 decode
+      // Regression test (P0-09): in-place aliasing transcode (`qp_src == ada_dst`), incl. non-8-row tail!
+      std::vector<uint8_t> w_inplace = w_qp;
+      transcode_qp_to_adapair(static_cast<uint32_t>(tp), w_inplace.data(), w_inplace.data(), rows, nb);
+      check(w_inplace == w_ada, "T4.5b: in-place transcode_qp_to_adapair (src == dst, incl. tail) matches bit-for-bit");
+
+      // Check exact integer dot-product parity decoding independently from packed `w_ada` vs canonical `w_can`!
       bool dot_exact = true;
       for (int r = 0; r < rows; ++r) {
         int64_t ref_dot = 0;
         int64_t ada_dot = 0;
+        const bool in_tile = (r < m_tiles * 8);
+        const int mt = r >> 3;
+        const int j = r & 7;
         for (int b = 0; b < nb; ++b) {
           const uint8_t* blk = w_can.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(b) * static_cast<size_t>(bb);
           for (int q = 0; q < 4; ++q) {
-            uint32_t mw[8];
+            uint32_t mw_ref[8];
             switch (tp) {
-              case 64: vx::quant::vtq::decode_slice_canonical<64>(blk + 2, q, mw); break;
-              case 65: vx::quant::vtq::decode_slice_canonical<65>(blk + 2, q, mw); break;
-              case 66: vx::quant::vtq::decode_slice_canonical<66>(blk + 2, q, mw); break;
-              case 67: vx::quant::vtq::decode_slice_canonical<67>(blk + 2, q, mw); break;
-              case 68: vx::quant::vtq::decode_slice_canonical<68>(blk + 2, q, mw); break;
-              case 69: vx::quant::vtq::decode_slice_canonical<69>(blk + 2, q, mw); break;
+              case 64: vx::quant::vtq::decode_slice_canonical<64>(blk + 2, q, mw_ref); break;
+              case 65: vx::quant::vtq::decode_slice_canonical<65>(blk + 2, q, mw_ref); break;
+              case 66: vx::quant::vtq::decode_slice_canonical<66>(blk + 2, q, mw_ref); break;
+              case 67: vx::quant::vtq::decode_slice_canonical<67>(blk + 2, q, mw_ref); break;
+              case 68: vx::quant::vtq::decode_slice_canonical<68>(blk + 2, q, mw_ref); break;
+              case 69: vx::quant::vtq::decode_slice_canonical<69>(blk + 2, q, mw_ref); break;
+            }
+            // Reconstruct the slice payload independently from `w_ada` (either packed AdaPair lane or tail row)
+            uint8_t ada_payload[80]{};
+            if (in_tile) {
+              const int ln_a = adapair_lane(j, q);
+              const uint8_t* pd = w_ada.data() + (static_cast<size_t>(mt) * nb + b) * static_cast<size_t>(tb) + 16;
+              if (tp == 64) {
+                std::memcpy(ada_payload + q * 8, pd + ln_a * 8, 8);
+              } else if (tp == 65) {
+                std::memcpy(ada_payload + q * 8, pd + ln_a * 8, 8);
+                std::memcpy(ada_payload + 32 + q * 2, pd + 256 + ln_a * 2, 2);
+              } else if (tp == 66) {
+                std::memcpy(ada_payload + q * 8, pd + ln_a * 8, 8);
+                std::memcpy(ada_payload + 32 + q * 4, pd + 256 + ln_a * 4, 4);
+              } else if (tp == 67) {
+                std::memcpy(ada_payload + q * 8, pd + ln_a * 8, 8);
+                std::memcpy(ada_payload + 32 + q * 4, pd + 256 + ln_a * 4, 4);
+                std::memcpy(ada_payload + 48 + q * 2, pd + 384 + ln_a * 2, 2);
+              } else if (tp == 68) {
+                std::memcpy(ada_payload + q * 16, pd + ln_a * 16, 16);
+              } else {
+                std::memcpy(ada_payload + q * 16, pd + ln_a * 16, 16);
+                std::memcpy(ada_payload + 64 + q * 4, pd + 512 + ln_a * 4, 4);
+              }
+            } else {
+              const uint8_t* tail_blk = w_ada.data() + static_cast<size_t>(m_tiles) * nb * tb +
+                                        static_cast<size_t>(r - m_tiles * 8) * rb +
+                                        static_cast<size_t>(b) * static_cast<size_t>(bb);
+              std::memcpy(ada_payload, tail_blk + 2, static_cast<size_t>(bb - 2));
+            }
+            uint32_t mw_ada[8];
+            switch (tp) {
+              case 64: vx::quant::vtq::decode_slice_canonical<64>(ada_payload, q, mw_ada); break;
+              case 65: vx::quant::vtq::decode_slice_canonical<65>(ada_payload, q, mw_ada); break;
+              case 66: vx::quant::vtq::decode_slice_canonical<66>(ada_payload, q, mw_ada); break;
+              case 67: vx::quant::vtq::decode_slice_canonical<67>(ada_payload, q, mw_ada); break;
+              case 68: vx::quant::vtq::decode_slice_canonical<68>(ada_payload, q, mw_ada); break;
+              case 69: vx::quant::vtq::decode_slice_canonical<69>(ada_payload, q, mw_ada); break;
             }
             for (int ks = 0; ks < 4; ++ks) {
               const int col_base = b * 128 + ((ks >> 1) * 64) + 16 * q + ((ks & 1) * 8);
-              const uint32_t lo_s8 = mw[2 * ks] ^ 0x80808080u;
-              const uint32_t hi_s8 = mw[2 * ks + 1] ^ 0x80808080u;
+              const uint32_t lo_s8 = mw_ada[2 * ks] ^ 0x80808080u;
+              const uint32_t hi_s8 = mw_ada[2 * ks + 1] ^ 0x80808080u;
               const uint32_t xlo = static_cast<uint32_t>(x_ada[static_cast<size_t>(b)].qs[ks][q]);
               const uint32_t xhi = static_cast<uint32_t>(x_ada[static_cast<size_t>(b)].qs[ks][4 + q]);
               for (int i = 0; i < 4; ++i) {
-                const int w0_ref = static_cast<int>((mw[2 * ks] >> (8 * i)) & 0xFFu) - 128;
-                const int w1_ref = static_cast<int>((mw[2 * ks + 1] >> (8 * i)) & 0xFFu) - 128;
+                const int w0_ref = static_cast<int>((mw_ref[2 * ks] >> (8 * i)) & 0xFFu) - 128;
+                const int w1_ref = static_cast<int>((mw_ref[2 * ks + 1] >> (8 * i)) & 0xFFu) - 128;
                 ref_dot += static_cast<int64_t>(w0_ref) * x_rot_i8[static_cast<size_t>(col_base + i)];
                 ref_dot += static_cast<int64_t>(w1_ref) * x_rot_i8[static_cast<size_t>(col_base + 4 + i)];
 
@@ -291,7 +337,7 @@ int main() {
         }
         if (ref_dot != ada_dot) dot_exact = false;
       }
-      check(dot_exact, "T4.6: AdaPair-S8 symmetric int8 dot product equals canonical VTQ bit-for-bit (0 error, 0 xsum)");
+      check(dot_exact, "T4.6: independent AdaPair-S8 packed decode int8 dot product equals canonical VTQ bit-for-bit (0 error, 0 xsum)");
     }
   }
 

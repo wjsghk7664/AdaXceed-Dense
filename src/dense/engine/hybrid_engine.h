@@ -124,6 +124,7 @@ struct EngineStats {
 };
 
 struct SharedHeadView {
+  int device = -1;
   const uint8_t* d_weight = nullptr;
   uint32_t type = 0;
   size_t row_bytes = 0;

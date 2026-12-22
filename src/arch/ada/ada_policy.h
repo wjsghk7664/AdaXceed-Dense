@@ -11,6 +11,7 @@
 //   3. Clean environment-variable overrides (`VX_ADA_*`) defaulting to `auto` for profiling & A/B tuning.
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -465,8 +466,8 @@ inline void pack_vtq_concat_adapair(uint32_t type,
   }
 }
 
-// O(1) pure-memcpy in-memory transcode between Volta Quadpair (`[8x128]`) and AdaPair (`[8x128]`) super-tiles.
-// Exact same byte size; enables zero-reencode load-time conversion or in-place lane permutation (`lane_qp <-> lane_ada`).
+// O(1) auxiliary-storage, O(tiles) pure-memcpy in-memory transcode between Volta Quadpair (`[8x128]`) and AdaPair (`[8x128]`) super-tiles.
+// Exact same byte size; enables zero-reencode load-time conversion or safe in-place lane permutation (`lane_qp <-> lane_ada`).
 template <int VTYPE>
 inline void transcode_qp_to_adapair_typed(const uint8_t* qp_src, uint8_t* ada_dst, int total_rows, int nb) {
   using namespace vx::quant::vtq;
@@ -475,10 +476,18 @@ inline void transcode_qp_to_adapair_typed(const uint8_t* qp_src, uint8_t* ada_ds
   if (total_rows <= 0 || nb <= 0) return;
   const int m_tiles = total_rows >> 3;
   const size_t total_tiles = static_cast<size_t>(m_tiles) * static_cast<size_t>(nb);
+  std::array<uint8_t, TB> tmp{};
   for (size_t ti = 0; ti < total_tiles; ++ti) {
     const uint8_t* ts = qp_src + ti * TB;
     uint8_t* td = ada_dst + ti * TB;
-    std::memcpy(td, ts, 16);  // 8 fp16 scales unchanged
+    const bool tile_overlaps = (td < ts + TB) && (ts < td + TB);
+    if (tile_overlaps) {
+      std::memcpy(tmp.data(), ts, TB);
+      ts = tmp.data();
+    }
+    if (td != ts) {
+      std::memcpy(td, ts, 16);  // 8 fp16 scales unchanged
+    }
     const uint8_t* ps = ts + 16;
     uint8_t* pd = td + 16;
     for (int lane_a = 0; lane_a < 32; ++lane_a) {
@@ -506,9 +515,9 @@ inline void transcode_qp_to_adapair_typed(const uint8_t* qp_src, uint8_t* ada_ds
     }
   }
   const int r_tail = m_tiles * 8;
-  if (r_tail < total_rows) {
+  if (r_tail < total_rows && ada_dst != qp_src) {
     const size_t tail_bytes = static_cast<size_t>(total_rows - r_tail) * static_cast<size_t>(nb) * BB;
-    std::memcpy(ada_dst + total_tiles * TB, qp_src + total_tiles * TB, tail_bytes);
+    std::memmove(ada_dst + total_tiles * TB, qp_src + total_tiles * TB, tail_bytes);
   }
 }
 
