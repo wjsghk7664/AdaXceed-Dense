@@ -17,10 +17,10 @@
 </p>
 
 <p align="center">
-  <a href="#xceed-생태계-허브-앤-스포크-구조">생태계 구조</a> &nbsp;·&nbsp;
-  <a href="#아키텍처--모델-지원-매트릭스">지원 매트릭스</a> &nbsp;·&nbsp;
-  <a href="#통합-엔진-핵심-기능">핵심 기능</a> &nbsp;·&nbsp;
   <a href="#빠른-시작">빠른 시작</a> &nbsp;·&nbsp;
+  <a href="#아키텍처--모델-지원-매트릭스">지원 매트릭스</a> &nbsp;·&nbsp;
+  <a href="#xceed-생태계-허브-앤-스포크-구조">생태계 구조</a> &nbsp;·&nbsp;
+  <a href="#통합-엔진-핵심-기능">핵심 기능</a> &nbsp;·&nbsp;
   <a href="#실측-멀티-아키텍처-벤치마크">벤치마크</a> &nbsp;·&nbsp;
   <a href="#사전-양자화-모델-허브">모델 허브</a> &nbsp;·&nbsp;
   <a href="#문서-안내">문서 안내</a>
@@ -30,89 +30,19 @@
 
 **CUDAXceed**는 모든 아키텍처 특화 파생 엔진인 **`*Xceed`**(MoE + Dense 통합)와 **`*Xceed-Dense`**(경량 Dense/VLM 전용)가 분기·빌드되고, 각 세대별 극한 커널 최적화가 다시 합류하는 **공식 업스트림 본체(Canonical Hub)**입니다.
 
-- **단일 표준 바이너리 스위트 (`vx`)**: `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` 하나로 **MoE/하이브리드**(`qwen4exp`, `mistral5`, `gemma4`, `ds41`)와 **범용 Dense/VLM**(`Muse-Glimmer`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`)을 자동 라우팅해 점검·플래닝·채팅·서빙·벤치마크할 수 있습니다. 경량 `*-Dense` 포크 프로필은 모든 MoE 번역 단위를 제외하고 `vx`와 함께 `vxd` / `axd` / `bxd` 호환 별칭을 생성합니다.
-- **전 모델 상시 실행 2-Tier 보장**: 세대별 최적화 팩(`volta`, `ampere`, `blackwell`)이 단일 팻 바이너리에 함께 링크되어 런타임 SM에 따라 자동 디스패치되며, 범용 `portable` CUDA 팩이 항상 함께 동작합니다. 특정 GPU 세대에 아직 전용 특화가 완료되지 않은 모델이라도 즉시 컴파일·실행(`✅ Portable Compat`)되며, 각 포크에서 전용 특화가 완성되면 업스트림에 합류(`⭐ Native Specialized`)합니다.
-- **외부 추론 프레임워크 의존성 제로**: 세대별 Tensor Core PTX/SASS 커널(`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, 5세대 `mxf4nvf4` `NVFP4`), 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩, 무손실 투기적 디코딩(`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`), 상용 수준 OpenAI / Anthropic / Ollama HTTP 서버를 하나의 C++20/CUDA 코드베이스에 완비했습니다.
+- **단일 표준 바이너리 스위트 (`vx`)**:
+  - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` 하나로 **MoE/하이브리드**(`qwen4exp`, `mistral5`, `gemma4`, `ds41`)를 점검·플래닝·채팅·서빙·벤치마크합니다.
+  - **범용 Dense/VLM**(`Muse-Glimmer`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`)도 자동 라우팅합니다.
+  - 경량 `*-Dense` 포크 프로필은 모든 MoE 번역 단위를 제외하고 `vx`와 함께 `vxd` / `axd` / `bxd` 호환 별칭을 생성합니다.
+- **전 모델 상시 실행 2-Tier 보장**:
+  - 세대별 최적화 팩(`volta`, `ampere`, `blackwell`)이 단일 팻 바이너리에 링크되어 런타임 SM에 따라 자동 디스패치됩니다.
+  - 범용 `portable` CUDA 팩으로 미특화 모델도 즉시 실행(`✅ Portable Compat`)되며, 포크 특화 커널 완성 시 업스트림에 합류(`⭐ Native Specialized`)합니다.
+- **외부 추론 프레임워크 의존성 제로**:
+  - 세대별 Tensor Core PTX/SASS(`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, 5세대 `mxf4nvf4` `NVFP4`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩을 내장했습니다.
+  - 무손실 투기적 디코딩(`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`)과 상용 OpenAI / Anthropic / Ollama HTTP 서버를 제공합니다.
 
 > [!NOTE]
 > **통합 범위 안내**: 비디오 확산 추론 엔진(**[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)**, Wan 2.1/2.2)은 의도적으로 LLM/VLM 통합 코어에서 분리해 독립 저장소로 유지합니다.
-
----
-
-## Xceed 생태계: 허브-앤-스포크 구조
-
-모든 특화 파생 엔진은 이 단일 업스트림 소스 트리에서 직교하는 두 개의 CMake 축 — **`CX_ARCH_PACKS`**(하드웨어 아키텍처 팩) × **`CX_MODEL_SCOPE`**(`all` 또는 `dense`) — 으로 정의됩니다. `-DCX_FORK_PROFILE=<이름>` 플래그 또는 포크에 커밋된 5줄짜리 `fork/profile.cmake`만으로 빌드되므로, 파생 저장소에서 개발한 아키텍처 전용 커널이 `src/arch/<pack>/` 경로로 충돌 없이 업스트림에 머지됩니다.
-
-```mermaid
-flowchart TD
-  HUB["CUDAXceed — 공식 업스트림 허브\nsm_61..sm_121a · MoE/하이브리드 + 범용 Dense/VLM\n표준 바이너리: vx / vx-serve / vx-prefill / vx-spec / vx-tier"]
-
-  subgraph MOE["MoE + Dense 통합 포크 프로필 (CX_MODEL_SCOPE=all)"]
-    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
-    AX["AmpereXceed\nsm_80/86 · FITQ · IMMA"]
-    BX["BlackwellXceed 프로필\nsm_100a/120a/121a · NVFP4"]
-  end
-
-  subgraph DENSE["경량 Dense/VLM 전용 포크 프로필 (CX_MODEL_SCOPE=dense)"]
-    VXD["VoltaXceed-Dense (vx + vxd)\nsm_70 · VTQ 1.0 · 50L VLM"]
-    AXD["AmpereXceed-Dense (vx + axd)\nsm_80/86 · FITQ 1.0 · 3-Way 하이브리드"]
-    BXD["BlackwellXceed-Dense (vx + bxd)\nsm_120a/121a · NVFP4 · DGX Spark"]
-  end
-
-  subgraph TOOLS["동반 양자화·튜닝 툴체인"]
-    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
-  end
-
-  HUB --> VX & AX & BX
-  HUB --> VXD & AXD & BXD
-  VX -. "특화 커널 업스트림 합류" .-> HUB
-  AX -. "특화 커널 업스트림 합류" .-> HUB
-  BX -. "특화 커널 업스트림 합류" .-> HUB
-  VXD & AXD & BXD -. "src/dense/ 동기화" .-> HUB
-  T1 --- HUB
-```
-
-### 생태계 공개 저장소 및 내장 포크 프로필
-
-| 프로젝트 / 포크 프로필 | 공개 저장소 | 대상 GPU 아키텍처 | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | 생성 바이너리 |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **CUDAXceed** *(기본 허브)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | `nvcc` 지원 전 SM (`sm_61..sm_121a`) | `all` *(자동 필터)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
-| **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ 스위트)* |
-| **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ 스위트)* |
-| **`blackwellxceed`** | 내장 프로필 (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ 스위트)* |
-| **`voltaxceed-dense`** | [`wjsghk7664/VoltaXceed-Dense`](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta `sm_70` *(Dense/VLM 전용)* | `volta;portable` | `dense` *(MoE 제외)* | `vx` + `vxd` 별칭 |
-| **`amperexceed-dense`** | [`wjsghk7664/AmpereXceed-Dense`](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere `sm_80;sm_86` *(Dense/VLM 전용)* | `ampere;portable` | `dense` *(MoE 제외)* | `vx` + `axd` 별칭 |
-| **`blackwellxceed-dense`** | [`wjsghk7664/BlackwellXceed-Dense`](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell `sm_120a;sm_121a` *(Dense/VLM 전용)* | `blackwell;ampere;portable` | `dense` *(MoE 제외)* | `vx` + `bxd` 별칭 |
-
-**동반 생태계 도구**: [`VTQ`](https://github.com/wjsghk7664/VTQ) (Volta Quadpair 코덱·인코더) · [`fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) (`FITQ 1.0` `.fitq` 양자화기) · [`fitq-engram-assembler`](https://github.com/wjsghk7664/fitq-engram-assembler) (Engram 테이블 어셈블러) · [`volta-doctor`](https://github.com/wjsghk7664/volta-doctor) (V100 클럭/TDP 유틸리티) · [`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion) *(독립 비디오 확산 엔진)*.
-
----
-
-## 아키텍처 × 모델 지원 매트릭스
-
-로컬 바이너리에 컴파일된 실시간 지원 매트릭스는 **`vx arch-matrix`** (또는 `vx arch-matrix --json -`)로 언제든 확인할 수 있습니다.
-
-| 모델 패밀리 (대표 모델) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **범용 Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **네이티브 특화**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way 하이브리드, 배치 `DFlash-2` | ⭐ **네이티브 특화**<br>5세대 `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **포터블 호환**<br>범용 GGUF & 역양자화 TC/SIMT |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **네이티브 특화**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` MoE 순차 확대 예정* | ✅ **포터블 호환**<br>범용 TC / `__dp4a` 폴백 |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP(N)+EP(N+K)` | ⭐ **네이티브 특화**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트 링 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **포터블 호환**<br>🔜 *`VoltaXceed` `VTQ` 순차 확대 예정* | ⭐ **네이티브 특화**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **네이티브 특화**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티-GPU | ✅ **포터블 호환**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 확대 예정* | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` 네이티브 `MXFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 CUDA 폴백 |
-
-- **⭐ 네이티브 특화 (`native_specialized`)**: 각 GPU 세대 전용 Tensor Core PTX/SASS 커널(Volta `HMMA.884`, Ampere `m16n8k16`/`m16n8k32` `IMMA` + `cp.async`, Blackwell 5세대 `kind::mxf4nvf4` `NVFP4`)과 전용 가중치 레이아웃(`VTQ 1.0` / `FITQ 1.0` / `FITQ-128` / `NVFP4`)을 적용한 최고 성능 계층입니다.
-- **✅ 포터블 호환 (`portable_compat`)**: 아직 해당 세대 전용 커널이 구현되지 않은 모델이라도 `src/arch/portable/` 범용 CUDA 커널과 워프 셔플 폴백을 통해 `vx inspect`, `vx plan`, `vx chat`, `vx serve`, `vx bench` 전 기능을 즉시 실행할 수 있습니다. 기동 로그와 `vx plan --notice`에서 현재 활성 계층을 투명하게 표시합니다.
-
----
-
-## 통합 엔진 핵심 기능
-
-| 영역 | `CUDAXceed` 내장 기능 |
-| :--- | :--- |
-| **44종 이상 양자화 포맷 & 네이티브 코덱** | **Volta `VTQ 1.0`** (`VTQ_T2..T5`, GGML `64..69`), **공식 `FITQ 1.0`** (`.fitq` 무재배치), **`FITQ-128`** (`58..63`), **Blackwell 5세대 `NVFP4` (`mxf4nvf4`) / `MXFP4` / `MXFP8`**, **`NL3`/`NL4`**, **표준 GGUF 30종 이상** (`Q2_K`..`Q8_0`, `IQ1_S`..`IQ4_XS`, `F16`, `BF16`, `F32`), 그리고 `ds41`용 **무변환 HuggingFace SafeTensors** 및 `.vxds` 지원. |
-| **무손실 투기적 디코딩 & 품질 제어** | **기본값 100% 무손실** (`--mode default`, `relax=0.0`) 기반 **`DFlash` / `DFlash-2` (`B=16`)**, **`DMTP` (`B=16`)**, **네이티브 `MTP`**, **`DSpark` (`ds41`)**, **Suffix Decoding 2.0** (드래프터 VRAM `0 MB`), **무손실 Grammar Jump-Forward** (Guided JSON `+22–24%`). 선택형 5-도메인 적응형 릴랙스(`--mode fast`), 프롬프트 인식 **`--lang-guard`**(`auto`/`auto-en`/`auto-ko-only`), **`--ko-en-penalty`**, `Top-N-Sigma`, `XTC`, `DRY` 지원. |
-| **3-Tier 메모리, KV 캐시 & 멀티-GPU** | **3-Tier Moving Market** (`VRAM ↔ Pinned/mmap RAM ↔ NVMe SSD`), **3-Way Dense 하이브리드**(`Static VRAM \|\| Async PCIe DMA \|\| Multi-NUMA AVX2`), **1× RAM 제로카피 `mmap` 오프로드 (`VX_MMAP_OFFLOAD=auto`)**, 영구 재양자화 캐시(**`VX_RQ_CACHE=1`**), **순수 PCIe & NVLink `TP+EP`**, **비대칭 `TP(N)+EP(N+K)`**, **`PP`**, **`Hybrid`**, **7모드 KV**(`f32`/`f16`/`k32`/`k16v8`/`i8`/`k8v4`/`q4+1-bit QJL`), **동적 Paged Radix KV + 4-bit `NVFP4+FWHT-32` KV**, **`HiCache` L2 RAM / L3 NVMe** 완비. |
-| **상용 서빙 & 멀티모달 VLM** | **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/lora`, `/v1/models/swap`), **Anthropic** (`/v1/messages`, `/count_tokens`), **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`), **Prometheus** (`/metrics`). **32-슬롯 Continuous Batching**, **멀티모달 비전**(`27L` Gemma 4 SigLIP, `50L` Muse Vision, `mmproj`), **런타임 LoRA 핫로드**, **무중단 모델 핫스왑**, Qwen·Mistral Tekken v15·Gemma 4·DeepSeek 추론/툴콜링 완벽 대응. |
 
 ---
 
@@ -198,26 +128,34 @@ docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
 
 # 로컬 GPU 측정 및 VRAM/오프로드 계획·활성 실행 계층 확인
 ./build-cuda/vx probe
-./build-cuda/vx plan ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf --notice
+./build-cuda/vx plan \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf --notice
 
 # 터미널 대화형 채팅 (엄격 무손실 그리디)
-./build-cuda/vx chat ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+./build-cuda/vx chat \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
   --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI / Anthropic / Ollama HTTP 서버 (자동 PCIe/NVLink TP+EP + 제로카피 DFlash2)
 VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
-  ./build-cuda/vx serve ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  ./build-cuda/vx serve \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 
 # 순수 프리필 벤치마크 (TTFT 분리, f16 KV)
 ./build-cuda/vx-prefill prefill /path/to/model-00001.gguf \
   --prompts benchmarks/prompts/qwen38_flash_next/en_16k.tok \
   --kv f16 --context 16384 --opt-in pf_hi,pf_far --bench 4
+
+# 선택: 명시적 커널 opt-in / 비활성화 예시 (HOBBIT 혼합 정밀도, dense2 비활성화)
+./build-cuda/vx serve /path/to/model-00001.gguf --opt-in hobbit --disable */dense2 --port 8080
 ```
 
 #### B. 범용 Dense & VLM 모델 (`Muse-Glimmer-30B`, `Gemma 4 12B/31B`, `Qwen3-32B`, `Llama-3.3-70B`)
 
-`vx inspect`, `vx plan`, `vx serve`가 Dense `.fitq` 및 `.gguf` 모델을 자동 감지해 내장 `DenseBackend`로 라우팅합니다. Continuous Batching 벤치마크(`bench-serve`), 양자화(`quantize`), 비전 검증(`vision-check`) 등 Dense 전용 명령은 `vx dense <하위명령>`으로 직접 실행할 수 있습니다.
+`vx inspect`, `vx plan`, `vx serve`가 Dense `.fitq` 및 `.gguf` 모델을 자동 감지해 내장 `DenseBackend`로 라우팅합니다.
+
+Continuous Batching 벤치마크(`bench-serve`), 양자화(`quantize`), 비전 검증(`vision-check`) 등 Dense 전용 명령은 `vx dense <하위명령>`으로 직접 실행할 수 있습니다.
 
 ```bash
 # 자동 라우팅 통합 OpenAI 서버 (.fitq, FITQ-128, VTQ 1.0, Blackwell NVFP4, 표준 GGUF 지원)
@@ -246,23 +184,140 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ```powershell
 # Windows PowerShell 서빙 예시
 $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
-.\build-cuda\vx.exe serve .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
+.\build-cuda\vx.exe serve `
+  .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 
 ---
 
+## 아키텍처 × 모델 지원 매트릭스
+
+로컬 바이너리에 컴파일된 실시간 지원 매트릭스는 **`vx arch-matrix`** (또는 `vx arch-matrix --json -`)로 언제든 확인할 수 있습니다.
+
+| 모델 패밀리 (대표 모델) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **범용 Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **네이티브 특화**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way 하이브리드, 배치 `DFlash-2` | ⭐ **네이티브 특화**<br>5세대 `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **포터블 호환**<br>범용 GGUF & 역양자화 TC/SIMT |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **네이티브 특화**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` MoE 순차 확대 예정* | ✅ **포터블 호환**<br>범용 TC / `__dp4a` 폴백 |
+| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP(N)+EP(N+K)` | ⭐ **네이티브 특화**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트 링 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **포터블 호환**<br>🔜 *`VoltaXceed` `VTQ` 순차 확대 예정* | ⭐ **네이티브 특화**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **네이티브 특화**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티-GPU | ✅ **포터블 호환**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 확대 예정* | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` 네이티브 `MXFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 CUDA 폴백 |
+
+- **⭐ 네이티브 특화 (`native_specialized`)**:
+  - 세대 전용 Tensor Core PTX/SASS 커널(Volta `HMMA.884`, Ampere `m16n8k16`/`m16n8k32` `IMMA` + `cp.async`, Blackwell 5세대 `kind::mxf4nvf4` `NVFP4`).
+  - 하드웨어 맞춤 가중치 레이아웃(`VTQ 1.0` / `FITQ 1.0` / `FITQ-128` / `NVFP4`)을 적용한 최고 성능 계층입니다.
+- **✅ 포터블 호환 (`portable_compat`)**:
+  - 전용 커널 미구현 모델도 `src/arch/portable/` 범용 CUDA 커널·워프 셔플 폴백으로 `vx inspect`/`plan`/`chat`/`serve`/`bench` 전 기능을 즉시 실행합니다.
+  - 기동 로그와 `vx plan --notice`에서 현재 활성 실행 계층을 투명하게 표시합니다.
+
+---
+
+## Xceed 생태계: 허브-앤-스포크 구조
+
+모든 특화 파생 엔진은 이 단일 업스트림 소스 트리에서 직교하는 두 CMake 축 — **`CX_ARCH_PACKS`**(하드웨어 아키텍처 팩) × **`CX_MODEL_SCOPE`**(`all` 또는 `dense`) — 으로 정의됩니다.
+
+`-DCX_FORK_PROFILE=<이름>` 플래그 또는 5줄짜리 `fork/profile.cmake`만으로 빌드되며, 파생 저장소의 아키텍처 전용 커널이 `src/arch/<pack>/`로 충돌 없이 업스트림에 머지됩니다.
+
+```mermaid
+flowchart TD
+  HUB["CUDAXceed — 업스트림 허브\nsm_61..sm_121a · MoE/하이브리드 + Dense/VLM\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
+
+  subgraph MOE["MoE + Dense 통합 포크 프로필 (CX_MODEL_SCOPE=all)"]
+    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
+    AX["AmpereXceed\nsm_80/86 · FITQ · IMMA"]
+    BX["BlackwellXceed 프로필\nsm_100a/120a/121a · NVFP4"]
+  end
+
+  subgraph DENSE["경량 Dense/VLM 전용 포크 프로필 (CX_MODEL_SCOPE=dense)"]
+    VXD["VoltaXceed-Dense (vx + vxd)\nsm_70 · VTQ 1.0 · 50L VLM"]
+    AXD["AmpereXceed-Dense (vx + axd)\nsm_80/86 · FITQ 1.0 · 3-Way 하이브리드"]
+    BXD["BlackwellXceed-Dense (vx + bxd)\nsm_120a/121a · NVFP4 · DGX Spark"]
+  end
+
+  subgraph TOOLS["동반 양자화·튜닝 툴체인"]
+    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
+  end
+
+  HUB --> VX & AX & BX
+  HUB --> VXD & AXD & BXD
+  VX -. "특화 커널 업스트림 합류" .-> HUB
+  AX -. "특화 커널 업스트림 합류" .-> HUB
+  BX -. "특화 커널 업스트림 합류" .-> HUB
+  VXD & AXD & BXD -. "src/dense/ 동기화" .-> HUB
+  T1 --- HUB
+```
+
+### 생태계 공개 저장소 및 내장 포크 프로필
+
+| 프로젝트 / 포크 프로필 | 공개 저장소 | 대상 GPU 아키텍처 | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | 생성 바이너리 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **CUDAXceed** *(기본 허브)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | `nvcc` 지원 전 SM (`sm_61..sm_121a`) | `all` *(자동 필터)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
+| **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ 스위트)* |
+| **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ 스위트)* |
+| **`blackwellxceed`** | 내장 프로필 (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ 스위트)* |
+| **`voltaxceed-dense`** | [`wjsghk7664/VoltaXceed-Dense`](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta `sm_70` *(Dense/VLM 전용)* | `volta;portable` | `dense` *(MoE 제외)* | `vx` + `vxd` 별칭 |
+| **`amperexceed-dense`** | [`wjsghk7664/AmpereXceed-Dense`](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere `sm_80;sm_86` *(Dense/VLM 전용)* | `ampere;portable` | `dense` *(MoE 제외)* | `vx` + `axd` 별칭 |
+| **`blackwellxceed-dense`** | [`wjsghk7664/BlackwellXceed-Dense`](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell `sm_120a;sm_121a` *(Dense/VLM 전용)* | `blackwell;ampere;portable` | `dense` *(MoE 제외)* | `vx` + `bxd` 별칭 |
+
+**동반 생태계 도구**:
+
+- [`VTQ`](https://github.com/wjsghk7664/VTQ) (Volta Quadpair 코덱·인코더) · [`fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) (`FITQ 1.0` `.fitq` 양자화기)
+- [`fitq-engram-assembler`](https://github.com/wjsghk7664/fitq-engram-assembler) (Engram 테이블 어셈블러) · [`volta-doctor`](https://github.com/wjsghk7664/volta-doctor) (V100 클럭/TDP 유틸리티)
+- [`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion) *(독립 비디오 확산 엔진)*
+
+---
+
+## 통합 엔진 핵심 기능
+
+| 영역 | `CUDAXceed` 내장 기능 요약 |
+| :--- | :--- |
+| **44종 이상 양자화 포맷 & 네이티브 코덱** | Volta `VTQ 1.0`, 공식 `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 표준 GGUF 30종+, SafeTensors |
+| **무손실 투기적 디코딩 & 품질 제어** | 무손실 기본(`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`MTP`/`DSpark`/`Suffix 2.0`, Grammar Jump-Forward, `--lang-guard` |
+| **3-Tier 메모리, KV 캐시 & 멀티-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way 하이브리드, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Hybrid`, 7모드 KV, Paged FP4 KV, `HiCache` |
+| **상용 서빙 & 멀티모달 VLM** | OpenAI / Anthropic / Ollama / Prometheus API, 32-슬롯 Continuous Batching, 27L/50L 비전, LoRA 핫로드, 모델 핫스왑 |
+
+- **44종 이상 양자화 포맷 & 네이티브 코덱**:
+  - **Volta `VTQ 1.0`** (`VTQ_T2..T5`, GGML `64..69`), **공식 `FITQ 1.0`** (`.fitq` 무재배치), **`FITQ-128`** (`58..63`), **`NL3`/`NL4`**.
+  - **Blackwell 5세대 `NVFP4` (`mxf4nvf4`) / `MXFP4` / `MXFP8`**, **표준 GGUF 30종 이상** (`Q2_K`..`Q8_0`, `IQ1_S`..`IQ4_XS`, `F16`, `BF16`, `F32`).
+  - `ds41`용 **무변환 HuggingFace SafeTensors** 및 `.vxds` 지원.
+- **무손실 투기적 디코딩 & 품질 제어**:
+  - **기본값 100% 무손실** (`--mode default`, `relax=0.0`) 기반 **`DFlash` / `DFlash-2` (`B=16`)**, **`DMTP` (`B=16`)**, **네이티브 `MTP`**, **`DSpark` (`ds41`)**.
+  - **Suffix Decoding 2.0** (드래프터 VRAM `0 MB`) 및 **무손실 Grammar Jump-Forward** (Guided JSON `+22–24%`).
+  - 선택형 5-도메인 적응형 릴랙스(`--mode fast`), 프롬프트 인식 **`--lang-guard`**(`auto`/`auto-en`/`auto-ko-only`), **`--ko-en-penalty`**, `Top-N-Sigma`, `XTC`, `DRY`.
+- **3-Tier 메모리, KV 캐시 & 멀티-GPU**:
+  - **3-Tier Moving Market** (`VRAM ↔ Pinned/mmap RAM ↔ NVMe SSD`) 및 **3-Way Dense 하이브리드** (`Static VRAM || Async PCIe DMA || Multi-NUMA AVX2`).
+  - **1× RAM 제로카피 `mmap` 오프로드 (`VX_MMAP_OFFLOAD=auto`)** 및 영구 재양자화 캐시 (**`VX_RQ_CACHE=1`**).
+  - 멀티-GPU: **순수 PCIe & NVLink `TP+EP`**, **비대칭 `TP(N)+EP(N+K)`**, **`PP`**, **`Hybrid`**.
+  - KV 캐시: **7모드 KV**(`f32`/`f16`/`k32`/`k16v8`/`i8`/`k8v4`/`q4+1-bit QJL`), **동적 Paged Radix KV + 4-bit `NVFP4+FWHT-32` KV**, **`HiCache` L2 RAM / L3 NVMe**.
+- **상용 서빙 & 멀티모달 VLM**:
+  - **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/lora`, `/v1/models/swap`), **Anthropic** (`/v1/messages`, `/count_tokens`).
+  - **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`) 및 **Prometheus** (`/metrics`).
+  - **32-슬롯 Continuous Batching**, **멀티모달 비전**(`27L` Gemma 4 SigLIP, `50L` Muse Vision, `mmproj`), **런타임 LoRA 핫로드**, **무중단 모델 핫스왑**.
+  - Qwen · Mistral Tekken v15 · Gemma 4 · DeepSeek 추론 및 툴콜링 완벽 대응.
+
+---
+
 ## 이종 멀티-GPU (Heterogeneous Multi-GPU) 실행
 
-CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`)부터 세대가 다른 교차 아키텍처 조합(`RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`)까지 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하지 않고 각 GPU가 자신의 최적 커널 경로로 독립 실행**합니다.
+CUDAXceed는 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하지 않고 각 GPU가 자신의 최적 커널 경로로 독립 실행**하는 이종 멀티-GPU 구성을 지원합니다:
 
-- **GPU별 독립 최적 라우팅 (`RankRoute` + `PerDeviceOnce`)**: 각 GPU가 자신의 컴파일된 아키텍처 팩(`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA 경로, `cp.async` 스테이지 깊이, 공유 메모리 한계(`sm_80` 164 KB, `sm_86` 100 KB, `sm_120a` 99 KB, `sm_70` 96 KB)를 독립 선택하며, 단일 GPU 전역 정적 캐시를 완전히 제거했습니다(CI 정적 린트 `vx-no-global-cuda-static` 강제 검증).
+- **지원 이종 GPU 조합**:
+  - **동일 세대 이종 조합**: `RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`.
+  - **교차 아키텍처 조합**: `RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`.
+- **GPU별 독립 최적 라우팅 (`RankRoute` + `PerDeviceOnce`)**:
+  - 각 GPU가 자신의 아키텍처 팩(`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA 경로, `cp.async` 스테이지 깊이를 독립 선택합니다.
+  - SM별 공유 메모리 한계(`sm_80` 164 KB, `sm_86` 100 KB, `sm_120a` 99 KB, `sm_70` 96 KB)를 독립 구성하며 단일 GPU 전역 정적 캐시를 제거했습니다(CI 린트 `vx-no-global-cuda-static`).
 - **4가지 이종 실행 토폴로지 (`--gpu-mode` / `--parallel` + `--gpu-share`)**:
-  - **`peer` (Primary + Peer Expert Tier)**: Dense 레이어·KV 캐시·LM Head·`DFlash2` 드래프터·핫(Hot) 전문가는 최상위 Primary GPU에 고정하고, 보조 GPU VRAM은 100% 웜(Warm) 전문가 전용 티어(0-히트 시 커널 스킵)로 활용합니다(`RTX 5090 + RTX 3060`, `A100 + T4` 등 성능 격차가 큰 조합에서 자동 선택).
-  - **`tp_ep` (비대칭 EP + TP)**: 각 GPU의 Dense 차감 후 가용 VRAM과 연산 속도(또는 `--gpu-share 70:30` / `VX_GPU_SHARE`)에 비례해 전문가를 워터필 배분하여, 균등 `50/50` 분할로는 작은 카드가 OOM 나는 `24 GB + 12 GB` 조합에서도 100% VRAM 상주를 달성합니다.
-  - **`pp` / `split` (이종 파이프라인 병렬)**: GPU별 독립 VRAM 예산과 2-Pass `VRAM × BW` DP로 레이어 지연 시간을 균형 분할하고(`Llama-3.3-70B`: `RTX 5090` 55L `12.2 ms` + `RTX 3090` 25L `12.3 ms`), 포터블 Pinned 비동기 바운스 버퍼로 스테이지를 연결합니다.
+  - **`peer` (Primary + Peer Expert Tier)**: Dense 레이어·KV 캐시·LM Head·`DFlash2` 드래프터·핫(Hot) 전문가를 최상위 Primary GPU에 고정합니다.
+    - 보조 GPU VRAM은 100% 웜(Warm) 전문가 전용 티어(0-히트 시 커널 스킵)로 활용합니다(`RTX 5090 + RTX 3060`, `A100 + T4` 자동 선택).
+  - **`tp_ep` (비대칭 EP + TP)**: 각 GPU의 Dense 차감 후 가용 VRAM과 연산 속도(또는 `--gpu-share 70:30` / `VX_GPU_SHARE`)에 비례해 전문가를 워터필 배분합니다.
+    - 균등 `50/50` 분할로는 작은 카드가 OOM 나는 `24 GB + 12 GB` 조합에서도 100% VRAM 상주를 달성합니다.
+  - **`pp` / `split` (이종 파이프라인 병렬)**: GPU별 독립 VRAM 예산과 2-Pass `VRAM × BW` DP로 레이어 지연 시간을 균형 분할하고 포터블 Pinned 비동기 바운스 버퍼로 연결합니다.
+    - 예시(`Llama-3.3-70B`): `RTX 5090` 55L `12.2 ms` + `RTX 3090` 25L `12.3 ms`.
   - **`hybrid`**: PCIe 접두사 스테이지와 NVLink `TP+EP` 아일랜드를 결합합니다(`RTX 3090 PCIe + 2× V100 NVLink`).
-- **교차 아키텍처·IOMMU 안전 인터커넥트 (`PeerLinkPolicy`)**: 직접 BAR1 P2P는 검증된 동일 아키텍처 네이티브 원자적 NVLink 클리크에서만 허용하고, 교차 아키텍처 및 PCIe IOMMU 쌍은 무동기화 매핑 호스트 링과 안전한 IEEE `FP16`/`FP32` 와이어로 자동 격리합니다.
+- **교차 아키텍처·IOMMU 안전 인터커넥트 (`PeerLinkPolicy`)**:
+  - 직접 BAR1 P2P는 검증된 동일 아키텍처 네이티브 원자적 NVLink 클리크에서만 허용합니다.
+  - 교차 아키텍처 및 PCIe IOMMU 쌍은 무동기화 매핑 호스트 링과 안전한 IEEE `FP16`/`FP32` 와이어로 자동 격리합니다.
 
 ```bash
 # 로컬 GPU별 독립 아키텍처 팩 루트 및 페어 링크 정책 실시간 확인
@@ -282,7 +337,10 @@ CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090
 
 ## 실측 멀티-아키텍처 벤치마크
 
-아래 모든 디코드 수치는 정격 TDP 실물 하드웨어에서 표준 **`sparkDash` (영문) + `sparkDash-KO` (한국어)** 프롬프트 세트([`benchmarks/prompts/`](benchmarks/prompts/README.md))로 측정했으며, 별도 표기가 없는 한 워밍업 제외 **Best-of-3** 및 **100% 무손실 검증**(`--no-relax`, `invariance_mismatches = 0`) 기준입니다. 순수 프리필은 `vx-prefill`로 TTFT와 분리해 측정했습니다.
+아래 모든 디코드 수치는 정격 TDP 실물 하드웨어에서 표준 **`sparkDash` (영문) + `sparkDash-KO` (한국어)** 프롬프트 세트([`benchmarks/prompts/`](benchmarks/prompts/README.md))로 측정했습니다.
+
+- **디코드**: 별도 표기가 없는 한 워밍업 제외 **Best-of-3** 및 **100% 무손실 검증**(`--no-relax`, `invariance_mismatches = 0`) 기준입니다.
+- **순수 프리필**: `vx-prefill`로 TTFT와 분리해 측정했습니다.
 
 ### 아키텍처별 대표 실측 하이라이트
 
@@ -318,12 +376,23 @@ CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090
 
 #### B. 컨슈머·워크스테이션 Ampere (`1× / 2× RTX 3090 24GB` & `1× RTX 3060 12GB` Windows WDDM)
 
-- **`1× RTX 3090 24GB` — `Qwen4-35B-A3B FITQ-4.2bpw` (`100%` VRAM, 엄격 무손실)**: EN/KO Struct **`636.6 / 639.3`**, EN/KO Code **`493.6 / 605.0`**, EN/KO Prose **`222.9 / 230.8`**, 자유/가이드 JSON **`393.2 / 370.2`**, `T=0.7` DMTP EN/KO Code **`462.3 / 526.3`**, `C=8` 다중 사용자 **`905.55 tok/s`** *(overlap `1,074.83`)*, `v0.5.1` IMMA 순수 프리필 `4K/16K/32K` **`8,947.0 / 7,957.1 / 7,674.1 tok/s`** (`F16 KV`).
-- **`1× RTX 3090 24GB` — `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (`15.70 GiB` Full-VRAM, 범용 Dense)**: `C=1` 무손실 `DFlash-2` **`527.56` EN / `525.42` KO tok/s**, 순수 AR **`45.62 tok/s`** (DRAM 루프라인 `85.9%`), Continuous Batching `C=16` **`1,305.26 tok/s` E2E / `1,929.65 tok/s` 순수 디코드** (`parity=16/16`), 4-bit `NVFP4+FWHT-32` Paged Radix KV (`16K` 기준 `243.1 MiB`) `C=8` **`716.98 tok/s`**, 순수 프리필 `4K/16K/32K` **`2,527.2 / 2,375.8 / 2,223.2 tok/s`**.
-- **`2×` / `1× RTX 3090` — `Mistral 5 95B FITQ 1.0 4.0bpw` (순수 PCIe `TP+EP`, NVLink 없음)**: `2×` 순수 프리필 `4K/16K/32K` **`4,247.5 / 4,111.9 / 3,649.3 tok/s`**, 무손실 MTP `T=0.0` 10프롬프트 평균 **`162.5 tok/s`** (최고 **`222.8`** EN Struct / **`211.0`** KO Struct, `E[τ]=5.08`), `T=0.7` 평균 **`140.7 tok/s`**; `1×` (VRAM 40% + AVX2) `4K/16K/32K` **`3,143.0 / 3,092.9 / 2,979.7 tok/s`**, MTP `T=0.0` 최고 **`176.4 tok/s`**.
+- **`1× RTX 3090 24GB` — `Qwen4-35B-A3B FITQ-4.2bpw` (`100%` VRAM, 엄격 무손실)**:
+  - `T=0.0` 디코드: EN/KO Struct **`636.6 / 639.3`**, EN/KO Code **`493.6 / 605.0`**, EN/KO Prose **`222.9 / 230.8`**, 자유/가이드 JSON **`393.2 / 370.2 tok/s`**.
+  - `T=0.7` & 배치: DMTP EN/KO Code **`462.3 / 526.3 tok/s`** · `C=8` 다중 사용자 **`905.55 tok/s`** *(overlap `1,074.83`)*.
+  - `v0.5.1` IMMA 순수 프리필 (`F16 KV`): `4K/16K/32K` **`8,947.0 / 7,957.1 / 7,674.1 tok/s`**.
+- **`1× RTX 3090 24GB` — `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (`15.70 GiB` Full-VRAM, 범용 Dense)**:
+  - `C=1` 무손실 `DFlash-2`: **`527.56` EN / `525.42` KO tok/s** · 순수 AR **`45.62 tok/s`** (DRAM 루프라인 `85.9%`).
+  - Continuous Batching `C=16`: **`1,305.26 tok/s` E2E / `1,929.65 tok/s` 순수 디코드** (`parity=16/16`).
+  - 4-bit `NVFP4+FWHT-32` Paged Radix KV (`16K` 기준 `243.1 MiB`): `C=8` **`716.98 tok/s`** · 순수 프리필 `4K/16K/32K` **`2,527.2 / 2,375.8 / 2,223.2 tok/s`**.
+- **`2×` / `1× RTX 3090` — `Mistral 5 95B FITQ 1.0 4.0bpw` (순수 PCIe `TP+EP`, NVLink 없음)**:
+  - `2×` 순수 프리필 `4K/16K/32K`: **`4,247.5 / 4,111.9 / 3,649.3 tok/s`**.
+  - `2×` 무손실 MTP: `T=0.0` 10프롬프트 평균 **`162.5 tok/s`** (최고 **`222.8`** EN / **`211.0`** KO Struct, `E[τ]=5.08`); `T=0.7` 평균 **`140.7 tok/s`**.
+  - `1×` (VRAM 40% + AVX2): `4K/16K/32K` **`3,143.0 / 3,092.9 / 2,979.7 tok/s`** · MTP `T=0.0` 최고 **`176.4 tok/s`**.
 - **`1× RTX 3060 12GB` (Windows WDDM 오프로드, 엄격 무손실)**:
-  - `Qwen4-35B FITQ-4.2bpw`: EN/KO Struct **`255.0 / 256.3`**, EN/KO Code **`157.8 / 218.7`**, EN/KO Prose `T=0.0` **`99.8 / 83.5`**, 단일 사용자 자유 한국어 산문(`T=0.7`) 실체감 **`70–84 tok/s`**, 가이드 JSON **`151.6 / 167.0`**, 순수 프리필 `4K/16K` **`2,843.1 / 2,658.4 tok/s`**; `C=8` (`FITQ-2.2bpw`) 정상 상태 **`1,032.3 tok/s`**.
-  - `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (27.85B Dense 3-Way 하이브리드): 무손실 `DFlash-2` **`80.68` EN / `78.76` KO tok/s**, 순수 AR **`11.39–12.72 tok/s`**, `4K–32K` 프리필 **`534.6–598.8 tok/s`**.
+  - `Qwen4-35B FITQ-4.2bpw` (`T=0.0`): EN/KO Struct **`255.0 / 256.3`**, Code **`157.8 / 218.7`**, Prose **`99.8 / 83.5`**, 가이드 JSON **`151.6 / 167.0 tok/s`**.
+  - `Qwen4-35B` (`T=0.7` / 프리필 / 배치): 단일 사용자 자유 한국어 산문(`T=0.7`) **`70–84 tok/s`** · `4K/16K` **`2,843.1 / 2,658.4`** · `C=8` (`FITQ-2.2bpw`) **`1,032.3 tok/s`**.
+  - `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (27.85B Dense 3-Way 하이브리드): 무손실 `DFlash-2` **`80.68` EN / `78.76` KO tok/s**.
+    - 순수 AR **`11.39–12.72 tok/s`** · `4K–32K` 프리필 **`534.6–598.8 tok/s`**.
 
 </details>
 
@@ -341,9 +410,16 @@ CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090
 | **`Flash-Next 120B`** (`3.4bpw`) | `2× V100-16GB` *(순수 PCIe)* | `PP-2` + AVX2 `i8`, `mtp.vxd` | **`271.43`** (`179.42`, `7.15`) | **`248.68`** (`188.55`) | **`1,503.0 / 2,541.3 / 2,755.2`** |
 | **`Flash-Next 120B`** (`3.4bpw`) | `4× V100-16GB` *(NVLink 2.0)* | `TP-EP-4` (`0` miss, `mtp.vxd`) | **`405.07`** (`344.93`, `7.50`) | **`382.58`** (`346.52`) | **`6,702.4 / 6,533.6 / 6,178.0`** |
 
-- **`6× V100-SXM2-16GB` (`4+2` 듀얼 드래프터 쇼케이스, `Qwen4-35B VTQ-5.1bpw`)**: 공장 순정 상태에서 엄격 무손실 **`748.34 tok/s`** (`797.67` 릴랙스), `volta-doctor` 기반 정격 `300 W` TDP 내 클럭 튜닝 시 엄격 무손실 **`886.28 tok/s`** (`T=0.7` `804.50`) 및 릴랙스 **`1,002.26 tok/s`** (`E[τ]=11.59`, `4K` 프리필 **`10,148.6 tok/s`**) 달성.
-- **`Mistral 5 95B` (`VTQ 1.0`, 순정 V100)**: `1×` **`101.85`** · `2× PCIe` **`163.86`** · `4× NVL2` **`263.95`** · `6× 비대칭 하이브리드 TP4-NVL+EP6` (`5.1bpw`) 무손실 MTP **`267.79 tok/s`** (`4.2bpw` `4K/16K/32K` **`5,242.3 / 4,827.3 / 4,602.9 tok/s`**).
-- **V100 범용 Dense `VTQ 1.0` (무손실 `T=0.0`)**: `Muse-Glimmer-30B 4.1bpw` **`362.9 tok/s`** (`1× 16GB`, `0%` 오프로드), **`482` 단독 / `962` 배치 tok/s** (`2× NVL TP=2`); `Gemma 4 12B` **`434.1–490.6 tok/s`**; `Gemma 4 31B` **`236.1–247.7 tok/s`** (`1× 16GB`); `Qwen3-32B` **`184.4–221.8 tok/s`**; `Llama-3.3-70B VTQ_T3` (`1× V100 32GB`, `0%` 스필) **`63.36 tok/s`** (`T=0.7` EN Code **`48.50 tok/s`**).
+- **`6× V100-SXM2-16GB` (`4+2` 듀얼 드래프터 쇼케이스, `Qwen4-35B VTQ-5.1bpw`)**:
+  - 공장 순정 상태에서 엄격 무손실 **`748.34 tok/s`** (`797.67` 릴랙스) 달성.
+  - `volta-doctor` 정격 `300 W` TDP 내 클럭 튜닝 시 엄격 무손실 **`886.28 tok/s`** (`T=0.7` `804.50`), 릴랙스 **`1,002.26 tok/s`** (`E[τ]=11.59`, `4K` 프리필 **`10,148.6 tok/s`**).
+- **`Mistral 5 95B` (`VTQ 1.0`, 순정 V100)**:
+  - 무손실 MTP: `1×` **`101.85`** · `2× PCIe` **`163.86`** · `4× NVL2` **`263.95`** · `6× 비대칭 하이브리드 TP4-NVL+EP6` (`5.1bpw`) **`267.79 tok/s`**.
+  - 순수 프리필 (`4.2bpw`): `4K/16K/32K` **`5,242.3 / 4,827.3 / 4,602.9 tok/s`**.
+- **V100 범용 Dense `VTQ 1.0` (무손실 `T=0.0`)**:
+  - `Muse-Glimmer-30B 4.1bpw`: **`362.9 tok/s`** (`1× 16GB`, `0%` 오프로드) · **`482` 단독 / `962` 배치 tok/s** (`2× NVL TP=2`).
+  - `Gemma 4 12B` **`434.1–490.6 tok/s`** · `Gemma 4 31B` **`236.1–247.7 tok/s`** (`1× 16GB`) · `Qwen3-32B` **`184.4–221.8 tok/s`**.
+  - `Llama-3.3-70B VTQ_T3` (`1× V100 32GB`, `0%` 스필): **`63.36 tok/s`** (`T=0.7` EN Code **`48.50 tok/s`**).
 
 </details>
 
@@ -372,8 +448,13 @@ CUDAXceed는 동일 세대 이종 조합(`RTX 3090 + RTX 3060`, `A100 + RTX 3090
 | **`2× 12–24 GB PCIe`** (`2× 3060 / 3090 / V100`) | **순수 PCIe `TP+EP`** (`--stages auto`) + `DFlash2` | `TP=2` NVLink (`V100`) / 파이프라인 (`--devices 0,1`) | **`PP`보다 `TP+EP` + `DFlash2` 우선** (`+47–80%`, 최대 `2×+`) |
 | **`4×–6× V100` / `1×–2× A100 80GB`** | `A100`: `qwen4`/`flash` `FITQ-4.2/5.1` · `V100`: `VTQ-3.4/5.1` | `Llama-3.3-70B FITQ` / `VTQ` Full-VRAM | `2× A100` `799.8 tok/s` · `6× V100` `4+2` `1,002 tok/s` |
 
-- **드래프터 선택 기준**: `T=0.0`·코딩·구조화 JSON·`C8` 배치에는 **`DFlash2 B=16`**(`qwen4-dflash2-b16` / `flash-dflash2`)을, `T=0.7` 창의적 산문에는 **`DMTP B=16`**(`qwen4-dmtp-b16` / `flash-dmtp-b16`, `+16–35%`)을 권장합니다. VRAM이 극도로 빠듯할 때는 `VX_DFLASH2_MODEL`을 비워 `@embedded` / `mtp.vxd` 또는 `0 MB` Suffix Decoding 2.0을 사용하세요.
-- **한국어·영어 출력 품질 제어**: 순수 한국어 대화에서는 `--lang-guard auto-ko-only`(코드·영문 입력 시 자동 해제), 순수 영문 환경에서는 `--lang-guard auto-en`(64K 영문 드래프트 어휘 자동 선택), 긴 추론 체인 제한에는 `--max-think-tokens <N>` 또는 요청별 `reasoning_budget_tokens`를 사용하세요([docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)).
+- **드래프터 선택 기준**:
+  - **`DFlash2 B=16`** (`qwen4-dflash2-b16` / `flash-dflash2`): `T=0.0` · 코딩 · 구조화 JSON · `C8` 배치에 최적.
+  - **`DMTP B=16`** (`qwen4-dmtp-b16` / `flash-dmtp-b16`): `T=0.7` 창의적 산문(`+16–35%`)에 최적.
+  - **최소 VRAM**: `VX_DFLASH2_MODEL`을 비워 `@embedded` / `mtp.vxd` 또는 `0 MB` Suffix Decoding 2.0 사용.
+- **한국어·영어 출력 품질 제어** ([docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)):
+  - 순수 한국어 대화에는 `--lang-guard auto-ko-only`(코드·영문 입력 시 자동 해제), 순수 영문에는 `--lang-guard auto-en`(64K 영문 드래프트 어휘 자동 선택).
+  - 긴 추론 체인 제한에는 `--max-think-tokens <N>` 또는 요청별 `reasoning_budget_tokens` 사용.
 
 </details>
 
@@ -413,4 +494,5 @@ SHA-256 검증이 완료된 사전 양자화 모델과 전용 투기적 드래�
 ## 라이선스
 
 **MIT License** — 자세한 내용은 [LICENSE](LICENSE) 및 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)를 참조하세요.
+
 동반 Hugging Face 체크포인트는 각 원본 모델의 라이선스(모델 저장소 내 `LICENSE` 포함)를 따릅니다.

@@ -8,9 +8,16 @@
 
 ## English
 
-CUDAXceed (the portable CUDA upstream base for per-architecture forks such as VoltaXceed) is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine built for **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`: 48 layers of gated delta-net + quantized sparse attention + 512 routed / 10 active + 1 shared experts per layer, plus a 1-layer Multi-Token Prediction (MTP) drafter).
+CUDAXceed (the portable CUDA upstream base for per-architecture forks such as VoltaXceed) is a standalone, ground-up 3-tier (`VRAM <-> RAM <-> SSD`) offloading inference engine.
 
-Instead of relying on external runtime frameworks or fixed memory layouts, CUDAXceed measures hardware capabilities at startup, computes an explicit capacity and bandwidth plan, and executes unified speculative verification windows across single or multiple GPUs (measured on `sm_70` Volta, executed on `sm_120a` Blackwell, and compiled across 11 SASS targets from `sm_61` Pascal through `sm_100a`/`sm_120a`/`sm_121a` Blackwell), host NUMA/UMA RAM, and NVMe/SATA SSD storage.
+- **Primary Architecture Target**: **Qwen3.8-Flash-Next** (`general.architecture == "qwen4exp"`):
+  - 48 layers of gated delta-net + quantized sparse attention + 512 routed / 10 active + 1 shared experts per layer, plus a 1-layer Multi-Token Prediction (MTP) drafter.
+- **Self-Calibrating Runtime**:
+  - Measures hardware capabilities at startup and computes an explicit capacity and bandwidth plan.
+  - Executes unified speculative verification windows without external runtime frameworks or fixed memory layouts.
+- **Hardware & Storage Coverage**:
+  - Spans single or multiple GPUs (measured on `sm_70` Volta, executed on `sm_120a` Blackwell), host NUMA/UMA RAM, and NVMe/SATA SSD storage.
+  - Compiled across 11 SASS targets from `sm_61` Pascal through `sm_100a`/`sm_120a`/`sm_121a` Blackwell.
 
 ---
 
@@ -28,26 +35,90 @@ flowchart LR
 ```
 
 1. **Hardware Probe (`src/probe/`, `src/platform/`)**:
-   - Measures available GPUs (compute capability, SM count, VRAM capacity, `>= 60 ms` P8-wakeup boosted HBM/GDDR device-to-device bandwidth, integrated UMA flag, driver mode TCC vs. WDDM, NVLink / P2P access matrix with NVML `nvmlDeviceGetNvLinkRemotePciInfo_v2` + calibrated bidirectional P2P bandwidth island disambiguation so cross-island PCIe P2P between disjoint NVLink nodes is never misclassified as NVLink), PCIe H2D/D2H bandwidth per card (from x16 Gen4/Gen5 down to x4/x1 risers), process-affinity-aware NUMA topology (`allowed_cpu_ids()`, AMD Zen4c/Zen5c/X3D and Intel hybrid P/E classification), physical CPU cores (filtering out interrupt-heavy cores), multi-worker host RAM streaming bandwidth curve $B_{\text{cpu}}(w)$, and storage device class (NVMe/SATA SSD vs. rotational HDD), persisting results in a hardware- and CPU-mask-fingerprinted disk probe cache (`--remeasure` to refresh) injected across engine, offload, speculative, and CLI startup paths.
+   - **GPU Discovery**: Measures compute capability, SM count, VRAM capacity, `>= 60 ms` P8-wakeup boosted HBM/GDDR D2D bandwidth, integrated UMA flag, and driver mode (TCC vs. WDDM).
+   - **Interconnect & P2P Matrix**:
+     - Combines NVML `nvmlDeviceGetNvLinkRemotePciInfo_v2` with calibrated bidirectional P2P bandwidth island disambiguation so cross-island PCIe P2P is never misclassified as NVLink.
+     - Measures per-card PCIe H2D/D2H bandwidth (from Gen4/Gen5 x16 down to x4/x1 risers).
+   - **CPU, RAM & Storage**:
+     - Probes process-affinity-aware NUMA topology (`allowed_cpu_ids()`, AMD Zen4c/Zen5c/X3D and Intel hybrid P/E classification) and physical cores (filtering interrupt-heavy cores).
+     - Measures multi-worker host RAM streaming bandwidth curve $B_{\text{cpu}}(w)$ and storage device class (NVMe/SATA SSD vs. rotational HDD).
+   - **Fingerprinted Disk Cache**:
+     - Persists results in a hardware- and CPU-mask-fingerprinted cache (`--remeasure` to refresh), injected across engine, offload, speculative, and CLI startup paths.
+
 2. **Split & Budget Planner (`src/plan/`, `src/multi/split_plan.cpp`)**:
-   - Applies the canonical capacity and bandwidth predicates in `src/plan/hw_profile.h` (`kUltraLowVramBytes` `< 7 GB`, `kSmallVramBytes` `< 13 GB`, `kTightStageVramBytes` `<= 18 GiB`, `kHighVramBytes` `>= 23 GB`, `kFullResidencyThreshold` `>= 0.98`, and `is_narrow_pcie_link` `< 5.0 GB/s`), single-binary runtime KV cache modes (`--kv f16|k32|f32|i8|q4|auto` / `VX_KV_DTYPE`, where explicit `i8`/`q4` require `--mode default` and `--opt-in kv_int8`/`kv_q4`, while `VX_AUTO_VRAM_PLAN=1` may dynamically step down `f16 -> i8 -> q4` under VRAM pressure unless KV is pinned via `--kv`, lossy compression is disabled via `--disable`, or the planner is turned off via `VX_AUTO_VRAM_PLAN=0`), throughput-aware `DP×PP` replica selection (`--replicas auto`, up to 48 pipeline stages per replica across the 48 layers and scaling beyond `K > 48` GPUs via multi-replica `DP×PP`), and clique-aware `PP` / `TP+EP` / `Hybrid` parallel mode selection (`--parallel auto|pp|tp_ep|hybrid`; extracting maximal NVLink cliques before subset truncation and comparing Single-Clique `TP+EP`, Multi-Island `Dual TP+EP`, Clique-Aware `Hybrid` `StageGroup` chains with explicit `--split CUTS@G0+G1+...` override, `PP + Dual TP+EP`, and headroom-aware asymmetric `PP`, with exact CPU `spec_measure_tp_fn` S2 sizing and NVLink-island-preserving `--replicas N` DP grouping).
-   - Sizes the always-resident VRAM footprint (attention, GDN recurrent state, shared experts, routers, embeddings/head, MTP drafter, KV cache, and chunked prefill workspace) and partitions layers across stages (`--stages auto`) via Dynamic Programming using measured compute/HBM speed, PCIe/P2P bandwidth, and disjoint per-stage host CPU lane throughput.
+   - **Canonical Hardware Predicates (`src/plan/hw_profile.h`)**: Applies `kUltraLowVramBytes` (`< 7 GB`), `kSmallVramBytes` (`< 13 GB`), `kTightStageVramBytes` (`<= 18 GiB`), `kHighVramBytes` (`>= 23 GB`), `kFullResidencyThreshold` (`>= 0.98`), and `is_narrow_pcie_link` (`< 5.0 GB/s`).
+   - **Runtime KV Precision (`--kv f16|k32|f32|i8|q4|auto` / `VX_KV_DTYPE`)**:
+     - Explicit `i8`/`q4` require `--mode default` and `--opt-in kv_int8`/`kv_q4`.
+     - Under VRAM pressure, `VX_AUTO_VRAM_PLAN=1` dynamically steps down `f16 -> i8 -> q4` unless pinned via `--kv`, blocked via `--disable`, or disabled via `VX_AUTO_VRAM_PLAN=0`.
+   - **Multi-GPU & Clique-Aware Topology (`--replicas auto`, `--parallel auto|pp|tp_ep|hybrid`)**:
+     - Supports throughput-aware `DP×PP` replicas (up to 48 stages per replica across 48 layers; scales past `K > 48` GPUs) and NVLink-island-preserving `--replicas N` DP grouping.
+     - Extracts maximal NVLink cliques before subset truncation and uses exact CPU `spec_measure_tp_fn` S2 sizing.
+     - Compares Single-Clique `TP+EP`, Multi-Island `Dual TP+EP`, Clique-Aware `Hybrid` `StageGroup` chains (`--split CUTS@G0+G1+...`), `PP + Dual TP+EP`, and asymmetric `PP`.
+   - **VRAM Footprint & DP Layer Split (`--stages auto`)**:
+     - Sizes the always-resident footprint (attention, GDN recurrent state, shared experts, routers, embeddings/head, MTP drafter, KV cache, chunked prefill workspace).
+     - Partitions layers across stages via Dynamic Programming using measured compute/HBM speed, PCIe/P2P bandwidth, and disjoint per-stage host CPU lane throughput.
+
 3. **3-Tier Moving Market (`src/mem/`, `src/offload/`, `src/tier/`)**:
-   - Prices every remaining VRAM byte, pinned host RAM slot, and SSD page using a single currency: **critical-path link time saved per verification window**, with clean zero-writeback eviction (`VX_S3_ZERO_WRITEBACK=1`), popularity-sorted low-RAM static exclusive placement (`VX_S3_STATIC_EXCL`, default `auto`, `=1` forces on), and zero-copy mapped host memory on integrated UMA APUs (`VX_UMA_ZEROCOPY`).
-   - Dynamically promotes, evicts, and prefetches cold experts across VRAM, NUMA-pinned RAM, and SSD (`ARC` RAM market by default, with `S3-FIFO` available via `VX_S3_FIFO=1`, protected by window-lease contracts; lock-free parallel slab unpacking, adjacent slab coalescing, Linux `io_uring`, runtime `libcufile.so` GDS, multi-NVMe striping, and Windows 10/11 buffered Standby-List I/O with dynamic Windows 11 `IoRing` lookup) while splitting cache misses between on-demand PCIe pulls and NUMA-local host CPU worker queues (`AVX2` default on x86-64, portable scalar, opt-in `AVX-VNNI` / `AVX-512` via `VX_CPU_ISA`, and `ARM64 NEON+SDOT+I8MM` on `aarch64`) with continuous window cost modeling (`AutoWinModel`), startup micro-trials (`VX_STARTUP_TRIAL`, default `auto` loads cached trial winners; `=1` runs live micro-trial), and online drift replanning (`VX_ONLINE_REPLAN`).
+   - **Single-Currency Pricing**: Prices every remaining VRAM byte, pinned host RAM slot, and SSD page by **critical-path link time saved per verification window**.
+   - **Clean Eviction & Static Placement**:
+     - Supports zero-writeback eviction (`VX_S3_ZERO_WRITEBACK=1`) and popularity-sorted low-RAM static exclusive placement (`VX_S3_STATIC_EXCL`, default `auto`, `=1` forces on).
+     - Enables zero-copy mapped host memory on integrated UMA APUs (`VX_UMA_ZEROCOPY`).
+   - **Dynamic Promotion & I/O**:
+     - Moves cold experts across VRAM, NUMA-pinned RAM, and SSD (`ARC` RAM market default, `S3-FIFO` opt-in via `VX_S3_FIFO=1`, protected by window-lease contracts).
+     - Uses lock-free parallel slab unpacking, adjacent coalescing, Linux `io_uring`, runtime `libcufile.so` GDS, and multi-NVMe striping.
+     - Supports Windows 10/11 buffered Standby-List I/O with dynamic Windows 11 `IoRing` lookup.
+   - **Hybrid Miss Splitting & Adaptation**:
+     - Splits cache misses between on-demand PCIe pulls and NUMA-local CPU queues (`AVX2` default, scalar, opt-in `AVX-VNNI`/`AVX-512` via `VX_CPU_ISA`, `ARM64 NEON+SDOT+I8MM`).
+     - Uses continuous window cost modeling (`AutoWinModel`), startup micro-trials (`VX_STARTUP_TRIAL`: `auto` loads cache, `=1` runs live), and drift replanning (`VX_ONLINE_REPLAN`).
+
 4. **Speculative MTP Tree Decoding, Optional `4+1` DFlash2/DMTP & Chunked Prefill (`src/spec/`, `src/prefill/`)**:
-   - **Chunked Prefill**: Processes long prompts in cache-friendly chunks using 2-stage `cp.async` Tensor Core / 3-limb `__dp4a` GEMMs across all 32 supported GGUF formats, chunked Tensor Core GDN recurrent prefill (`pf_gdn_gch6` on `sm_70+` and `< 44 KB` `pf_gdn_gch_compact` on `sm_61`/`sm_75`), 128K split-select QSA indexing, single-pass `R > 8` dense prefill, and optional 5-layer (`L5/15/25/35/45`) HC-mean tap capture during S4 prefill (`VX_DFLASH2_S4_PREFILL=1`), lending idle prefill workspace back to the VRAM market across both single-GPU and `PP` stages (`ws_lend`).
-   - **Speculative MTP Tree & Optional Auxiliary/Co-Resident Drafter (`DFlash2` / `DMTP`)**: Generates a multi-token candidate tree using the 1-layer MTP drafter, token recycling, and prose N-gram caches, then verifies all tree nodes in a single batched forward window (`R` rows) so every weight read is amortized across multiple candidate tokens. Built by default on **both Linux and Windows** (`CX_ENABLE_DFLASH2=ON`), when `VX_DFLASH2_MODEL` is set AmpereXceed supports **both dedicated auxiliary GPUs and Same-GPU Zero-Copy co-location** (including Pure-PCIe Auto-TP + DFlash2 auto-unlock), auto-detecting either a 5-layer `B=16` DFlash2 hybrid drafter (`4+1` Layer-45 Early-Tap Streaming) or a `T1`-conditioned **DMTP** parallel continuation drafter with automatic 128K EN+KO / 64K KO compact head discovery, optional `VX_DFLASH2_Q4` runtime quantization, multi-slot GPU-batched drafting, automatic Native MTP fallback at high concurrency via `VX_DMTP_BATCH_MIN_CAP`, and per-slot KV contiguity tracking across Radix Prefix Cache / snapshot restores.
+   - **Chunked Prefill**:
+     - Uses 2-stage `cp.async` Tensor Core / 3-limb `__dp4a` GEMMs across all 32 supported GGUF formats, plus 128K split-select QSA indexing and single-pass `R > 8` dense prefill.
+     - Runs chunked Tensor Core GDN recurrent prefill (`pf_gdn_gch6` on `sm_70+`, `< 44 KB` `pf_gdn_gch_compact` on `sm_61`/`sm_75`).
+     - Supports 5-layer (`L5/15/25/35/45`) HC-mean tap capture (`VX_DFLASH2_S4_PREFILL=1`) and lends idle prefill workspace back to VRAM across single-GPU and `PP` (`ws_lend`).
+   - **Speculative MTP Tree**:
+     - Builds a multi-token candidate tree from the 1-layer MTP drafter, token recycling, and prose N-gram caches.
+     - Verifies all tree nodes in one batched forward window (`R` rows) so every weight read is amortized across multiple candidate tokens.
+   - **Optional Auxiliary / Co-Resident Drafter (`DFlash2` / `DMTP`)**:
+     - Built by default on **Linux and Windows** (`CX_ENABLE_DFLASH2=ON`); with `VX_DFLASH2_MODEL`, supports **dedicated aux GPUs, Same-GPU Zero-Copy, and Pure-PCIe Auto-TP**.
+     - Auto-detects 5-layer `B=16` DFlash2 (`4+1` Layer-45 Early-Tap Streaming) or `T1`-conditioned **DMTP** parallel continuation drafters.
+     - Supports 128K EN+KO / 64K KO compact head discovery, `VX_DFLASH2_Q4` quantization, and multi-slot GPU-batched drafting.
+     - Provides automatic Native MTP fallback at high concurrency (`VX_DMTP_BATCH_MIN_CAP`) and per-slot KV contiguity tracking across Radix Prefix Cache / snapshot restores.
+
 5. **Multi-GPU Pipeline & TP/EP Runtime (`src/multi/`)**:
-   - Executes stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) connected by native-atomic P2P or True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies: pipelining concurrent micro-batches across heterogeneous GPUs (`PP`, including zero-flag async 2-lane concurrent serving via `VX_PP_LANES` and variable-bpw tightest-stage prefill/OOM guards), executing full-VRAM `TP+EP` over NVLink LL8/PUSH P2P or Pure-PCIe Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 prefill (with MTP and multi-slot serving), or chaining arbitrary ordered `StageGroup`s via generalized `Hybrid` (`1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP`) with per-group `TpLaunchPool`s, group-level L1 wavefront overlap, and full Tensor Core S4 chunked prefill (`run_hch_prefill_hybrid`) using double-buffered NUMA-pinned inter-group broadcast and zero deferred S4 workspace reservation.
+   - **Stage Transport**:
+     - Connects stage-local CUDA graphs (`vx::multi::Stage` + `vx::gpu::Engine`) via native-atomic P2P.
+     - Uses True-NUMA (`mmap + mbind + cudaHostRegister`) double-buffered host staging when non-NVLink / strict IOMMU applies.
+   - **Pipeline Parallel (`PP`)**:
+     - Pipelines concurrent micro-batches across heterogeneous GPUs with async 2-lane serving (`VX_PP_LANES`) and variable-bpw tightest-stage prefill/OOM guards.
+   - **Tensor + Expert Parallel (`TP+EP`)**:
+     - Runs full-VRAM `TP+EP` over NVLink LL8/PUSH P2P or Pure-PCIe Multi-SM Zero-Bounce AllReduce + 4-thread NUMA-local `HostL3Reducer`.
+     - Includes Full-Duplex Skip-Own DMA S4 prefill alongside MTP and multi-slot serving.
+   - **Generalized `Hybrid` `StageGroup` Chains**:
+     - Chains arbitrary groups (`1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP`) with per-group `TpLaunchPool`s and L1 overlap.
+     - Runs full Tensor Core S4 chunked prefill (`run_hch_prefill_hybrid`) using double-buffered NUMA-pinned inter-group broadcast and zero deferred S4 workspace reservation.
+
 6. **Serving Scheduler & HTTP API (`src/serve/`)**:
-   - Schedules concurrent decoding slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN state budgets, manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)** and Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)** across single-GPU, `PP`, `TP+EP`, and `Hybrid` modes (saving attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP snapshots, with opt-in IEEE `fp16` GDN state compression enabled via `--opt-in gdn-fp16` in non-reproducible `default` mode; `VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16` and `VX_GDN_STATE_FP16=0` forces it off), enables default-on quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding (automatically disabled when `temperature > 0`, structured output / grammar is active, or in `exact` / `reproducible` modes; opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`), and exposes OpenAI/control (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) and Ollama (`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) endpoints with streaming SSE and tool calling.
+   - **Scheduling & Paged KV**:
+     - Schedules concurrent decode slots and hitless interleaved prefill chunks (`VX_PREFILL_INTERLEAVE=1`) under explicit KV/GDN budgets.
+     - Manages a dynamic reference-counted 64-token **Physical KV Page Pool (`VX_PAGED_KV=1`)** and Copy-on-Write **Radix Prefix Cache (`VX_RADIX_CACHE=1`)**.
+   - **Cross-Topology Snapshots & GDN Compression**:
+     - Saves attention KV pages, recurrent GDN states, and synchronized multi-rank terminal MTP snapshots across single-GPU, `PP`, `TP+EP`, and `Hybrid` modes.
+     - Opt-in IEEE `fp16` GDN state compression uses `--opt-in gdn-fp16` in non-reproducible `default` mode (`VX_GDN_STATE_FP16=1` requires `--opt-in gdn-fp16`; `VX_GDN_STATE_FP16=0` forces off).
+   - **Relaxed Greedy Verification**:
+     - Quality-gated relaxed greedy acceptance (`relax`, `R=0.30, prose=0.10`) in unshaped `default` greedy decoding disables automatically on `temperature > 0`, grammar, or `exact`/`reproducible`.
+     - Opt out via `--no-relax`, `VX_DEFAULT_RELAX=0`, or per-request `"vx_relax": 0`.
+   - **HTTP Endpoints**:
+     - **OpenAI & Control**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`.
+     - **Ollama**: `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show` with streaming SSE and tool calling.
 
 ---
 
 ### 2. Window Execution & Track Hook Architecture
 
-CUDAXceed keeps its base single-GPU execution engine (`src/gpu/engine.cu`) clean and extensible by compiling specialized subsystems ("Tracks") into a unified CUDA translation unit via `src/gpu/tracks.cuh`. During each forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
+CUDAXceed keeps its single-GPU engine (`src/gpu/engine.cu`) modular by compiling specialized subsystems ("Tracks") into one CUDA translation unit via `src/gpu/tracks.cuh`.
+
+During each forward verification window of `R` rows, the base engine invokes track hooks at well-defined layer boundaries:
 
 ```mermaid
 flowchart TD
@@ -69,28 +140,48 @@ flowchart TD
 ```
 
 #### Key Architectural Invariants
-- **Unified Verification Window (`src/exec/window.h`)**: Every forward pass operates on a `Window` of `R` rows containing a certain prefix chain followed by speculative tree branches across one or more requests. State writes (KV cache, GDN recurrent state) land in scratch slots and commit only for accepted tokens.
+
+- **Unified Verification Window (`src/exec/window.h`)**:
+  - Every forward pass operates on a `Window` of `R` rows containing a certain prefix chain followed by speculative tree branches across one or more requests.
+  - State writes (KV cache, GDN recurrent state) land in scratch slots and commit only for accepted tokens.
 - **Three-Grade Link Scheduler (`src/offload/sched.h`)**:
   - **Grade 0 (Urgent Demand Pull)**: Routed expert is missing from VRAM and not assigned to the CPU lane; pulled immediately into a victim slot.
-  - **Grade 1 (Lookahead Prefetch)**: Predicted by early attention/FFN router lookahead (`predictor 0/1/2`) for layers `l`, `l+1`, `l+2`; copied asynchronously on a dedicated 1-SM side stream while the main stream computes attention and hit experts.
+  - **Grade 1 (Lookahead Prefetch)**:
+    - Predicted by early attention/FFN router lookahead (`predictor 0/1/2`) for layers `l`, `l+1`, `l+2`.
+    - Copied asynchronously on a dedicated 1-SM side stream while the main stream computes attention and hit experts.
   - **Grade 2 (Market Refill)**: High-value experts promoted into the VRAM moving market during idle link intervals or the window tail (`Head` overlap).
 - **Exactly-Once Hybrid CPU/GPU Join (`src/exec/lane.h`, `src/offload/moe_stage_gpu.cuh`)**:
   - Each expert chunk assigned to the host AVX2 CPU lane carries an atomic state word (`UNCLAIMED -> CLAIMED_CPU` or `CLAIMED_GPU`).
-  - If the GPU finishes its VRAM hits and demand pulls before the CPU lane completes all assigned chunks, the GPU steals remaining `UNCLAIMED` chunks over PCIe ("GPU fallback") so slow host threads or OS jitter never stall the critical path.
+  - If the GPU finishes VRAM hits and pulls first, it steals remaining `UNCLAIMED` chunks over PCIe ("GPU fallback") so host jitter never stalls the critical path.
 - **Window Lease & Layer Drain Safety (`src/offload/p1_window_lease.h`, `src/offload/layer_drain_owner.h`)**:
-  - Moving-market VRAM slots and pinned RAM pages are protected by epoch-based window leases and per-layer drain counters, guaranteeing that no background refill or SSD eviction overwrites an expert weight while a GPU stream or CPU worker is still reading it.
+  - Moving-market VRAM slots and pinned RAM pages use epoch-based window leases and per-layer drain counters.
+  - Guarantees no background refill or SSD eviction overwrites an expert weight while a GPU stream or CPU worker is still reading it.
 
 ---
 
 ### 3. Hardware Adaptation & Kernel Registry
 
 #### Architecture-Aware Policies (`src/gpu/arch_policy.cuh` & `src/plan/hw_profile.h`)
-- **Per-SM Microarchitecture Helpers (`src/gpu/arch_policy.cuh`)**: Provides active device-adaptive helpers such as `recommended_pull_ctas(sm_count)`, opt-in L2 persistence window configuration (`VX_L2_PERSIST=1` on `sm_80+` GPUs supporting `persistingL2CacheMaxSize > 0`), and `ArchTraits` (`arch_traits_for(cc_code)`) alongside PTX MMA (`m8n8k4`, `m16n8k8`, `m16n8k16`, `m16n8k32.s32.s8`, `m16n8k64.block_scale`) and `cp.async`/`ldmatrix` wrappers across 11 SASS targets from Pascal (`sm_61`) through Blackwell (`sm_100a`/`sm_120a`/`sm_121a`).
-- **Unified Capacity & Bandwidth Predicates (`src/plan/hw_profile.h`)**: Scales default serving slots/contexts, prefill workspaces, expert staging buffers, and link scheduler concurrency (`g2_async`, `defer_after`, `pull_async`) across `< 7 GB` / `< 13 GB` entry GPUs (including narrow-riser mining cards such as `CMP 170HX 8 GB` on PCIe x4/x1), 16 GB–24 GB consumer/workstation cards, 32 GB–80 GB datacenter cards, and multi-GPU servers.
+
+- **Per-SM Microarchitecture Helpers (`src/gpu/arch_policy.cuh`)**:
+  - Provides `recommended_pull_ctas(sm_count)`, opt-in L2 persistence (`VX_L2_PERSIST=1` on `sm_80+` with `persistingL2CacheMaxSize > 0`), and `ArchTraits` (`arch_traits_for(cc_code)`).
+  - Wraps PTX MMA (`m8n8k4`, `m16n8k8`, `m16n8k16`, `m16n8k32.s32.s8`, `m16n8k64.block_scale`) and `cp.async`/`ldmatrix` across 11 targets (`sm_61`–`sm_100a`/`sm_120a`/`sm_121a`).
+- **Unified Capacity & Bandwidth Predicates (`src/plan/hw_profile.h`)**:
+  - Scales default serving slots/contexts, prefill workspaces, expert staging buffers, and link scheduler concurrency (`g2_async`, `defer_after`, `pull_async`).
+  - Covers `< 7 GB`/`< 13 GB` entry GPUs (incl. `CMP 170HX 8 GB` on PCIe x4/x1), 16–24 GB consumer/workstation, 32–80 GB datacenter cards, and multi-GPU servers.
 
 #### Self-Selecting Kernel Registry (`src/kern/registry.h`)
-- Every quantized GEMV/GEMM, attention, GDN, expert, and offloading policy entry registers a `vx::kern::Entry` in `vx::kern::Registry` specifying its `op`, `impl`, quantization `format` (covering all 32 supported GGUF weight formats: `F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3`), row-bucket range (`r_min`, `r_max`), `CardMatch{cc_major, cc_minor}`, and `Precision` grade (`Exact`, `Lossy`, or `Unverified`).
-- In `--mode exact` (or `VX_STRICT_VERIFIED=1`), only `(op, format)` entries certified `Precision::Exact` under end-to-end reference teacher-forced $\text{KL} \le 0.001$ gates on `sm_70` (`gemv`: 10 formats, `pf_gemm_hilo`: 14 GGUF formats + `NL3_32`/`NL3_8` and 3 `_L4` packed formats, `expert_gate_up`: 9 formats, `expert_down`: 3 [`IQ4_NL`, `Q2_0`, `Q8_0`], `AVX2`-only CPU `gu`: 9 formats / `down`: 3) are selected unless `--verify` is passed. In `--mode default` and `--mode reproducible`, a 2-pass selector picks `Precision::Exact` / approved `Lossy` kernels first and falls back to `vx gpu-kcheck`-verified compatibility kernels (`kcheck_compat = true`) when an op/format pair has no end-to-end model KL certification yet.
+
+- **Declarative Kernel Entries (`vx::kern::Entry` in `vx::kern::Registry`)**:
+  - Registers every GEMV/GEMM, attention, GDN, expert, and offload entry with `op`, `impl`, row range (`r_min`, `r_max`), `CardMatch{cc_major, cc_minor}`, and `Precision`.
+  - Grades each entry as `Exact`, `Lossy`, or `Unverified`.
+  - Covers all 32 supported GGUF weight formats: `F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3`.
+- **Precision Selection Gates**:
+  - **`--mode exact` (`VX_STRICT_VERIFIED=1`)**: Selects only `Precision::Exact` entries certified under reference teacher-forced $\text{KL} \le 0.001$ on `sm_70` unless `--verify` is passed:
+    - `gemv` (10 formats), `pf_gemm_hilo` (14 GGUF + `NL3_32`/`NL3_8` + 3 `_L4` packed formats), `expert_gate_up` (9), `expert_down` (3: `IQ4_NL`, `Q2_0`, `Q8_0`), `AVX2` CPU `gu` (9) / `down` (3).
+  - **`--mode default` & `--mode reproducible`**:
+    - A 2-pass selector picks `Precision::Exact` / approved `Lossy` kernels first.
+    - Falls back to `vx gpu-kcheck`-verified compatibility kernels (`kcheck_compat = true`) when no end-to-end KL certification exists yet.
 
 ---
 
@@ -330,9 +421,11 @@ CUDAXceed/
 
 ## 한국어
 
-CUDAXceed(및 VoltaXceed 등 아키텍처별 포크의 포터블 CUDA 업스트림 기반)는 **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`: 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터)를 위해 다른 프레임워크 위에 얹지 않고 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
+CUDAXceed(및 VoltaXceed 등 아키텍처별 포크의 포터블 CUDA 업스트림 기반)는 외부 프레임워크 없이 처음부터 설계한 **3계층(`VRAM <-> RAM <-> SSD`) 오프로딩 추론 엔진**입니다.
 
-고정된 메모리 배치나 외부 런타임에 의존하는 대신, 기동 시 하드웨어 성능을 실측하고 용량·대역폭 계획을 수립한 뒤, 단일 또는 다중 GPU(`sm_70` Volta 실측, `sm_120a` Blackwell 실기 구동, `sm_61` Pascal부터 `sm_100a`/`sm_120a`/`sm_121a` Blackwell까지 11개 네이티브 SASS 타깃 컴파일), 호스트 NUMA/UMA RAM, NVMe/SATA SSD 전반에서 통합 투기 검증 창(Verification Window)을 실행합니다.
+- **핵심 타깃 아키텍처**: **Qwen3.8-Flash-Next**(`general.architecture == "qwen4exp"`): 48개 레이어의 Gated Delta-Net + 양자화 희소 어텐션 + 레이어당 라우팅 전문가 512개 중 활성 10개 + 공유 전문가 1개, 그리고 1레이어 다중 토큰 예측(MTP) 드래프터.
+- **자가 보정 런타임**: 고정 메모리 배치 대신 기동 시 하드웨어를 실측하고 용량·대역폭 계획을 수립해 통합 투기 검증 창(Verification Window)을 실행합니다.
+- **하드웨어·저장장치 지원**: 단일·다중 GPU(`sm_70` Volta 실측, `sm_120a` Blackwell 실기 구동, `sm_61` Pascal~`sm_100a`/`sm_120a`/`sm_121a` Blackwell 11개 네이티브 SASS 타깃), 호스트 NUMA/UMA RAM, NVMe/SATA SSD 전반을 아우릅니다.
 
 ---
 
@@ -350,26 +443,76 @@ flowchart LR
 ```
 
 1. **하드웨어 탐색 (`src/probe/`, `src/platform/`)**:
-   - 장착된 모든 GPU(연산 능력, SM 수, VRAM 용량, `>= 60 ms` P8 클럭 승압 예열 후 실측한 HBM/GDDR 대역폭, 통합 UMA 여부, TCC/WDDM 드라이버 모드, NVML `nvmlDeviceGetNvLinkRemotePciInfo_v2` 및 보정된 양방향 P2P 대역폭 아일랜드 판별을 결합해 서로 다른 NVLink 노드 간 PCIe P2P 오분류를 차단하는 NVLink·P2P 접근 행렬), 카드별 PCIe H2D/D2H 실효 대역폭(Gen4/Gen5 x16부터 x4/x1 마이닝 라이저까지), 프로세스 친화도 인지형 NUMA 토폴로지(`allowed_cpu_ids()`, AMD Zen4c/Zen5c/X3D 및 Intel 하이브리드 P/E 분류), 물리 CPU 코어(인터럽트 집중 코어 자동 제외), 다중 워커 호스트 RAM 읽기 대역폭 곡선 $B_{\text{cpu}}(w)$, 저장장치 종류(NVMe/SATA SSD 대 회전식 HDD)를 기동 시 탐색하고 하드웨어·CPU 마스크 지문 기반 디스크 캐시에 저장하여 엔진, 오프로딩, 투기, CLI의 모든 기동 경로에 일관되게 주입합니다(`--remeasure`로 재측정 가능).
+   - **GPU 탐색**: 연산 능력, SM 수, VRAM 용량, `>= 60 ms` P8 클럭 승압 예열 후 실측한 HBM/GDDR 대역폭, 통합 UMA 여부, TCC/WDDM 드라이버 모드를 측정합니다.
+   - **인터커넥트·P2P 행렬**:
+     - NVML `nvmlDeviceGetNvLinkRemotePciInfo_v2`와 보정된 양방향 P2P 대역폭 아일랜드 판별을 결합해 서로 다른 NVLink 노드 간 PCIe P2P 오분류를 차단합니다.
+     - 카드별 PCIe H2D/D2H 실효 대역폭(Gen4/Gen5 x16~x4/x1 라이저)을 실측합니다.
+   - **CPU·RAM·스토리지**:
+     - 프로세스 친화도 인지형 NUMA 토폴로지(`allowed_cpu_ids()`, AMD Zen4c/Zen5c/X3D·Intel 하이브리드 P/E)와 물리 CPU 코어(인터럽트 집중 코어 제외)를 탐색합니다.
+     - 다중 워커 호스트 RAM 대역폭 곡선 $B_{\text{cpu}}(w)$과 저장장치 종류(NVMe/SATA SSD 대 회전식 HDD)를 실측합니다.
+   - **지문 기반 디스크 캐시**: 결과를 하드웨어·CPU 마스크 지문 기반 캐시(`--remeasure`로 재측정)에 저장해 엔진, 오프로딩, 투기, CLI 기동 경로 전반에 주입합니다.
+
 2. **분할 및 예산 계획기 (`src/plan/`, `src/multi/split_plan.cpp`)**:
-   - `src/plan/hw_profile.h`의 표준 용량·대역폭 상수 및 판정 함수(`kUltraLowVramBytes` `< 7 GB`, `kSmallVramBytes` `< 13 GB`, `kTightStageVramBytes` `<= 18 GiB`, `kHighVramBytes` `>= 23 GB`, `kFullResidencyThreshold` `>= 0.98`, `is_narrow_pcie_link` `< 5.0 GB/s`), 단일 바이너리 런타임 KV 캐시 정밀도(`--kv f16|k32|f32|i8|q4|auto` / `VX_KV_DTYPE`, 명시적 `i8`/`q4`는 `--mode default` 및 `--opt-in kv_int8`/`kv_q4` 필요, 미지정 시 `VX_AUTO_VRAM_PLAN=1`이 VRAM 압박 조건에서 `f16 -> i8 -> q4` 동적 전환하며 `--kv f16`은 KV만 고정, `--disable`은 손실 압축 차단, `VX_AUTO_VRAM_PLAN=0`은 동적 플래너 전체 비활성화), 처리량 기반 `DP×PP` 복제본 자동 선택(`--replicas auto`, 복제본당 최대 48스테이지 및 `K > 48`장 다중 복제 확장), 클리크 인지형 `PP` / `TP+EP` / `Hybrid` 병렬 모드 선택(`--parallel auto|pp|tp_ep|hybrid`; 부분집합 절단 전에 최대 NVLink 클리크를 추출하여 단일 클리크 `TP+EP`, 다중 아일랜드 `Dual TP+EP`, `--split CUTS@G0+G1+...` 명시 지정을 지원하는 일반화 `Hybrid` `StageGroup` 체인, `PP + Dual TP+EP`, 비대칭 VRAM 여유공간 인식 `PP`를 비교하며 정확한 CPU `spec_measure_tp_fn` S2 실측 및 NVLink 아일랜드 보존 `--replicas N` DP 분할 적용)을 수행합니다.
-   - 상주 필수 VRAM 영역(어텐션, GDN 순환 상태, 공유 전문가, 라우터, 임베딩/헤드, MTP 드래프터, KV 캐시, 청크 프리필 작업 공간)을 먼저 확보한 뒤, 실측 연산/HBM 속도·PCIe/P2P 대역폭·스테이지별 비중복 CPU 차선 처리량을 반영한 동적 계획법(DP)으로 다중 GPU 레이어 분할(`--stages auto`)을 계산합니다.
+   - **표준 하드웨어 판정 (`src/plan/hw_profile.h`)**: `kUltraLowVramBytes`(`< 7 GB`), `kSmallVramBytes`(`< 13 GB`), `kTightStageVramBytes`(`<= 18 GiB`), `kHighVramBytes`(`>= 23 GB`), `kFullResidencyThreshold`(`>= 0.98`), `is_narrow_pcie_link`(`< 5.0 GB/s`)를 적용합니다.
+   - **런타임 KV 정밀도 (`--kv f16|k32|f32|i8|q4|auto` / `VX_KV_DTYPE`)**:
+     - 명시적 `i8`/`q4`는 `--mode default` 및 `--opt-in kv_int8`/`kv_q4`가 필요합니다.
+     - 미지정 시 `VX_AUTO_VRAM_PLAN=1`이 VRAM 압박에서 `f16 -> i8 -> q4` 동적 전환하며, `--kv f16`은 KV만 고정, `--disable`은 손실 압축 차단, `VX_AUTO_VRAM_PLAN=0`은 동적 플래너 전체를 비활성화합니다.
+   - **다중 GPU·클리크 인지 토폴로지 (`--replicas auto`, `--parallel auto|pp|tp_ep|hybrid`)**:
+     - 처리량 기반 `DP×PP` 복제본(복제본당 최대 48스테이지, `K > 48`장 다중 복제 확장)과 NVLink 아일랜드 보존 `--replicas N` DP 분할을 지원합니다.
+     - 부분집합 절단 전에 최대 NVLink 클리크를 추출해 정확한 CPU `spec_measure_tp_fn` S2 실측으로 병렬 후보를 비교합니다.
+     - 단일 클리크 `TP+EP`, 다중 아일랜드 `Dual TP+EP`, 일반화 `Hybrid` `StageGroup` 체인(`--split CUTS@G0+G1+...`), `PP + Dual TP+EP`, 비대칭 VRAM 여유 인식 `PP`를 지원합니다.
+   - **VRAM 점유 및 DP 레이어 분할 (`--stages auto`)**:
+     - 상주 필수 영역(어텐션, GDN 순환 상태, 공유 전문가, 라우터, 임베딩/헤드, MTP 드래프터, KV 캐시, 청크 프리필 작업 공간)을 먼저 확보합니다.
+     - 실측 연산/HBM 속도·PCIe/P2P 대역폭·스테이지별 비중복 CPU 차선 처리량을 반영한 동적 계획법(DP)으로 레이어 분할을 계산합니다.
+
 3. **3계층 이동 시장 (`src/mem/`, `src/offload/`, `src/tier/`)**:
-   - 남은 모든 VRAM 바이트, 고정(Pinned) 호스트 RAM 슬롯, SSD 페이지의 가치를 **검증 창(Window)당 아끼는 임계 경로 링크 시간**이라는 단일 통화로 매기며, 무역기록 클린 퇴거(`VX_S3_ZERO_WRITEBACK=1`), 인기도 정렬 기반 저RAM 정적 배타 배치(`VX_S3_STATIC_EXCL`, 기본값 `auto`, `=1`은 강제 활성), 통합 UMA APU 제로카피(`VX_UMA_ZEROCOPY`)를 지원합니다.
-   - 기본 `ARC` RAM 캐시 시장(`VX_S3_FIFO=1` 설정 시 `S3-FIFO` 옵트인)과 창 임대(Window Lease) 계약을 통해 VRAM, NUMA 고정 RAM, SSD 사이에서 전문가를 동적으로 승격·교체·사전 인출(Prefetch)하며(무잠금 병렬 슬랩 언패킹, 인접 읽기 병합, Linux `io_uring`, 런타임 `libcufile.so` GDS, 다중 NVMe 스트라이핑, Windows 10/11 버퍼드 Standby-List I/O 및 Windows 11 동적 `IoRing` 조회), 캐시 미스를 온디맨드 PCIe 전송과 NUMA 노드 로컬 CPU 작업 큐(x86-64 기본 `AVX2`, 스칼라, `VX_CPU_ISA` 옵트인 `AVX-VNNI` / `AVX-512`, `aarch64` `ARM64 NEON+SDOT+I8MM`)로 연속 창 비용 모델(`AutoWinModel`), 기동 마이크로 트라이얼(`VX_STARTUP_TRIAL`, 기본값 `auto`는 캐시된 승자 적재, `=1`은 라이브 마이크로 트라이얼 실행), 온라인 드리프트 재계획(`VX_ONLINE_REPLAN`)에 따라 분담합니다.
+   - **단일 통화 가치 평가**: 남은 모든 VRAM 바이트, 고정(Pinned) 호스트 RAM 슬롯, SSD 페이지의 가치를 **검증 창(Window)당 아끼는 임계 경로 링크 시간**으로 매깁니다.
+   - **클린 퇴거·정적 배치**: 무역기록 클린 퇴거(`VX_S3_ZERO_WRITEBACK=1`), 인기도 정렬 저RAM 정적 배타 배치(`VX_S3_STATIC_EXCL`, 기본 `auto`, `=1` 강제), 통합 UMA APU 제로카피(`VX_UMA_ZEROCOPY`)를 지원합니다.
+   - **동적 승격 및 I/O**:
+     - 기본 `ARC` RAM 캐시 시장(`VX_S3_FIFO=1` 시 `S3-FIFO`)과 창 임대(Window Lease) 계약으로 VRAM·NUMA 고정 RAM·SSD 간 전문가를 동적 승격·교체·프리페치합니다.
+     - 무잠금 병렬 슬랩 언패킹, 인접 읽기 병합, Linux `io_uring`, 런타임 `libcufile.so` GDS, 다중 NVMe 스트라이핑, Windows 10/11 버퍼드 Standby-List I/O 및 Windows 11 동적 `IoRing` 조회를 활용합니다.
+   - **하이브리드 미스 분담 및 적응**:
+     - 캐시 미스를 온디맨드 PCIe 전송과 NUMA 로컬 CPU 큐(x86-64 기본 `AVX2`, 스칼라, `VX_CPU_ISA` 옵트인 `AVX-VNNI`/`AVX-512`, `aarch64` `ARM64 NEON+SDOT+I8MM`)로 분담합니다.
+     - 연속 창 비용 모델(`AutoWinModel`), 기동 마이크로 트라이얼(`VX_STARTUP_TRIAL`, 기본 `auto`는 캐시 적재, `=1`은 라이브 실행), 온라인 드리프트 재계획(`VX_ONLINE_REPLAN`)으로 최적화합니다.
+
 4. **투기적 MTP 트리 디코딩, 선택형 `4+1` DFlash2/DMTP 및 청크 프리필 (`src/spec/`, `src/prefill/`)**:
-   - **청크 프리필**: 32종 GGUF 가중치 형식 전체에 대한 2단 `cp.async` 네이티브 텐서 코어 / 3-limb `__dp4a` GEMM, GDN 청크 텐서 코어 순환 프리필(`sm_70+` `pf_gdn_gch6`, `sm_61`/`sm_75` `< 44 KB` `pf_gdn_gch_compact`), 128K 분할 선택 QSA 인덱싱, 단일 패스 `R > 8` 밀집 프리필, 그리고 S4 프리필 중 5-레이어(`L5/15/25/35/45`) HC-평균 탭 추출(`VX_DFLASH2_S4_PREFILL=1`)로 긴 프롬프트를 처리하며, 프리필이 쉬는 동안에는 단일 GPU 및 `PP` 다중 스테이지 전반에서 프리필 작업 공간을 VRAM 이동 시장에 대여(`ws_lend`)합니다.
-   - **투기적 MTP 트리 및 선택형 보조/동일-GPU 드래프터 (`DFlash2` / `DMTP`)**: 1레이어 MTP 드래프터, 토큰 재활용(Token Recycling), 산문 N-gram 캐시를 결합해 후보 토큰 트리를 생성하고, 단일 배치 검증 창(`R`개 행)으로 한 번에 검증하여 가중치 읽기 비용을 여러 후보 토큰에 걸쳐 상각합니다. **Linux 및 Windows 모두에서 기본 빌드**(`CX_ENABLE_DFLASH2=ON`)되며 `VX_DFLASH2_MODEL` 지정 시 **전용 보조 GPU뿐 아니라 단일 GPU 코로케이션(Same-GPU Zero-Copy)** 및 **Pure-PCIe Auto-TP + DFlash2 자동 언락**을 지원하고, 5-레이어 `B=16` DFlash2 하이브리드 드래프터(`4+1` Layer-45 Early-Tap Streaming) 또는 `T1` 조건부 **DMTP** 병렬 연속 드래프터를 자동 감지합니다(128K EN+KO / 64K KO 콤팩트 어휘 헤드 자동 탐색, `VX_DFLASH2_Q4` 런타임 양자화, 멀티슬롯 GPU 배치 드래프팅, 고동시성 구간 `VX_DMTP_BATCH_MIN_CAP` 기반 Native MTP 자동 폴백, Radix Prefix Cache·스냅샷 복원 시 슬롯별 KV 연속성 무결성 추적 포함).
+   - **청크 프리필**:
+     - 32종 GGUF 전체에 대한 2단 `cp.async` 텐서 코어 / 3-limb `__dp4a` GEMM, GDN 청크 텐서 코어 순환 프리필(`sm_70+` `pf_gdn_gch6`, `sm_61`/`sm_75` `< 44 KB` `pf_gdn_gch_compact`), 128K 분할 선택 QSA 인덱싱, 단일 패스 `R > 8` 밀집 프리필을 실행합니다.
+     - S4 프리필 중 5-레이어(`L5/15/25/35/45`) HC-평균 탭 추출(`VX_DFLASH2_S4_PREFILL=1`)과 유휴 프리필 작업 공간의 VRAM 이동 시장 대여(`ws_lend`, 단일 GPU·`PP` 공통)를 지원합니다.
+   - **투기적 MTP 트리**:
+     - 1레이어 MTP 드래프터, 토큰 재활용(Token Recycling), 산문 N-gram 캐시로 후보 트리를 생성하고 단일 배치 검증 창(`R`개 행)으로 검증해 가중치 읽기 비용을 상각합니다.
+   - **선택형 보조/동일-GPU 드래프터 (`DFlash2` / `DMTP`)**:
+     - **Linux 및 Windows 모두 기본 빌드**(`CX_ENABLE_DFLASH2=ON`)되며 `VX_DFLASH2_MODEL` 지정 시 **전용 보조 GPU와 단일 GPU 코로케이션(Same-GPU Zero-Copy)**, **Pure-PCIe Auto-TP + DFlash2 자동 언락**을 지원합니다.
+     - 5-레이어 `B=16` DFlash2(`4+1` Layer-45 Early-Tap Streaming) 또는 `T1` 조건부 **DMTP** 병렬 연속 드래프터를 자동 감지하며 128K EN+KO / 64K KO 콤팩트 어휘 헤드 탐색 및 `VX_DFLASH2_Q4` 양자화를 제공합니다.
+     - 멀티슬롯 GPU 배치 드래프팅, 고동시성 구간 `VX_DMTP_BATCH_MIN_CAP` 기반 Native MTP 자동 폴백, Radix Prefix Cache·스냅샷 복원 시 슬롯별 KV 연속성 추적을 포함합니다.
+
 5. **다중 GPU 파이프라인 및 TP/EP 런타임 (`src/multi/`)**:
-   - 각 스테이지의 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU 보호용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결하여, 이기종 다중 GPU 파이프라인(`PP`, 무플래그 비동기 2-레인 동시 서빙 `VX_PP_LANES` 및 가변 비트폭 최밀 스테이지 프리필·OOM 가드 포함), NVLink LL8/PUSH P2P 또는 순수 PCIe Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 프리필 기반 전량 VRAM `TP+EP`(MTP 및 다중 슬롯 서빙 포함), 또는 임의 순서의 `StageGroup`을 체이닝하는 일반화 `Hybrid`(`1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP`)를 그룹별 `TpLaunchPool`, 그룹 단위 L1 웨이브프론트 중첩, 이중 버퍼 NUMA 고정 호스트 브로드캐스트 및 지연 S4 예약 0바이트 기반 풀 텐서 코어 S4 청크드 프리필(`run_hch_prefill_hybrid`)과 함께 실행합니다.
+   - **스테이지 전송**: 로컬 CUDA 그래프(`vx::multi::Stage` + `vx::gpu::Engine`)를 네이티브 아토믹 P2P 또는 비-NVLink·엄격 IOMMU용 True-NUMA(`mmap + mbind + cudaHostRegister`) 더블버퍼 호스트 스테이징으로 연결합니다.
+   - **파이프라인 병렬 (`PP`)**: 이기종 다중 GPU 마이크로 배칭, 무플래그 비동기 2-레인 동시 서빙(`VX_PP_LANES`), 가변 비트폭 최밀 스테이지 프리필·OOM 가드를 지원합니다.
+   - **텐서 + 전문가 병렬 (`TP+EP`)**: NVLink LL8/PUSH P2P 또는 순수 PCIe Multi-SM Zero-Bounce AllReduce + 4스레드 NUMA-로컬 `HostL3Reducer` + Full-Duplex Skip-Own DMA S4 프리필(MTP·다중 슬롯 포함)을 전량 VRAM으로 실행합니다.
+   - **일반화 `Hybrid` `StageGroup` 체인**:
+     - 임의 순서의 그룹(`1PP + TP-4`, `Dual TP-2 -> TP-2`, `Dual TP-4 -> TP-4`, `1PP + Dual TP-2 -> TP-2`, `TP-4 -> 1PP`)을 그룹별 `TpLaunchPool`과 L1 웨이브프론트 중첩으로 실행합니다.
+     - 이중 버퍼 NUMA 고정 호스트 브로드캐스트와 지연 S4 예약 0바이트 기반 풀 텐서 코어 S4 청크드 프리필(`run_hch_prefill_hybrid`)을 제공합니다.
+
 6. **서빙 스케줄러 및 HTTP API (`src/serve/`)**:
-   - 명시적인 KV/GDN 상태 예산 아래 다중 디코딩 슬롯과 무중단 인터리빙 프리필 청크(`VX_PREFILL_INTERLEAVE=1`)를 스케줄링하며, 단일 GPU·`PP`·`TP+EP`·`Hybrid` 전 모드에서 동적 참조 카운팅 64토큰 **물리 KV 페이지 풀(`VX_PAGED_KV=1`)** 및 Copy-on-Write **기수 프리픽스 캐시(`VX_RADIX_CACHE=1`)**(어텐션 KV 페이지, 순환 GDN 상태, 다중 랭크 종단 MTP 스냅샷 동기 복원, 비-재현 `default` 모드에서 `--opt-in gdn-fp16`으로 IEEE `fp16` 상태 압축 활성화, `VX_GDN_STATE_FP16=1` 단독 지정은 거부되며 `VX_GDN_STATE_FP16=0`으로 강제 해제 가능)를 제공하고, 비제약 그리디 `default` 디코딩 시 품질 검증을 통과한 완화 그리디 수락(`relax`, `R=0.30, prose=0.10`)을 기본 활성화하며(`temperature > 0`, 구조화 출력·문법 활성 시, 또는 `exact` / `reproducible` 모드에서는 자동 OFF; `--no-relax`, `VX_DEFAULT_RELAX=0`, 또는 요청별 `"vx_relax": 0`으로 해제), OpenAI·제어(`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`) 및 Ollama(`/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`) 호환 API를 노출합니다.
+   - **스케줄링 및 페이지드 KV**: 명시적 KV/GDN 예산 아래 다중 디코딩 슬롯과 무중단 인터리빙 프리필 청크(`VX_PREFILL_INTERLEAVE=1`), 64토큰 **물리 KV 페이지 풀(`VX_PAGED_KV=1`)**, Copy-on-Write **기수 프리픽스 캐시(`VX_RADIX_CACHE=1`)**를 운영합니다.
+   - **전 토폴로지 스냅샷 및 GDN 압축**:
+     - 단일 GPU·`PP`·`TP+EP`·`Hybrid` 전 모드에서 어텐션 KV 페이지, 순환 GDN 상태, 다중 랭크 종단 MTP 스냅샷 동기 복원을 지원합니다.
+     - 비-재현 `default` 모드에서 `--opt-in gdn-fp16`으로 IEEE `fp16` GDN 상태 압축을 활성화합니다(`VX_GDN_STATE_FP16=1` 단독 지정은 거부되며 `VX_GDN_STATE_FP16=0`으로 강제 해제).
+   - **완화 그리디 검증**:
+     - 비제약 그리디 `default` 디코딩의 품질 검증 완화 수락(`relax`, `R=0.30, prose=0.10`)은 `temperature > 0`, 구조화 출력·문법 활성, `exact`/`reproducible` 모드에서 자동 OFF됩니다.
+     - `--no-relax`, `VX_DEFAULT_RELAX=0`, 또는 요청별 `"vx_relax": 0`으로 해제할 수 있습니다.
+   - **HTTP 엔드포인트**:
+     - **OpenAI·제어**: `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/v1/status`, `/health`, `/v1/cancel`, `/v1/sleep`, `/v1/wake`, `/tokenize`, `/detokenize`.
+     - **Ollama**: `/api/chat`, `/api/generate`, `/api/tags`, `/api/version`, `/api/ps`, `/api/show`(스트리밍 SSE 및 도구 호출 포함).
 
 ---
 
 ### 2. 검증 창 실행 및 트랙 훅(Track Hook) 아키텍처
 
-CUDAXceed는 단일 GPU 기본 실행 엔진(`src/gpu/engine.cu`)을 깔끔하게 유지하면서, `src/gpu/tracks.cuh`를 통해 특화 서브시스템("트랙")들을 단일 CUDA 번역 단위로 결합합니다. `R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
+CUDAXceed는 단일 GPU 기본 실행 엔진(`src/gpu/engine.cu`)을 깔끔하게 유지하면서 `src/gpu/tracks.cuh`를 통해 특화 서브시스템("트랙")들을 단일 CUDA 번역 단위로 결합합니다.
+
+`R`개 행으로 구성된 각 검증 창이 실행될 때 기본 엔진은 레이어 경계마다 정해진 트랙 훅을 호출합니다:
 
 ```mermaid
 flowchart TD
@@ -391,28 +534,43 @@ flowchart TD
 ```
 
 #### 핵심 아키텍처 불변성 (Invariants)
-- **통합 검증 창 (`src/exec/window.h`)**: 모든 순전파는 하나 이상의 요청에 걸친 확정 토큰 사슬(Certain Chain)과 투기적 트리 가지들로 이루어진 `R`개 행의 `Window` 단위로 동작합니다. 상태 쓰기(KV 캐시, GDN 순환 상태)는 스크래치 슬롯에 기록되며 수락된 토큰만 최종 커밋됩니다.
+
+- **통합 검증 창 (`src/exec/window.h`)**:
+  - 모든 순전파는 하나 이상의 요청에 걸친 확정 토큰 사슬(Certain Chain)과 투기적 트리 가지들로 이루어진 `R`개 행의 `Window` 단위로 동작합니다.
+  - 상태 쓰기(KV 캐시, GDN 순환 상태)는 스크래치 슬롯에 기록되며 수락된 토큰만 최종 커밋됩니다.
 - **3등급 링크 스케줄러 (`src/offload/sched.h`)**:
   - **0등급 (긴급 온디맨드 당겨오기)**: 라우팅된 전문가가 VRAM에 없고 CPU 차선에도 배정되지 않은 경우 희생(Victim) 슬롯으로 즉시 가져옵니다.
   - **1등급 (선행 예측 프리페치)**: 어텐션/FFN 조기 라우터 예측기(`predictor 0/1/2`)가 레이어 `l`, `l+1`, `l+2`에 대해 예측한 전문가를 메인 스트림 연산과 동시에 전용 사이드 스트림(1 SM)으로 비동기 복사합니다.
   - **2등급 (시장 보충 Refill)**: 링크 유휴 구간이나 창 꼬리(`Head` 연산과 중첩) 동안 가치가 높은 전문가를 VRAM 이동 시장으로 승격시킵니다.
 - **정확히 한 번(Exactly-Once) 하이브리드 CPU/GPU 합류 (`src/exec/lane.h`, `src/offload/moe_stage_gpu.cuh`)**:
   - 호스트 AVX2 CPU 차선에 배정된 각 전문가 청크는 원자적 상태 워드(`UNCLAIMED -> CLAIMED_CPU` 또는 `CLAIMED_GPU`)를 가집니다.
-  - 만약 CPU 차선이 배정된 청크를 모두 끝내기 전에 GPU가 VRAM 히트 및 0등급 당겨오기 연산을 마치면, GPU가 아직 `UNCLAIMED` 상태인 남은 청크를 PCIe 너머로 직접 가져와 처리("GPU 폴백")하므로 호스트 스레드 지연이나 OS 지터가 임계 경로를 가로막지 않습니다.
+  - CPU 차선보다 GPU가 VRAM 히트·0등급 당겨오기를 먼저 마치면 남은 `UNCLAIMED` 청크를 PCIe로 직접 가져와 처리("GPU 폴백")하므로 호스트 지연·OS 지터가 임계 경로를 막지 않습니다.
 - **창 임대(Window Lease) 및 레이어 드레인 안전성 (`src/offload/p1_window_lease.h`, `src/offload/layer_drain_owner.h`)**:
-  - 이동 시장의 VRAM 슬롯과 고정 RAM 페이지는 에포크 기반 창 임대와 레이어별 드레인 카운터로 보호되어, GPU 스트림이나 CPU 작업자가 읽고 있는 전문가 가중치를 백그라운드 보충이나 SSD 교체가 덮어쓰지 않음을 보장합니다.
+  - 이동 시장의 VRAM 슬롯과 고정 RAM 페이지는 에포크 기반 창 임대와 레이어별 드레인 카운터로 보호됩니다.
+  - GPU 스트림이나 CPU 작업자가 읽고 있는 전문가 가중치를 백그라운드 보충이나 SSD 교체가 덮어쓰지 않음을 보장합니다.
 
 ---
 
 ### 3. 하드웨어 적응형 정책 및 커널 등록부
 
 #### 아키텍처 인지형 정책 (`src/gpu/arch_policy.cuh` & `src/plan/hw_profile.h`)
-- **SM 마이크로아키텍처별 보조 정책 (`src/gpu/arch_policy.cuh`)**: `recommended_pull_ctas(sm_count)`, 옵트인 L2 캐시 상주 창 설정(`persistingL2CacheMaxSize > 0`을 지원하는 `sm_80+` GPU의 `VX_L2_PERSIST=1`), `ArchTraits`(`arch_traits_for(cc_code)`)와 함께 Pascal(`sm_61`)부터 Blackwell(`sm_100a`/`sm_120a`/`sm_121a`)까지 11개 네이티브 SASS 타깃의 PTX MMA(`m8n8k4`, `m16n8k8`, `m16n8k16`, `m16n8k32.s32.s8`, `m16n8k64.block_scale`) 및 `cp.async`/`ldmatrix` 래퍼를 제공합니다.
-- **통합 하드웨어 용량·대역폭 판정 (`src/plan/hw_profile.h`)**: `< 7 GB` / `< 13 GB` 보급형 GPU(PCIe x4/x1 라이저에 장착된 `CMP 170HX 8 GB` 등 포함)부터 16 GB~24 GB 소비자/워크스테이션 카드, 32 GB~80 GB 데이터센터 카드, 다중 GPU 서버까지 감지된 VRAM과 PCIe 대역폭에 맞춰 기본 서빙 슬롯·문맥 길이, 프리필 작업 공간, 전문가 스테이징 버퍼, 링크 스케줄러 비동기 옵션(`g2_async`, `defer_after`, `pull_async`)을 조정합니다.
+
+- **SM 마이크로아키텍처별 보조 정책 (`src/gpu/arch_policy.cuh`)**:
+  - `recommended_pull_ctas(sm_count)`, 옵트인 L2 캐시 상주 창(`persistingL2CacheMaxSize > 0` 지원 `sm_80+`의 `VX_L2_PERSIST=1`), `ArchTraits`(`arch_traits_for(cc_code)`)를 제공합니다.
+  - Pascal(`sm_61`)~Blackwell(`sm_100a`/`sm_120a`/`sm_121a`) 11개 SASS 타깃의 PTX MMA(`m8n8k4`, `m16n8k8`, `m16n8k16`, `m16n8k32.s32.s8`, `m16n8k64.block_scale`) 및 `cp.async`/`ldmatrix` 래퍼를 포함합니다.
+- **통합 하드웨어 용량·대역폭 판정 (`src/plan/hw_profile.h`)**:
+  - 감지된 VRAM·PCIe 대역폭에 맞춰 기본 서빙 슬롯·문맥 길이, 프리필 작업 공간, 전문가 스테이징 버퍼, 링크 스케줄러 비동기 옵션(`g2_async`, `defer_after`, `pull_async`)을 조정합니다.
+  - `< 7 GB` / `< 13 GB` 보급형 GPU(PCIe x4/x1 라이저의 `CMP 170HX 8 GB` 포함), 16 GB~24 GB 소비자/워크스테이션 카드, 32 GB~80 GB 데이터센터 카드, 다중 GPU 서버 전반에 적용됩니다.
 
 #### 자기 선택형 커널 등록부 (`src/kern/registry.h`)
-- 모든 양자화 GEMV/GEMM, 어텐션, GDN, 전문가 커널 및 오프로딩 정책 항목은 연산 이름(`op`), 구현 계열(`impl`), 가중치 양자화 형식(`F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3` 등 32종), 행 버킷 구간(`r_min`, `r_max`), 대상 아키텍처(`CardMatch{cc_major, cc_minor}`), 정밀도 등급(`Precision::Exact`, `Lossy`, `Unverified`)을 담은 `vx::kern::Entry`를 `vx::kern::Registry`에 등록합니다.
-- `--mode exact`(또는 `VX_STRICT_VERIFIED=1`)에서는 `sm_70` 종단간 참조 교사 강제(TF) $\text{KL} \le 0.001$ 검증을 통과한 `(op, format)` 조합(`gemv` 10종, `pf_gemm_hilo` 14종 GGUF + `NL3_32`/`NL3_8` 및 `_L4` 3종, `expert_gate_up` 9종, `expert_down` 3종[`IQ4_NL`, `Q2_0`, `Q8_0`], `AVX2` 전용 CPU `gu` 9종 / `down` 3종)의 `Precision::Exact` 커널만 선택되며(`--verify` 지정 시 예외), `--mode default` 및 `--mode reproducible`에서는 2단계 선택기가 검증된 커널을 우선 고른 뒤 종단 모델 KL 미측정 연산·형식 조합에 한해 `vx gpu-kcheck` 검증을 마친 호환 커널(`kcheck_compat = true`)로 안전하게 폴백합니다.
+
+- **선언적 커널 항목 (`vx::kern::Entry` → `vx::kern::Registry`)**:
+  - 모든 양자화 GEMV/GEMM, 어텐션, GDN, 전문가 커널 및 오프로딩 정책은 `op`, `impl`, 행 버킷(`r_min`, `r_max`), `CardMatch{cc_major, cc_minor}`, 정밀도 등급(`Precision::Exact`, `Lossy`, `Unverified`)을 등록합니다.
+  - 32종 GGUF 가중치 형식 전체(`F32`, `F16`, `BF16`, `Q1_0`, `Q2_0`, `Q4_0..Q8_1`, `Q2_K..Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS..IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`, `VX_NVFP4`, `VX_NVFP3`)를 지원합니다.
+- **정밀도 선택 관문**:
+  - **`--mode exact` (`VX_STRICT_VERIFIED=1`)**: `--verify` 미지정 시 `sm_70` 참조 교사 강제(TF) $\text{KL} \le 0.001$ 검증을 통과한 `Precision::Exact` 커널만 선택합니다:
+    - `gemv` 10종, `pf_gemm_hilo` 14종 GGUF + `NL3_32`/`NL3_8` 및 `_L4` 3종, `expert_gate_up` 9종, `expert_down` 3종(`IQ4_NL`, `Q2_0`, `Q8_0`), `AVX2` 전용 CPU `gu` 9종 / `down` 3종.
+  - **`--mode default` 및 `--mode reproducible`**: 2단계 선택기가 검증 커널을 우선 고른 뒤 종단 모델 KL 미측정 조합에 한해 `vx gpu-kcheck` 검증 호환 커널(`kcheck_compat = true`)로 안전 폴백합니다.
 
 ---
 

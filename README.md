@@ -17,10 +17,10 @@
 </p>
 
 <p align="center">
-  <a href="#the-xceed-ecosystem-hub-and-spoke-architecture">Ecosystem</a> &nbsp;·&nbsp;
-  <a href="#architecture--model-support-matrix">Support Matrix</a> &nbsp;·&nbsp;
-  <a href="#unified-engine-capabilities">Capabilities</a> &nbsp;·&nbsp;
   <a href="#quick-start">Quick Start</a> &nbsp;·&nbsp;
+  <a href="#architecture--model-support-matrix">Support Matrix</a> &nbsp;·&nbsp;
+  <a href="#the-xceed-ecosystem-hub-and-spoke-architecture">Ecosystem</a> &nbsp;·&nbsp;
+  <a href="#unified-engine-capabilities">Capabilities</a> &nbsp;·&nbsp;
   <a href="#verified-multi-architecture-benchmarks">Benchmarks</a> &nbsp;·&nbsp;
   <a href="#pre-quantized-companion-model-hub">Model Hub</a> &nbsp;·&nbsp;
   <a href="#documentation-map">Docs</a>
@@ -28,91 +28,21 @@
 
 ---
 
-**CUDAXceed** is the central hub repository from which all specialized **`*Xceed`** (full MoE + Dense) and **`*Xceed-Dense`** (lightweight Dense/VLM-only) engines are profiled, built, and merged back upstream.
+**CUDAXceed** is the central upstream hub where all specialized **`*Xceed`** (full MoE + Dense) and **`*Xceed-Dense`** (Dense/VLM-only) engines are profiled, built, and merged back.
 
-- **One Canonical Binary Suite (`vx`)**: `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, and `vx-tier` automatically inspect, plan, chat, serve, and benchmark both **MoE/Hybrid** (`qwen4exp`, `mistral5`, `gemma4`, `ds41`) and **Universal Dense/VLM** (`Muse-Glimmer`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`) models — while lightweight `*-Dense` fork profiles exclude all MoE translation units and emit `vx` alongside `vxd` / `axd` / `bxd` compatibility aliases.
-- **Always-Runnable 2-Tier Execution Guarantee**: Multi-architecture packs (`volta`, `ampere`, `blackwell`) compile together in one fat binary and dispatch at runtime by detected SM, backed by a universal `portable` CUDA pack so any model not yet specialized for a given GPU generation still runs cleanly out-of-the-box (`✅ Portable Compat`) until its dedicated fork specialization merges upstream (`⭐ Native Specialized`).
-- **Zero External Runtime Frameworks**: Self-contained C++20/CUDA engine with custom Tensor Core PTX/SASS kernels (`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, 5th-gen `mxf4nvf4` `NVFP4`), 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offloading, lossless speculative decoding (`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`), and production OpenAI / Anthropic / Ollama HTTP serving.
+- **One Canonical Binary Suite (`vx`)**:
+  - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, and `vx-tier` inspect, plan, chat, serve, and benchmark **MoE/Hybrid** (`qwen4exp`, `mistral5`, `gemma4`, `ds41`).
+  - Also routes **Universal Dense/VLM** (`Muse-Glimmer`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`).
+  - Lightweight `*-Dense` fork profiles exclude all MoE translation units and emit `vx` alongside `vxd` / `axd` / `bxd` compatibility aliases.
+- **Always-Runnable 2-Tier Execution Guarantee**:
+  - Multi-architecture packs (`volta`, `ampere`, `blackwell`) compile into one fat binary and dispatch at runtime by detected SM.
+  - A universal `portable` CUDA pack runs unspecialized models out-of-the-box (`✅ Portable Compat`) until fork kernels merge upstream (`⭐ Native Specialized`).
+- **Zero External Runtime Frameworks**:
+  - Self-contained C++20/CUDA Tensor Core PTX/SASS (`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, 5th-gen `mxf4nvf4` `NVFP4`) + 3-tier `VRAM ↔ RAM ↔ NVMe SSD` offload.
+  - Lossless speculative decoding (`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`) and production OpenAI / Anthropic / Ollama HTTP serving.
 
 > [!NOTE]
 > **Scope Boundary**: Video diffusion inference (**[`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion)** for Wan 2.1/2.2) is intentionally maintained as a standalone repository outside the LLM/VLM core.
-
----
-
-## The Xceed Ecosystem: Hub-and-Spoke Architecture
-
-Every hardware-specialized fork builds directly from this upstream source tree via two orthogonal CMake axes — **`CX_ARCH_PACKS`** (microarchitecture packs) × **`CX_MODEL_SCOPE`** (`all` vs `dense`) — selected with a single `-DCX_FORK_PROFILE=<name>` flag or a 5-line `fork/profile.cmake`. Microarchitecture optimizations developed in specialized forks merge directly back into `src/arch/<pack>/` with zero build or header conflicts.
-
-```mermaid
-flowchart TD
-  HUB["CUDAXceed — Canonical Upstream Hub\nsm_61..sm_121a · MoE/Hybrid + Universal Dense/VLM\nCanonical Suite: vx / vx-serve / vx-prefill / vx-spec / vx-tier"]
-
-  subgraph MOE["Full MoE + Dense Fork Profiles (CX_MODEL_SCOPE=all)"]
-    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
-    AX["AmpereXceed\nsm_80/86 · FITQ · IMMA"]
-    BX["BlackwellXceed Profile\nsm_100a/120a/121a · NVFP4"]
-  end
-
-  subgraph DENSE["Lightweight Dense/VLM Fork Profiles (CX_MODEL_SCOPE=dense)"]
-    VXD["VoltaXceed-Dense (vx + vxd)\nsm_70 · VTQ 1.0 · 50L VLM"]
-    AXD["AmpereXceed-Dense (vx + axd)\nsm_80/86 · FITQ 1.0 · 3-Way Hybrid"]
-    BXD["BlackwellXceed-Dense (vx + bxd)\nsm_120a/121a · NVFP4 · DGX Spark"]
-  end
-
-  subgraph TOOLS["Companion Quantization & Tuning Ecosystem"]
-    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
-  end
-
-  HUB --> VX & AX & BX
-  HUB --> VXD & AXD & BXD
-  VX -. "kernel merge-back" .-> HUB
-  AX -. "kernel merge-back" .-> HUB
-  BX -. "kernel merge-back" .-> HUB
-  VXD & AXD & BXD -. "src/dense/ sync" .-> HUB
-  T1 --- HUB
-```
-
-### Ecosystem Repositories & Built-In Fork Profiles
-
-| Project / Fork Profile | Public Repository | Target GPU Architecture | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | Emitted Binaries |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **CUDAXceed** *(default hub)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | All nvcc-supported SMs (`sm_61..sm_121a`) | `all` *(auto-filtered)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
-| **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ suite)* |
-| **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ suite)* |
-| **`blackwellxceed`** | Built-in profile (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ suite)* |
-| **`voltaxceed-dense`** | [`wjsghk7664/VoltaXceed-Dense`](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta `sm_70` *(Dense/VLM only)* | `volta;portable` | `dense` *(no MoE TUs)* | `vx` + `vxd` alias |
-| **`amperexceed-dense`** | [`wjsghk7664/AmpereXceed-Dense`](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere `sm_80;sm_86` *(Dense/VLM only)* | `ampere;portable` | `dense` *(no MoE TUs)* | `vx` + `axd` alias |
-| **`blackwellxceed-dense`** | [`wjsghk7664/BlackwellXceed-Dense`](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell `sm_120a;sm_121a` *(Dense/VLM only)* | `blackwell;ampere;portable` | `dense` *(no MoE TUs)* | `vx` + `bxd` alias |
-
-**Companion Tooling**: [`VTQ`](https://github.com/wjsghk7664/VTQ) (Volta Quadpair codec & encoder) · [`fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) (`FITQ 1.0` `.fitq` quantizer) · [`fitq-engram-assembler`](https://github.com/wjsghk7664/fitq-engram-assembler) (Engram table assembler) · [`volta-doctor`](https://github.com/wjsghk7664/volta-doctor) (V100 clock/TDP utility) · [`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion) *(independent video diffusion engine)*.
-
----
-
-## Architecture × Model Support Matrix
-
-Query the exact compiled matrix of your local binary at any time with **`vx arch-matrix`** (or `vx arch-matrix --json -`):
-
-| Model Family (Representative Models) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **Native Specialized**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way Hybrid, Batched `DFlash-2` | ⭐ **Native Specialized**<br>5th-gen `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **Portable Compat**<br>Universal GGUF & dequant TC/SIMT |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` MoE rollout* | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP(N)+EP(N+K)` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *Sequential `VoltaXceed` `VTQ` rollout* | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>🔜 *Sequential `AmpereXceed` `IMMA`/FP4 rollout* | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` Native `MXFP4` rollout* | ✅ **Portable Compat**<br>Universal CUDA fallback |
-
-- **⭐ `Native Specialized` (`native_specialized`)**: Microarchitecture-dedicated Tensor Core PTX/SASS kernels (`HMMA.884` on Volta, `m16n8k16`/`m16n8k32` `IMMA` + `cp.async` on Ampere, 5th-gen `kind::mxf4nvf4` `NVFP4` on Blackwell) paired with hardware-matched codecs (`VTQ 1.0` / `FITQ 1.0` / `FITQ-128` / `NVFP4`).
-- **✅ `Portable Compat` (`portable_compat`)**: Runs out-of-the-box (`vx inspect`, `vx plan`, `vx chat`, `vx serve`, `vx bench`) via `src/arch/portable/` universal CUDA kernels and warp-shuffle fallbacks while dedicated SM specialization is rolled out sequentially per fork and merged back upstream. Startup logs and `vx plan --notice` report the active tier transparently.
-
----
-
-## Unified Engine Capabilities
-
-| Pillar | What's Built Into `CUDAXceed` |
-| :--- | :--- |
-| **44+ Weight Formats & Native Codecs** | **Volta `VTQ 1.0`** (`VTQ_T2..T5`, GGML `64..69`), **Official `FITQ 1.0`** (`.fitq` zero-swizzle), **`FITQ-128`** (`58..63`), **Blackwell 5th-gen `NVFP4` (`mxf4nvf4`) / `MXFP4` / `MXFP8`**, **`NL3`/`NL4`**, **30+ standard GGUF K/IQ quants** (`Q2_K`..`Q8_0`, `IQ1_S`..`IQ4_XS`, `F16`, `BF16`, `F32`), and **0-conversion raw HuggingFace SafeTensors** + `.vxds` for `ds41`. |
-| **Lossless Speculative Decoding & Quality** | **100% lossless default** (`--mode default`, `relax=0.0`) with **`DFlash` / `DFlash-2` (`B=16`)**, **`DMTP` (`B=16`)**, **Native `MTP`**, **`DSpark` (`ds41`)**, **Suffix Decoding 2.0** (`0 MB` drafter VRAM), and **Lossless Grammar Jump-Forward** (`+22–24%` Guided JSON). Optional 5-domain adaptive relax (`--mode fast`), prompt-aware **`--lang-guard`** (`auto`/`auto-en`/`auto-ko-only`), **`--ko-en-penalty`**, `Top-N-Sigma`, `XTC`, and `DRY`. |
-| **3-Tier Memory, KV Cache & Multi-GPU** | **3-Tier Moving Market** (`VRAM ↔ Pinned/mmap RAM ↔ NVMe SSD`), **3-Way Dense Hybrid** (`Static VRAM \|\| Async PCIe DMA \|\| Multi-NUMA AVX2`), **1× RAM zero-copy `mmap` offload (`VX_MMAP_OFFLOAD=auto`)**, persistent requant cache (**`VX_RQ_CACHE=1`**), **Pure-PCIe & NVLink `TP+EP`**, **Asymmetric `TP(N)+EP(N+K)`**, **`PP`**, **`Hybrid`**, **7 KV modes** (`f32`/`f16`/`k32`/`k16v8`/`i8`/`k8v4`/`q4+1-bit QJL`), **Dynamic Paged Radix KV + 4-bit `NVFP4+FWHT-32` KV**, and **`HiCache` L2 RAM / L3 NVMe**. |
-| **Production Serving & Multimodal VLM** | **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/lora`, `/v1/models/swap`), **Anthropic** (`/v1/messages`, `/count_tokens`), **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`), and **Prometheus** (`/metrics`). **32-slot Continuous Batching**, **Multimodal Vision** (`27L` Gemma 4 SigLIP, `50L` Muse Vision, `mmproj`), **Runtime LoRA**, **Live Hot-Swap**, and native reasoning/tool dialects across Qwen, Mistral Tekken v15, Gemma 4, and DeepSeek. |
 
 ---
 
@@ -175,7 +105,7 @@ docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
 ### 2. Verify Support Matrix, Kernels & Prompt Integrity
 
 ```bash
-# Print compiled Architecture x Model support matrix (add --live to inspect per-GPU routes, or --json -)
+# Print compiled Architecture x Model support matrix (add --live for per-GPU routes, or --json -)
 ./build-cuda/vx arch-matrix --live
 
 # Synthetic GPU kernel self-checks (MoE/Core + Universal Dense/VLM — 0 failures expected)
@@ -198,15 +128,18 @@ docker run --gpus all --rm -p 8080:8080 -v /path/to/models:/models \
 
 # Probe local GPUs & inspect VRAM/offload plan + active execution tier
 ./build-cuda/vx probe
-./build-cuda/vx plan ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf --notice
+./build-cuda/vx plan \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf --notice
 
 # Interactive chat (strict lossless greedy)
-./build-cuda/vx chat ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+./build-cuda/vx chat \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
   --stages auto --lang-guard auto --temperature 0 --no-relax
 
 # OpenAI / Anthropic / Ollama server (Auto Pure-PCIe / NVLink TP+EP + Zero-Copy DFlash2)
 VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
-  ./build-cuda/vx serve ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
+  ./build-cuda/vx serve \
+  ./models/qwen4-4.2bpw/VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf \
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 
 # Pure prefill benchmark (TTFT-separated, f16 KV; opt-in hi-throughput prefill kernels)
@@ -220,7 +153,9 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 
 #### B. Universal Dense & VLM Models (`Muse-Glimmer-30B`, `Gemma 4 12B/31B`, `Qwen3-32B`, `Llama-3.3-70B`)
 
-`vx inspect`, `vx plan`, and `vx serve` automatically detect Dense `.fitq` and `.gguf` models and route them to the integrated `DenseBackend` (or invoke `vx dense <subcmd>` directly for Dense-specific tools like `bench-serve`, `quantize`, and `vision-check`):
+`vx inspect`, `vx plan`, and `vx serve` automatically detect Dense `.fitq` and `.gguf` models and route them to the integrated `DenseBackend`.
+
+Invoke `vx dense <subcmd>` directly for Dense-specific tools such as `bench-serve`, `quantize`, and `vision-check`:
 
 ```bash
 # Auto-routed unified OpenAI server (supports .fitq, FITQ-128, VTQ 1.0, Blackwell NVFP4, & standard GGUF)
@@ -249,23 +184,140 @@ VX_DFLASH2_MODEL=./models/qwen4-dflash2-b16 \
 ```powershell
 # Windows PowerShell serving example
 $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
-.\build-cuda\vx.exe serve .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
+.\build-cuda\vx.exe serve `
+  .\models\qwen4-4.2bpw\VX-Qwen4-35B-A3B-KO-FITQ-4.2bpw-00001-of-00003.gguf `
   --stages auto --lang-guard auto --host 127.0.0.1 --port 8080
 ```
 
 ---
 
+## Architecture × Model Support Matrix
+
+Query the exact compiled matrix of your local binary at any time with **`vx arch-matrix`** (or `vx arch-matrix --json -`):
+
+| Model Family (Representative Models) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Universal Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **Native Specialized**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way Hybrid, Batched `DFlash-2` | ⭐ **Native Specialized**<br>5th-gen `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **Portable Compat**<br>Universal GGUF & dequant TC/SIMT |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **Native Specialized**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` MoE rollout* | ✅ **Portable Compat**<br>Universal TC / `__dp4a` fallback |
+| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **Native Specialized**<br>`VTQ 1.0` `HMMA.884`, Asymmetric `TP(N)+EP(N+K)` | ⭐ **Native Specialized**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` Host-Ring | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **Portable Compat**<br>🔜 *Sequential `VoltaXceed` `VTQ` rollout* | ⭐ **Native Specialized**<br>Native `sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` `NVFP4` rollout* | ✅ **Portable Compat**<br>Universal FP16/dequant fallback |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **Native Specialized**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial Multi-GPU | ✅ **Portable Compat**<br>🔜 *Sequential `AmpereXceed` `IMMA`/FP4 rollout* | ✅ **Portable Compat**<br>🔜 *Sequential `BlackwellXceed` Native `MXFP4` rollout* | ✅ **Portable Compat**<br>Universal CUDA fallback |
+
+- **⭐ `Native Specialized` (`native_specialized`)**:
+  - Dedicated Tensor Core PTX/SASS (`HMMA.884` Volta, `m16n8k16`/`m16n8k32` `IMMA` + `cp.async` Ampere, 5th-gen `kind::mxf4nvf4` `NVFP4` Blackwell).
+  - Paired with hardware-matched codecs (`VTQ 1.0` / `FITQ 1.0` / `FITQ-128` / `NVFP4`).
+- **✅ `Portable Compat` (`portable_compat`)**:
+  - Runs out-of-the-box (`vx inspect`, `vx plan`, `vx chat`, `vx serve`, `vx bench`) via `src/arch/portable/` universal CUDA kernels and warp-shuffle fallbacks.
+  - Dedicated SM specializations roll out sequentially per fork and merge upstream; startup logs and `vx plan --notice` report the active tier transparently.
+
+---
+
+## The Xceed Ecosystem: Hub-and-Spoke Architecture
+
+Every specialized fork builds directly from this upstream source tree via two orthogonal CMake axes: **`CX_ARCH_PACKS`** (microarchitecture packs) × **`CX_MODEL_SCOPE`** (`all` vs `dense`).
+
+Select any profile with `-DCX_FORK_PROFILE=<name>` or a 5-line `fork/profile.cmake`; fork kernel optimizations merge directly back into `src/arch/<pack>/` with zero conflicts.
+
+```mermaid
+flowchart TD
+  HUB["CUDAXceed — Upstream Hub\nsm_61..sm_121a · MoE/Hybrid + Dense/VLM\nvx / vx-serve / vx-prefill / vx-spec / vx-tier"]
+
+  subgraph MOE["Full MoE + Dense Fork Profiles (CX_MODEL_SCOPE=all)"]
+    VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
+    AX["AmpereXceed\nsm_80/86 · FITQ · IMMA"]
+    BX["BlackwellXceed Profile\nsm_100a/120a/121a · NVFP4"]
+  end
+
+  subgraph DENSE["Lightweight Dense/VLM Fork Profiles (CX_MODEL_SCOPE=dense)"]
+    VXD["VoltaXceed-Dense (vx + vxd)\nsm_70 · VTQ 1.0 · 50L VLM"]
+    AXD["AmpereXceed-Dense (vx + axd)\nsm_80/86 · FITQ 1.0 · 3-Way Hybrid"]
+    BXD["BlackwellXceed-Dense (vx + bxd)\nsm_120a/121a · NVFP4 · DGX Spark"]
+  end
+
+  subgraph TOOLS["Companion Quantization & Tuning Ecosystem"]
+    T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
+  end
+
+  HUB --> VX & AX & BX
+  HUB --> VXD & AXD & BXD
+  VX -. "kernel merge-back" .-> HUB
+  AX -. "kernel merge-back" .-> HUB
+  BX -. "kernel merge-back" .-> HUB
+  VXD & AXD & BXD -. "src/dense/ sync" .-> HUB
+  T1 --- HUB
+```
+
+### Ecosystem Repositories & Built-In Fork Profiles
+
+| Project / Fork Profile | Public Repository | Target GPU Architecture | `CX_ARCH_PACKS` | `CX_MODEL_SCOPE` | Emitted Binaries |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **CUDAXceed** *(default hub)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | All nvcc-supported SMs (`sm_61..sm_121a`) | `all` *(auto-filtered)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
+| **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ suite)* |
+| **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ suite)* |
+| **`blackwellxceed`** | Built-in profile (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ suite)* |
+| **`voltaxceed-dense`** | [`wjsghk7664/VoltaXceed-Dense`](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta `sm_70` *(Dense/VLM only)* | `volta;portable` | `dense` *(no MoE TUs)* | `vx` + `vxd` alias |
+| **`amperexceed-dense`** | [`wjsghk7664/AmpereXceed-Dense`](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere `sm_80;sm_86` *(Dense/VLM only)* | `ampere;portable` | `dense` *(no MoE TUs)* | `vx` + `axd` alias |
+| **`blackwellxceed-dense`** | [`wjsghk7664/BlackwellXceed-Dense`](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell `sm_120a;sm_121a` *(Dense/VLM only)* | `blackwell;ampere;portable` | `dense` *(no MoE TUs)* | `vx` + `bxd` alias |
+
+**Companion Tooling**:
+
+- [`VTQ`](https://github.com/wjsghk7664/VTQ) (Volta Quadpair codec & encoder) · [`fitq-Volta`](https://github.com/wjsghk7664/fitq-Volta) (`FITQ 1.0` `.fitq` quantizer)
+- [`fitq-engram-assembler`](https://github.com/wjsghk7664/fitq-engram-assembler) (Engram table assembler) · [`volta-doctor`](https://github.com/wjsghk7664/volta-doctor) (V100 clock/TDP utility)
+- [`VoltaXceed-Diffusion`](https://github.com/wjsghk7664/VoltaXceed-Diffusion) *(independent video diffusion engine)*
+
+---
+
+## Unified Engine Capabilities
+
+| Pillar | Summary of Built-In Capabilities |
+| :--- | :--- |
+| **44+ Weight Formats & Native Codecs** | Volta `VTQ 1.0`, Official `FITQ 1.0`, `FITQ-128`, Blackwell `NVFP4`/`MXFP4`/`MXFP8`, `NL3`/`NL4`, 30+ GGUF, raw SafeTensors |
+| **Lossless Speculative Decoding & Quality** | Lossless default (`--mode default`), `DFlash`/`DFlash-2`/`DMTP`/`MTP`/`DSpark`/`Suffix 2.0`, Grammar Jump-Forward, `--lang-guard` |
+| **3-Tier Memory, KV Cache & Multi-GPU** | `VRAM ↔ RAM ↔ NVMe`, 3-Way Hybrid, 1× `mmap`, PCIe/NVLink `TP+EP`/`PP`/`Hybrid`, 7 KV modes, Paged FP4 KV, `HiCache` |
+| **Production Serving & Multimodal VLM** | OpenAI / Anthropic / Ollama / Prometheus APIs, 32-slot Batching, 27L/50L Vision, Runtime LoRA, Live Hot-Swap |
+
+- **44+ Weight Formats & Native Codecs**:
+  - **Volta `VTQ 1.0`** (`VTQ_T2..T5`, GGML `64..69`), **Official `FITQ 1.0`** (`.fitq` zero-swizzle), **`FITQ-128`** (`58..63`), and **`NL3`/`NL4`**.
+  - **Blackwell 5th-gen `NVFP4` (`mxf4nvf4`) / `MXFP4` / `MXFP8`**, **30+ standard GGUF K/IQ quants** (`Q2_K`..`Q8_0`, `IQ1_S`..`IQ4_XS`, `F16`, `BF16`, `F32`).
+  - **0-conversion raw HuggingFace SafeTensors** plus `.vxds` for `ds41`.
+- **Lossless Speculative Decoding & Quality**:
+  - **100% lossless default** (`--mode default`, `relax=0.0`) with **`DFlash` / `DFlash-2` (`B=16`)**, **`DMTP` (`B=16`)**, **Native `MTP`**, and **`DSpark` (`ds41`)**.
+  - **Suffix Decoding 2.0** (`0 MB` drafter VRAM) and **Lossless Grammar Jump-Forward** (`+22–24%` Guided JSON).
+  - Optional 5-domain adaptive relax (`--mode fast`), prompt-aware **`--lang-guard`** (`auto`/`auto-en`/`auto-ko-only`), **`--ko-en-penalty`**, `Top-N-Sigma`, `XTC`, and `DRY`.
+- **3-Tier Memory, KV Cache & Multi-GPU**:
+  - **3-Tier Moving Market** (`VRAM ↔ Pinned/mmap RAM ↔ NVMe SSD`) and **3-Way Dense Hybrid** (`Static VRAM || Async PCIe DMA || Multi-NUMA AVX2`).
+  - **1× RAM zero-copy `mmap` offload (`VX_MMAP_OFFLOAD=auto`)** and persistent requant cache (**`VX_RQ_CACHE=1`**).
+  - Multi-GPU: **Pure-PCIe & NVLink `TP+EP`**, **Asymmetric `TP(N)+EP(N+K)`**, **`PP`**, and **`Hybrid`**.
+  - KV Cache: **7 KV modes** (`f32`/`f16`/`k32`/`k16v8`/`i8`/`k8v4`/`q4+1-bit QJL`), **Dynamic Paged Radix KV + 4-bit `NVFP4+FWHT-32` KV**, and **`HiCache` L2 RAM / L3 NVMe**.
+- **Production Serving & Multimodal VLM**:
+  - **OpenAI** (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/v1/lora`, `/v1/models/swap`) and **Anthropic** (`/v1/messages`, `/count_tokens`).
+  - **Ollama** (`/api/chat`, `/api/generate`, `/api/tags`) and **Prometheus** (`/metrics`).
+  - **32-slot Continuous Batching**, **Multimodal Vision** (`27L` Gemma 4 SigLIP, `50L` Muse Vision, `mmproj`), **Runtime LoRA**, and **Live Hot-Swap**.
+  - Native reasoning and tool dialects across Qwen, Mistral Tekken v15, Gemma 4, and DeepSeek.
+
+---
+
 ## Heterogeneous Multi-GPU Execution (Intra-Arch & Cross-Arch)
 
-CUDAXceed runs **mixed-GPU rigs** — whether same-generation cards with different VRAM/bandwidth (`RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`) or cross-generation mixes (`RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`) — **without ever downgrading newer or faster cards to the lowest common denominator**:
+CUDAXceed runs **mixed-GPU rigs** without ever downgrading newer or faster cards to the lowest common denominator:
 
-- **Independent Per-GPU Optimal Routing (`RankRoute` + `PerDeviceOnce`)**: Every GPU independently resolves its own compiled arch pack (`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA path, `cp.async` stage depth, and opt-in shared memory limit (`164 KB` on `sm_80`, `100 KB` on `sm_86`, `99 KB` on `sm_120a`, `96 KB` on `sm_70`) with zero shared single-GPU static caches (enforced by CI lint `vx-no-global-cuda-static`).
+- **Supported Mixed-GPU Rigs**:
+  - **Same-Generation Mixes**: `RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`.
+  - **Cross-Generation Mixes**: `RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`.
+- **Independent Per-GPU Optimal Routing (`RankRoute` + `PerDeviceOnce`)**:
+  - Every GPU independently resolves its own compiled arch pack (`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA path, and `cp.async` stage depth.
+  - Configures per-SM opt-in shared memory (`164 KB` `sm_80`, `100 KB` `sm_86`, `99 KB` `sm_120a`, `96 KB` `sm_70`) with zero shared static caches (CI lint `vx-no-global-cuda-static`).
 - **Four Heterogeneous Execution Topologies (`--gpu-mode` / `--parallel` + `--gpu-share`)**:
-  - **`peer` (Primary + Peer Expert Tier)**: Keeps Dense layers, KV cache, LM head, `DFlash2` drafter, and the hottest MoE experts on the fastest Primary GPU while dedicating `100%` of secondary GPU VRAM to warm experts with zero-hit skip — auto-selected on strongly asymmetric mixes (`RTX 5090 + RTX 3060`, `A100 + T4`).
-  - **`tp_ep` (Asymmetric EP + TP)**: Water-fills MoE experts proportionally across each GPU's post-dense VRAM and speed (or explicit `--gpu-share 70:30` / `VX_GPU_SHARE`), achieving `100%` VRAM residency on asymmetric pairs (`24 GB + 12 GB`) where uniform `50/50` would overflow the smaller GPU.
-  - **`pp` / `split` (Heterogeneous Pipeline Parallelism)**: Independent per-GPU VRAM budgets and 2-pass `VRAM × BW` DP balance layer latency across mixed cards (`RTX 5090` 55L @ `12.2 ms` + `RTX 3090` 25L @ `12.3 ms` on Llama-3.3-70B) over portable pinned async bounce buffers.
+  - **`peer` (Primary + Peer Expert Tier)**: Keeps Dense layers, KV cache, LM head, `DFlash2` drafter, and hottest MoE experts on the Primary GPU.
+    - Dedicates `100%` of secondary GPU VRAM to warm experts with zero-hit skip — auto-selected on strongly asymmetric mixes (`RTX 5090 + RTX 3060`, `A100 + T4`).
+  - **`tp_ep` (Asymmetric EP + TP)**: Water-fills MoE experts proportionally across each GPU's post-dense VRAM and speed (or `--gpu-share 70:30` / `VX_GPU_SHARE`).
+    - Achieves `100%` VRAM residency on asymmetric pairs (`24 GB + 12 GB`) where uniform `50/50` overflows the smaller card.
+  - **`pp` / `split` (Heterogeneous Pipeline Parallelism)**: Independent per-GPU VRAM budgets and 2-pass `VRAM × BW` DP balance layer latency over portable pinned async bounce buffers.
+    - Example (`Llama-3.3-70B`): `RTX 5090` 55L @ `12.2 ms` + `RTX 3090` 25L @ `12.3 ms`.
   - **`hybrid`**: Combines PCIe prefix stages with an NVLink `TP+EP` island (`RTX 3090 PCIe + 2× V100 NVLink`).
-- **Cross-Arch & IOMMU-Safe Interconnect (`PeerLinkPolicy`)**: Automatically restricts direct BAR1 P2P to verified same-arch native-atomic NVLink cliques, routing cross-arch and PCIe IOMMU pairs through zero-sync mapped host rings with safe IEEE `FP16`/`FP32` wire types.
+- **Cross-Arch & IOMMU-Safe Interconnect (`PeerLinkPolicy`)**:
+  - Restricts direct BAR1 P2P to verified same-arch native-atomic NVLink cliques.
+  - Routes cross-arch and PCIe IOMMU pairs through zero-sync mapped host rings with safe IEEE `FP16`/`FP32` wire types.
 
 ```bash
 # Inspect live per-GPU independent arch-pack routes & pairwise link policy
@@ -285,7 +337,10 @@ CUDAXceed runs **mixed-GPU rigs** — whether same-generation cards with differe
 
 ## Verified Multi-Architecture Benchmarks
 
-All decode numbers below are directly measured on physical, full-TDP hardware using the standardized **`sparkDash` (EN) + `sparkDash-KO`** prompt suites ([`benchmarks/prompts/`](benchmarks/prompts/README.md)), reported as **Best-of-3 excluding warmup** with **`100%` lossless verification** (`--no-relax`, `invariance_mismatches = 0`) unless explicitly labeled relaxed. Pure prefill is measured TTFT-separated via `vx-prefill`.
+All decode numbers are measured on physical, full-TDP hardware with the standardized **`sparkDash` (EN) + `sparkDash-KO`** suites ([`benchmarks/prompts/`](benchmarks/prompts/README.md)).
+
+- **Decode**: Reported as **Best-of-3 excluding warmup** with **`100%` lossless verification** (`--no-relax`, `invariance_mismatches = 0`) unless labeled relaxed.
+- **Pure Prefill**: Measured TTFT-separated via `vx-prefill`.
 
 ### Cross-Architecture Flagship Highlights (At a Glance)
 
@@ -321,12 +376,23 @@ All decode numbers below are directly measured on physical, full-TDP hardware us
 
 #### B. Consumer & Workstation Ampere (`1× / 2× RTX 3090 24GB` & `1× RTX 3060 12GB` Windows WDDM)
 
-- **`1× RTX 3090 24GB` — `Qwen4-35B-A3B FITQ-4.2bpw` (`100%` VRAM, Strict Lossless)**: EN/KO Struct **`636.6 / 639.3`**, EN/KO Code **`493.6 / 605.0`**, EN/KO Prose **`222.9 / 230.8`**, Free/Guided JSON **`393.2 / 370.2`**, `T=0.7` DMTP EN/KO Code **`462.3 / 526.3`**, `C=8` Multi-User **`905.55 tok/s`** *(overlap `1,074.83`)*, `v0.5.1` IMMA Pure Prefill `4K/16K/32K` **`8,947.0 / 7,957.1 / 7,674.1 tok/s`** (`F16 KV`).
-- **`1× RTX 3090 24GB` — `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (`15.70 GiB` Full-VRAM, Universal Dense)**: `C=1` Lossless `DFlash-2` **`527.56` EN / `525.42` KO tok/s**, Pure AR **`45.62 tok/s`** (`85.9%` DRAM roofline), Continuous Batching `C=16` **`1,305.26 tok/s` E2E / `1,929.65 tok/s` pure decode** (`parity=16/16`), 4-bit `NVFP4+FWHT-32` Paged Radix KV (`243.1 MiB` @ 16K) `C=8` **`716.98 tok/s`**, Pure Prefill `4K/16K/32K` **`2,527.2 / 2,375.8 / 2,223.2 tok/s`**.
-- **`2×` / `1× RTX 3090` — `Mistral 5 95B FITQ 1.0 4.0bpw` (Pure-PCIe `TP+EP`, Zero NVLink)**: `2×` Pure Prefill `4K/16K/32K` **`4,247.5 / 4,111.9 / 3,649.3 tok/s`**, Lossless MTP `T=0.0` 10-prompt avg **`162.5 tok/s`** (peak **`222.8`** EN Struct / **`211.0`** KO Struct, `E[τ]=5.08`), `T=0.7` avg **`140.7 tok/s`**; `1×` (40% VRAM + AVX2) `4K/16K/32K` **`3,143.0 / 3,092.9 / 2,979.7 tok/s`**, MTP `T=0.0` peak **`176.4 tok/s`**.
+- **`1× RTX 3090 24GB` — `Qwen4-35B-A3B FITQ-4.2bpw` (`100%` VRAM, Strict Lossless)**:
+  - `T=0.0` Decode: EN/KO Struct **`636.6 / 639.3`**, EN/KO Code **`493.6 / 605.0`**, EN/KO Prose **`222.9 / 230.8`**, Free/Guided JSON **`393.2 / 370.2 tok/s`**.
+  - `T=0.7` & Batch: DMTP EN/KO Code **`462.3 / 526.3 tok/s`** · `C=8` Multi-User **`905.55 tok/s`** *(overlap `1,074.83`)*.
+  - `v0.5.1` IMMA Pure Prefill (`F16 KV`): `4K/16K/32K` **`8,947.0 / 7,957.1 / 7,674.1 tok/s`**.
+- **`1× RTX 3090 24GB` — `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (`15.70 GiB` Full-VRAM, Universal Dense)**:
+  - `C=1` Lossless `DFlash-2`: **`527.56` EN / `525.42` KO tok/s** · Pure AR **`45.62 tok/s`** (`85.9%` DRAM roofline).
+  - Continuous Batching `C=16`: **`1,305.26 tok/s` E2E / `1,929.65 tok/s` pure decode** (`parity=16/16`).
+  - 4-bit `NVFP4+FWHT-32` Paged Radix KV (`243.1 MiB` @ 16K): `C=8` **`716.98 tok/s`** · Pure Prefill `4K/16K/32K` **`2,527.2 / 2,375.8 / 2,223.2 tok/s`**.
+- **`2×` / `1× RTX 3090` — `Mistral 5 95B FITQ 1.0 4.0bpw` (Pure-PCIe `TP+EP`, Zero NVLink)**:
+  - `2×` Pure Prefill `4K/16K/32K`: **`4,247.5 / 4,111.9 / 3,649.3 tok/s`**.
+  - `2×` Lossless MTP: `T=0.0` 10-prompt avg **`162.5 tok/s`** (peak **`222.8`** EN / **`211.0`** KO Struct, `E[τ]=5.08`); `T=0.7` avg **`140.7 tok/s`**.
+  - `1×` (40% VRAM + AVX2): `4K/16K/32K` **`3,143.0 / 3,092.9 / 2,979.7 tok/s`** · MTP `T=0.0` peak **`176.4 tok/s`**.
 - **`1× RTX 3060 12GB` (Windows WDDM Offload, Strict Lossless)**:
-  - `Qwen4-35B FITQ-4.2bpw`: EN/KO Struct **`255.0 / 256.3`**, EN/KO Code **`157.8 / 218.7`**, EN/KO Prose `T=0.0` **`99.8 / 83.5`**, open-ended single-user KO Prose `T=0.7` **`70–84 tok/s`**, Guided JSON **`151.6 / 167.0`**, Pure Prefill `4K/16K` **`2,843.1 / 2,658.4 tok/s`**; `C=8` (`FITQ-2.2bpw`) **`1,032.3 tok/s`** steady.
-  - `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (27.85B Dense 3-Way Hybrid): **`80.68` EN / `78.76` KO tok/s** lossless `DFlash-2`, Pure AR **`11.39–12.72 tok/s`**, `4K–32K` Prefill **`534.6–598.8 tok/s`**.
+  - `Qwen4-35B FITQ-4.2bpw` (`T=0.0`): EN/KO Struct **`255.0 / 256.3`**, Code **`157.8 / 218.7`**, Prose **`99.8 / 83.5`**, Guided JSON **`151.6 / 167.0 tok/s`**.
+  - `Qwen4-35B` (`T=0.7` / Prefill / Batch): Single-user KO Prose `T=0.7` **`70–84 tok/s`** · `4K/16K` **`2,843.1 / 2,658.4`** · `C=8` (`FITQ-2.2bpw`) **`1,032.3 tok/s`**.
+  - `Muse-Glimmer-1.5-30B FITQ 1.0 4.5bpw` (27.85B Dense 3-Way Hybrid): **`80.68` EN / `78.76` KO tok/s** lossless `DFlash-2`.
+    - Pure AR **`11.39–12.72 tok/s`** · `4K–32K` Prefill **`534.6–598.8 tok/s`**.
 
 </details>
 
@@ -344,9 +410,16 @@ All decode numbers below are directly measured on physical, full-TDP hardware us
 | **`Flash-Next 120B`** (`3.4bpw`) | `2× V100-16GB` *(Pure PCIe)* | `PP-2` + AVX2 `i8`, `mtp.vxd` | **`271.43`** (`179.42`, `7.15`) | **`248.68`** (`188.55`) | **`1,503.0 / 2,541.3 / 2,755.2`** |
 | **`Flash-Next 120B`** (`3.4bpw`) | `4× V100-16GB` *(NVLink 2.0)* | `TP-EP-4` (`0` miss, `mtp.vxd`) | **`405.07`** (`344.93`, `7.50`) | **`382.58`** (`346.52`) | **`6,702.4 / 6,533.6 / 6,178.0`** |
 
-- **`6× V100-SXM2-16GB` (`4+2` Dual-Drafter Showcase, `Qwen4-35B VTQ-5.1bpw`)**: Pure factory stock reaches **`748.34 tok/s`** strict lossless (`797.67` relaxed); clock-tuned within factory `300 W` TDP via `volta-doctor` reaches **`886.28 tok/s`** strict lossless (`804.50` at `T=0.7`) and **`1,002.26 tok/s`** relaxed (`E[τ]=11.59`, `4K` prefill **`10,148.6 tok/s`**).
-- **`Mistral 5 95B` (`VTQ 1.0`, Stock V100)**: `1×` **`101.85`** · `2× PCIe` **`163.86`** · `4× NVL2` **`263.95`** · `6× Hybrid Asym TP4-NVL+EP6` (`5.1bpw`) **`267.79 tok/s`** lossless MTP (`4K/16K/32K` **`5,242.3 / 4,827.3 / 4,602.9 tok/s`** at `4.2bpw`).
-- **Universal Dense `VTQ 1.0` on V100 (Lossless `T=0.0`)**: `Muse-Glimmer-30B 4.1bpw` **`362.9 tok/s`** (`1× 16GB`, `0%` offload), **`482` solo / `962` batch tok/s** (`2× NVL TP=2`); `Gemma 4 12B` **`434.1–490.6 tok/s`**; `Gemma 4 31B` **`236.1–247.7 tok/s`** (`1× 16GB`); `Qwen3-32B` **`184.4–221.8 tok/s`**; `Llama-3.3-70B VTQ_T3` (`1× V100 32GB`, `0%` spill) **`63.36 tok/s`** (`T=0.7` EN Code **`48.50 tok/s`**).
+- **`6× V100-SXM2-16GB` (`4+2` Dual-Drafter Showcase, `Qwen4-35B VTQ-5.1bpw`)**:
+  - Pure factory stock reaches **`748.34 tok/s`** strict lossless (`797.67` relaxed).
+  - Clock-tuned within factory `300 W` TDP (`volta-doctor`): **`886.28 tok/s`** strict lossless (`804.50` at `T=0.7`), **`1,002.26 tok/s`** relaxed (`E[τ]=11.59`, `4K` prefill **`10,148.6 tok/s`**).
+- **`Mistral 5 95B` (`VTQ 1.0`, Stock V100)**:
+  - Lossless MTP: `1×` **`101.85`** · `2× PCIe` **`163.86`** · `4× NVL2` **`263.95`** · `6× Hybrid Asym TP4-NVL+EP6` (`5.1bpw`) **`267.79 tok/s`**.
+  - Pure Prefill (`4.2bpw`): `4K/16K/32K` **`5,242.3 / 4,827.3 / 4,602.9 tok/s`**.
+- **Universal Dense `VTQ 1.0` on V100 (Lossless `T=0.0`)**:
+  - `Muse-Glimmer-30B 4.1bpw`: **`362.9 tok/s`** (`1× 16GB`, `0%` offload) · **`482` solo / `962` batch tok/s** (`2× NVL TP=2`).
+  - `Gemma 4 12B` **`434.1–490.6 tok/s`** · `Gemma 4 31B` **`236.1–247.7 tok/s`** (`1× 16GB`) · `Qwen3-32B` **`184.4–221.8 tok/s`**.
+  - `Llama-3.3-70B VTQ_T3` (`1× V100 32GB`, `0%` spill): **`63.36 tok/s`** (`T=0.7` EN Code **`48.50 tok/s`**).
 
 </details>
 
@@ -375,8 +448,13 @@ All decode numbers below are directly measured on physical, full-TDP hardware us
 | **`2× 12–24 GB PCIe`** (`2× 3060 / 3090 / V100`) | **Pure-PCIe `TP+EP`** (`--stages auto`) + `DFlash2` | `TP=2` NVLink (`V100`) / Pipeline (`--devices 0,1`) | **Prefer `TP+EP` + `DFlash2` over `PP`** (`+47–80%` up to `2×+`) |
 | **`4×–6× V100` / `1×–2× A100 80GB`** | `A100`: `qwen4`/`flash` `FITQ-4.2/5.1` · `V100`: `VTQ-3.4/5.1` | `Llama-3.3-70B FITQ` / `VTQ` Full-VRAM | `2× A100` `799.8 tok/s` · `6× V100` `4+2` `1,002 tok/s` |
 
-- **Drafter Selection**: Use **`DFlash2 B=16`** (`qwen4-dflash2-b16` / `flash-dflash2`) for `T=0.0`, coding, structured JSON, and `C8` batching; use **`DMTP B=16`** (`qwen4-dmtp-b16` / `flash-dmtp-b16`) for `T=0.7` creative prose (`+16–35%`); omit `VX_DFLASH2_MODEL` to fall back to minimal-VRAM `@embedded` / `mtp.vxd` or `0 MB` Suffix Decoding 2.0.
-- **Language & Reasoning Quality**: Use `--lang-guard auto-ko-only` for pure-Korean chat (auto-disarms on code/EN), `--lang-guard auto-en` for English-only (auto-selects 64K EN draft vocab), and `--max-think-tokens <N>` / `reasoning_budget_tokens` to cap long reasoning chains ([docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)).
+- **Drafter Selection**:
+  - **`DFlash2 B=16`** (`qwen4-dflash2-b16` / `flash-dflash2`): Best for `T=0.0`, coding, structured JSON, and `C8` batching.
+  - **`DMTP B=16`** (`qwen4-dmtp-b16` / `flash-dmtp-b16`): Best for `T=0.7` creative prose (`+16–35%`).
+  - **Minimal VRAM**: Omit `VX_DFLASH2_MODEL` to fall back to `@embedded` / `mtp.vxd` or `0 MB` Suffix Decoding 2.0.
+- **Language & Reasoning Quality** ([docs/QUALITY_GUIDE.md](docs/QUALITY_GUIDE.md)):
+  - `--lang-guard auto-ko-only` for pure-Korean chat (auto-disarms on code/EN); `--lang-guard auto-en` for English-only (64K EN draft vocab).
+  - `--max-think-tokens <N>` or `reasoning_budget_tokens` caps long reasoning chains.
 
 </details>
 
@@ -416,4 +494,5 @@ Curated, SHA-256-verified bundles with bundled speculative drafters live on Hugg
 ## License
 
 **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 Companion Hugging Face checkpoints follow each upstream model's license (bundled in every model repository).
