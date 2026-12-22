@@ -3,7 +3,7 @@
 #define CX_BRAND_NAME "CUDAXceed"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.7.0"
+#define VX_VERSION_STR "0.8.0"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -2372,8 +2372,9 @@ int cmd_arch_matrix(const Args& a) {
   static constexpr ArchCol kArchs[] = {
       {7, 0, "sm_70", "Volta (sm_70)"},
       {8, 6, "sm_80_86", "Ampere (sm_80/86)"},
+      {8, 9, "sm_89", "Ada (sm_89)"},
       {12, 0, "sm_120a", "Blackwell (sm_100a/120a/121a)"},
-      {8, 9, "sm_75_89_90a", "Turing/Ada/Hopper"},
+      {9, 0, "sm_75_90a", "Turing/Hopper"},
   };
 #ifdef CX_MODEL_SCOPE_NAME
   const char* scope_name = CX_MODEL_SCOPE_NAME;
@@ -2405,15 +2406,16 @@ int cmd_arch_matrix(const Args& a) {
   }
   std::printf("%s %s — model_scope=%s | active_arch_packs=%s\n\n",
               CX_BRAND_NAME, VX_VERSION_STR, scope_name, vx::arch::active_packs_csv());
-  std::printf("%-28s %-20s %-20s %-22s %-20s\n",
-              "MODEL FAMILY", "Volta (sm_70)", "Ampere (sm_80/86)", "Blackwell (sm_120a+)", "Turing/Ada/Hopper");
+  std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
+              "MODEL FAMILY", "Volta (sm_70)", "Ampere (sm_80/86)", "Ada (sm_89)", "Blackwell (sm_120a+)", "Turing/Hopper");
   for (const auto& f : kFams) {
     const auto s0 = vx::arch::query_model_support(f.fam, 7, 0);
     const auto s1 = vx::arch::query_model_support(f.fam, 8, 6);
-    const auto s2 = vx::arch::query_model_support(f.fam, 12, 0);
-    const auto s3 = vx::arch::query_model_support(f.fam, 8, 9);
-    std::printf("%-28s %-20s %-20s %-22s %-20s\n",
-                f.label, s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug);
+    const auto s2 = vx::arch::query_model_support(f.fam, 8, 9);
+    const auto s3 = vx::arch::query_model_support(f.fam, 12, 0);
+    const auto s4 = vx::arch::query_model_support(f.fam, 9, 0);
+    std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
+                f.label, s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug, s4.tier_slug);
   }
   if (live) {
     vx::probe::Options po;

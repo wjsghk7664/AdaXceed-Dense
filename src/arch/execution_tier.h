@@ -36,10 +36,13 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
   const int cc = cc_major * 10 + cc_minor;
   const bool is_volta_sm = (cc == 70);
   const bool is_ampere_sm = (cc == 80 || cc == 86 || cc == 87);
+  const bool is_ada_sm = (cc == 89);
   const bool is_blackwell_sm = (cc == 100 || cc == 120 || cc == 121);
 
   const bool has_volta = is_volta_sm && is_pack_compiled("volta");
   const bool has_ampere = is_ampere_sm && is_pack_compiled("ampere");
+  const bool has_ada = is_ada_sm && is_pack_compiled("ada");
+  const bool has_ada_ampere = is_ada_sm && is_pack_compiled("ada") && is_pack_compiled("ampere");
   const bool has_blackwell = is_blackwell_sm && is_pack_compiled("blackwell");
 
   switch (family) {
@@ -51,6 +54,10 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
       if (has_ampere) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ampere sm_80/86 native FITQ 1.0 / FITQ-128 IMMA & Batched DFlash-2 specialized"};
+      }
+      if (has_ada) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native Ada-Dual-8 (AdaPair-S8 IMMA + Full-Rate FP8 E4M3 + Adaptive L2)"};
       }
       if (has_blackwell) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
@@ -68,8 +75,12 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ampere sm_80/86 native m16n8k16 / IMMA FITQ-128 specialized"};
       }
+      if (has_ada_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native Ada-Dual-8 (IMMA FITQ/VTQ + Adaptive L2 Persistence)"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA execution (native specialization available on Volta sm_70 & Ampere sm_80/86)"};
+              "Portable CUDA execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Ada sm_89)"};
 
     case ModelFamily::Mistral5:
       if (has_volta) {
@@ -80,16 +91,24 @@ inline SupportStatus query_model_support(ModelFamily family, int cc_major, int c
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ampere sm_80/86 native FITQ 1.0 128x128 IMMA & LL128-F16 specialized"};
       }
+      if (has_ada_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native IMMA FITQ 1.0 + Adaptive L2 Persistence specialized"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Volta sm_70 & Ampere sm_80/86)"};
+              "Portable CUDA fallback execution (native specialization available on Volta sm_70, Ampere sm_80/86 & Ada sm_89)"};
 
     case ModelFamily::Gemma4Moe:
       if (has_ampere) {
         return {ExecutionTier::NativeSpecialized, "native_specialized",
                 "Ampere sm_80/86 native Gemma 4 MoE + DFlash B=16 specialized"};
       }
+      if (has_ada_ampere) {
+        return {ExecutionTier::NativeSpecialized, "native_specialized",
+                "Ada sm_89 native Gemma 4 MoE + DFlash B=16 + Adaptive L2 specialized"};
+      }
       return {ExecutionTier::PortableCompat, "portable_compat",
-              "Portable CUDA fallback execution (native specialization available on Ampere sm_80/86)"};
+              "Portable CUDA fallback execution (native specialization available on Ampere sm_80/86 & Ada sm_89)"};
 
     case ModelFamily::DeepSeekV41:
       if (is_volta_sm) {

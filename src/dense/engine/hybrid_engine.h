@@ -130,6 +130,8 @@ struct SharedHeadView {
   int n_vocab = 0;
   int n_embd = 0;
   bool fitq_sp = false;
+  bool adapair_s8 = false;
+  float scale2 = 1.0f;
 
   // Native FITQ 1.0 (`.fitq`) LM head view (valid when `is_fitq1 == true`):
   bool is_fitq1 = false;
@@ -283,6 +285,18 @@ class HybridDenseEngine {
                                   float row_max, double row_Z,
                                   const GpuSparseSub& sub, double u_rand,
                                   const uint64_t* row_mask = nullptr, int mask_words = 0);
+
+  // True when Target's output-head GPU matches `draft_device`, enabling zero-D2H dense residual sampling (`max(0, p - q)` on GPU).
+  bool supports_gpu_dense_residual(int draft_device) const;
+
+  // Exact GPU-side SpecInfer dense residual categorical sampler (`max(0, p_target(v) - q_draft(v))`; `4 B` D2H!).
+  int32_t sample_gpu_dense_residual_row(int row, const float* d_draft_row,
+                                        float draft_mult, float draft_softcap,
+                                        float draft_row_max, double draft_row_Z,
+                                        float temperature, float min_p,
+                                        float target_row_max, double target_row_Z,
+                                        double u_rand,
+                                        const uint64_t* row_mask = nullptr, int mask_words = 0);
 
   // Commits the accepted chain `accepted_nodes[0 .. K-1]` from the most recent `evaluate_tree()` call into canonical KV slots.
   void commit_tree_path(std::span<const int32_t> accepted_nodes);

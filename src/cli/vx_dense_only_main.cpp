@@ -1,10 +1,10 @@
-// Lightweight canonical `vx` (and `vxd` / `axd` / `bxd` alias) CLI entrypoint for Dense-only builds (`CX_MODEL_SCOPE=dense`).
+// Lightweight canonical `vx` (and `vxd` / `axd` / `adx` / `bxd` alias) CLI entrypoint for Dense-only builds (`CX_MODEL_SCOPE=dense`).
 // Excludes MoE libraries completely while retaining `vx arch-matrix`, `vx version`, and 100% of Xceed-Dense CLI commands.
 #ifndef CX_BRAND_NAME
 #define CX_BRAND_NAME "CUDAXceed-Dense"
 #endif
 #ifndef VX_VERSION_STR
-#define VX_VERSION_STR "0.7.0"
+#define VX_VERSION_STR "0.8.0"
 #endif
 
 #include <cstdio>
@@ -39,8 +39,9 @@ int cmd_arch_matrix_dense(int argc, char** argv) {
   static constexpr ArchCol kArchs[] = {
       {7, 0, "sm_70", "Volta (sm_70)"},
       {8, 6, "sm_80_86", "Ampere (sm_80/86)"},
+      {8, 9, "sm_89", "Ada (sm_89)"},
       {12, 0, "sm_120a", "Blackwell (sm_100a/120a/121a)"},
-      {8, 9, "sm_75_89_90a", "Turing/Ada/Hopper"},
+      {9, 0, "sm_75_90a", "Turing/Hopper"},
   };
   if (!json_out.empty()) {
     vx::JsonWriter j;
@@ -74,14 +75,16 @@ int cmd_arch_matrix_dense(int argc, char** argv) {
   }
   std::printf("%s %s — model_scope=dense | active_arch_packs=%s\n\n",
               CX_BRAND_NAME, VX_VERSION_STR, vx::arch::active_packs_csv());
-  std::printf("%-28s %-20s %-20s %-22s %-20s\n",
-              "MODEL FAMILY", "Volta (sm_70)", "Ampere (sm_80/86)", "Blackwell (sm_120a+)", "Turing/Ada/Hopper");
+  std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
+              "MODEL FAMILY", "Volta (sm_70)", "Ampere (sm_80/86)", "Ada (sm_89)",
+              "Blackwell (sm_120a+)", "Turing/Hopper");
   const auto s0 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 7, 0);
   const auto s1 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 6);
-  const auto s2 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 12, 0);
-  const auto s3 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 9);
-  std::printf("%-28s %-20s %-20s %-22s %-20s\n",
-              "Universal Dense / VLM", s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug);
+  const auto s2 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 8, 9);
+  const auto s3 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 12, 0);
+  const auto s4 = vx::arch::query_model_support(vx::arch::ModelFamily::Dense, 9, 0);
+  std::printf("%-28s %-18s %-18s %-18s %-20s %-18s\n",
+              "Universal Dense / VLM", s0.tier_slug, s1.tier_slug, s2.tier_slug, s3.tier_slug, s4.tier_slug);
   return 0;
 }
 

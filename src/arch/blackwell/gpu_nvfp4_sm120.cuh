@@ -325,14 +325,19 @@ __global__ void __launch_bounds__(128, 6) k_nvfp4_sp_m1_sm120(
         const uint4 x0 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 0);
         const uint4 x1 = __ldg(x_u4_base + static_cast<size_t>(b) * 8 + sb * 2 + 1);
 
-        const __half2 w0 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x & 0xFFu));
-        const __half2 w1 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 8) & 0xFFu));
-        const __half2 w2 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.x >> 16) & 0xFFu));
-        const __half2 w3 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.x >> 24));
-        const __half2 w4 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y & 0xFFu));
-        const __half2 w5 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 8) & 0xFFu));
-        const __half2 w6 = fp4x2_to_half2(static_cast<uint8_t>((q2_cur.y >> 16) & 0xFFu));
-        const __half2 w7 = fp4x2_to_half2(static_cast<uint8_t>(q2_cur.y >> 24));
+        uint32_t w0_u, w1_u, w2_u, w3_u, w4_u, w5_u, w6_u, w7_u;
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.x & 0xFFFFu), w0_u, w1_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.x >> 16), w2_u, w3_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.y & 0xFFFFu), w4_u, w5_u);
+        vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(static_cast<uint16_t>(q2_cur.y >> 16), w6_u, w7_u);
+        const __half2 w0 = *reinterpret_cast<const __half2*>(&w0_u);
+        const __half2 w1 = *reinterpret_cast<const __half2*>(&w1_u);
+        const __half2 w2 = *reinterpret_cast<const __half2*>(&w2_u);
+        const __half2 w3 = *reinterpret_cast<const __half2*>(&w3_u);
+        const __half2 w4 = *reinterpret_cast<const __half2*>(&w4_u);
+        const __half2 w5 = *reinterpret_cast<const __half2*>(&w5_u);
+        const __half2 w6 = *reinterpret_cast<const __half2*>(&w6_u);
+        const __half2 w7 = *reinterpret_cast<const __half2*>(&w7_u);
 
         __half2 h0 = __hmul2(w0, *reinterpret_cast<const __half2*>(&x0.x));
         __half2 h1 = __hmul2(w1, *reinterpret_cast<const __half2*>(&x0.y));
@@ -584,10 +589,13 @@ __global__ void __launch_bounds__(128, (NP == 4) ? 5 : 6) k_nvfp4_sp_tc_sm120(
             const uint32_t q1_lo = __shfl_sync(0xFFFFFFFFu, q1_cur.x, src);
             const uint32_t q1_hi = __shfl_sync(0xFFFFFFFFu, q1_cur.y, src);
 
-            const uint32_t a0 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_lo >> shift_t4) & 0xFFu));
-            const uint32_t a2 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q0_hi >> shift_t4) & 0xFFu));
-            const uint32_t a1 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_lo >> shift_t4) & 0xFFu));
-            const uint32_t a3 = vx::gpu::cvt_e2m1x2_to_f16x2_u32(static_cast<uint8_t>((q1_hi >> shift_t4) & 0xFFu));
+            uint32_t a0, a1, a2, a3;
+            const uint16_t p02 = static_cast<uint16_t>(((q0_lo >> shift_t4) & 0xFFu) |
+                                                       (((q0_hi >> shift_t4) & 0xFFu) << 8));
+            const uint16_t p13 = static_cast<uint16_t>(((q1_lo >> shift_t4) & 0xFFu) |
+                                                       (((q1_hi >> shift_t4) & 0xFFu) << 8));
+            vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(p02, a0, a2);
+            vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(p13, a1, a3);
 
             if constexpr (NP >= 2) {
               uint32_t bf[4];

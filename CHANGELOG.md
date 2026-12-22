@@ -2,7 +2,34 @@
 
 All notable changes to **CUDAXceed** (the canonical all-architecture, all-model upstream hub of the Xceed ecosystem) are documented in this file.
 
-This changelog also tracks its specialized derivative fork profiles (`VoltaXceed`, `AmpereXceed`, `BlackwellXceed`, and `*-Dense`).
+This changelog also tracks its specialized derivative fork profiles (`VoltaXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and `*-Dense`).
+
+---
+
+## [0.8.0] - 2026-12-23 — AdaXceed (`sm_89` `Ada-Dual-8`), `head_dim=512` FlashPrefill & GPU Dense SpecInfer
+
+### Ada Lovelace (`sm_89`) Native Pack (`Ada-Dual-8` — Zero Card-Name Hardcoding)
+
+- **Telemetry-Driven Adaptive Policy & Fork Profiles** (`src/arch/ada/{ada_policy.h,ada_l2_policy.cuh,arch_pack.cmake,arch_registry_hook.cpp}`, `fork/profiles/adaxceed*.cmake`, `tests/ada_policy_fixture.cpp`):
+  - Added full `ada` architecture pack (`-DCX_FORK_PROFILE=adaxceed` & `-DCX_FORK_PROFILE=adaxceed-dense` emitting `vx` + `adx`), promoted `sm_89` in `src/arch/execution_tier.h`, `src/arch/rank_route.h`, and `vx arch-matrix`, and added Ada consumer/workstation presets to `src/dense/plan/dense_planner.cpp`.
+  - All Ada dispatch policies derive strictly from live per-device CUDA telemetry (`sm_count`, `l2_bytes`, `max_persisting_l2_bytes`, `optin_smem_bytes`, WDDM/TCC mode, and a live 30 us 4-warp `FP8 f32/f16` MMA cycle-ratio probe distinguishing GeForce `F16Block128` `2x` full-rate from datacenter `F32Direct`).
+- **`AdaPair-S8` Direct-IMMA & Coalesced `VTQ -> E4M3/128` FP8 Prefill** (`src/arch/ada/adapair_s8_imma_sm89.cuh`):
+  - Zero-SMEM, zero-shuffle, zero-`xsum` symmetric `s8` direct-IMMA across all 6 `VTQ 1.0` tiers (`64..69`), `M=1` 2-super-tile/warp (`64 rows/CTA`) + adaptive Split-K (`Muse-30B` Pure AR `50.15 -> 61.91 tok/s`, `+23.4%`).
+  - Bank-conflict-free SMEM-staged coalesced `VTQ -> E4M3/128` constant-scale fusion with telemetry-driven crossover `plan_vtq_fp8_min_m` (`Muse-30B` 4K/16K/32K `3,722.5 / 3,957.2 / 3,834.7 tok/s`, `+35.8%..+39.4%` vs OFF, while keeping `C=1..16` Pure Decode at `710.5 / 969.4 / 1,150.7 / 1,463.9 tok/s`, `16/16` parity).
+- **Full-Rate `FP8 E4M3/128` QMMA & Hardware `NVFP4` Dequant** (`src/arch/ada/{ada_fp8_gemm_sm89.cuh,ada_nvfp4_e4m3_sm89.cuh}`, `src/gpu/arch_policy.cuh`, `src/dense/kern/arch_policy.cuh`, `src/arch/blackwell/gpu_nvfp4_sm120.cuh`):
+  - 3-stage `cp.async` `128x128x64` FP8 GEMM (`F16Block128` / `F32Direct`), L2-resident `NVFP4`/`MXFP8` strip bridge, adaptive `128 MiB` prefill scratch, and 1-cycle `PRMT + cvt.rn.f16x2.e4m3x2` bit-exact `E2M1` dequantization.
+  - Wired `AdaL2PersistGuard` into `src/prefill/tpep_pf_ops.cu` MoE prefill and `src/dense/` linear paths.
+
+### Cross-Architecture Dense Acceleration & Hardening
+
+- **`head_dim == 512` Tensor Core FlashAttention-2 Prefill** (`src/dense/kern/gpu_dense_ops.cuh`):
+  - Added `k_flash_prefill_m16n8k16_d512_sm80` (`80.5 KiB` dynamic SMEM, `2x4` Q-half/D-quad warp tiling, `binaryVersion >= 80` guard, lock-free atomic capability cache), cutting Gemma-4 Global attention from `258.9 ms -> 26.58 ms` (`9.74x`) and driving RTX 4090 `Gemma-4-12B` `4K/16K/32K` prefill to **`6,518.6 / 6,374.0 / 5,566.1 tok/s`** (`1.77x / 2.79x / 3.80x` vs v1 Legacy).
+- **Zero-D2H GPU Dense SpecInfer Sampler & Masked Greedy Argmax** (`src/dense/kern/gpu_dense_ops.cuh`, `src/dense/spec/{dflash_drafter.{h,cu},speculative.cpp}`, `src/dense/engine/{engine_backend.h,hybrid_engine.{h,cu},fitq1_engine_backend.cu}`):
+  - Eliminated per-round `33.6 MB` D2H logits copy + CPU softmax on `DFlash v1` `T=0.7` (`Gemma-4 T=0.7` **`2.82x..4.59x`** speedup: Code `656.1`, Free JSON `509.2`, Grammar JSON `488.8 tok/s`) and added zero-D2H masked greedy argmax (`Grammar-Guided T=0.0` `400.5 -> 535.2 tok/s`, `+33.6%`).
+- **Upstream Bug Fixes**:
+  - Fixed 128-SM `will_fuse_inv_rot` mismatch in `src/dense/kern/gpu_fitq1.cu`, 8-NUMA EPYC `stripe_nodes_` clamp in `src/dense/kern/cpu_fitq_avx2.cpp`, and `scale2` propagation across Dense `GgufEngineBackend` & `DFlashDrafter`.
+- **Verification**:
+  - Windows MSVC `/WX` host build + **20/20 CTest PASS** (incl. `vx-ada-policy-fixture`, `vx-no-global-cuda-static`), `axd-kcheck` **`0 failure(s)`** on RTX 4060 Ti 16GB & RTX 4090 24GB (incl. `AdaPair-S8` 6 tiers, `NVFP4->E4M3`, `VTQ->E4M3`, `SpecInfer Sampler`, `Masked Greedy Argmax`, `FlashPrefill D=512`), and full standardized `sparkDash` + `sparkDash-KO` physical benchmarks archived in `profiles/ada/README.md`.
 
 ---
 

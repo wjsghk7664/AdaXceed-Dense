@@ -51,6 +51,7 @@ struct RankRoute {
   const char* mma_route = "portable/dp4a";
   bool prefer_imma = false;
   bool supports_bf16_wire = false;
+  bool supports_fp8_e4m3 = false;
   bool supports_nvfp4 = false;
   bool supports_vtq_hmma = false;
   int cp_async_stages = 0;
@@ -94,6 +95,7 @@ inline RankRoute resolve_rank_route(ModelFamily family,
   r.vram_bw_gbs = vram_bw_gbs;
   r.family = family;
   r.supports_bf16_wire = (cc >= 80);
+  r.supports_fp8_e4m3 = (cc >= 89);
   r.forced_portable = force_portable;
 
   if (cc >= 100) {
@@ -124,12 +126,16 @@ inline RankRoute resolve_rank_route(ModelFamily family,
 
   const bool is_volta = (cc == 70);
   const bool is_ampere = (cc == 80 || cc == 86 || cc == 87);
+  const bool is_ada = (cc == 89);
   const bool is_blackwell = (cc == 100 || cc == 120 || cc == 121);
 
   if (is_blackwell && is_pack_compiled("blackwell") && st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "blackwell";
     r.supports_nvfp4 = true;
     r.mma_route = "5th-gen NVFP4/MXFP8 (mxf4nvf4) + 3-stage";
+  } else if (is_ada && is_pack_compiled("ada") && st.tier == ExecutionTier::NativeSpecialized) {
+    r.active_pack = "ada";
+    r.mma_route = "Ada-Dual-8 (AdaPair-S8 IMMA + Full-Rate FP8 E4M3 + Adaptive L2)";
   } else if (is_ampere && is_pack_compiled("ampere") && st.tier == ExecutionTier::NativeSpecialized) {
     r.active_pack = "ampere";
     r.mma_route = (cc == 80 || cc == 87)

@@ -2603,6 +2603,32 @@ class Fitq1EngineBackend final : public EngineBackend {
     return out_tok;
   }
 
+  bool supports_gpu_dense_residual(int draft_device) const override {
+    return stage_.is_last && (cfg_.device == draft_device);
+  }
+
+  int32_t sample_gpu_dense_residual_row(int row, const float* d_draft_row,
+                                        float draft_mult, float draft_softcap,
+                                        float draft_row_max, double draft_row_Z,
+                                        float temperature, float min_p,
+                                        float target_row_max, double target_row_Z,
+                                        double u_rand,
+                                        const uint64_t* row_mask, int mask_words) override {
+    AXD_F1_CK(cudaSetDevice(cfg_.device));
+    if (row < 0 || row >= logit_row_cap_) {
+      vx::fail("Fitq1EngineBackend::sample_gpu_dense_residual_row: invalid row={} (cap={})", row, logit_row_cap_);
+    }
+    const float eff_mult = last_logits_scaled_ ? 1.0f : spec_.output_multiplier;
+    const float eff_cap = last_logits_scaled_ ? 0.0f : spec_.final_logit_softcap;
+    int32_t out_tok = 0;
+    AXD_F1_CK(kern::gpu::gpu_sample_dense_residual_row(
+        compute_stream_, gpu_sampler_, d_logits_, row, spec_.n_vocab,
+        eff_mult, eff_cap, d_draft_row, draft_mult, draft_softcap,
+        temperature, min_p, target_row_max, target_row_Z, draft_row_max, draft_row_Z,
+        u_rand, out_tok, row_mask, mask_words));
+    return out_tok;
+  }
+
   void commit_tree_path(std::span<const int32_t> accepted_nodes) override {
     if (accepted_nodes.empty()) return;
     AXD_F1_CK(cudaSetDevice(cfg_.device));

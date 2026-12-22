@@ -465,6 +465,15 @@ void build_dedup_sparse_sub(const int32_t* sparse_ids_row, const float* sparse_p
   }
 }
 
+struct GpuDenseDraftView {
+  const float* d_logits = nullptr;
+  float mult = 1.0f;
+  float softcap = 0.0f;
+  const float* tok_prob = nullptr;
+  const float* row_max = nullptr;
+  const double* row_Z = nullptr;
+};
+
 void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
                                       const engine::TreeWindow& tree,
                                       int V,
@@ -484,7 +493,8 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
                                       std::vector<float>& single_row_logits,
                                       std::vector<float>& p_fallback,
                                       std::vector<int32_t>& accepted_nodes,
-                                      int32_t& bonus_tok) {
+                                      int32_t& bonus_tok,
+                                      const GpuDenseDraftView* dense_draft = nullptr) {
   accepted_nodes.clear();
   accepted_nodes.push_back(0);
   bonus_tok = -1;
@@ -540,6 +550,7 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
     }
 
     int accepted_child = -1;
+    int rejected_dense_step = -1;
     bool resid_valid = true;
     double Z_cur = 1.0;
     engine::GpuSparseSub sub{};
@@ -549,7 +560,9 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
       const int32_t cand = tree.tokens[static_cast<size_t>(stoch_child)];
       const float pt = stats.edge_prob[stoch_child - 1];
       float qd = 1.0f;
-      if (sparse_ids && sparse_probs && sel_top_k > 0) {
+      if (dense_draft && dense_draft->tok_prob) {
+        qd = dense_draft->tok_prob[step];
+      } else if (sparse_ids && sparse_probs && sel_top_k > 0) {
         qd = 0.0f;
         const size_t sb = static_cast<size_t>(step) * sel_top_k;
         for (int j = 0; j < sel_top_k; ++j) {
@@ -560,7 +573,9 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
       if (qd <= 0.0f ? (pt > 0.0f) : (u01(rng) * static_cast<double>(qd) < static_cast<double>(pt))) {
         accepted_child = stoch_child;
       } else {
-        if (sparse_ids && sparse_probs && sel_top_k > 0) {
+        if (dense_draft && dense_draft->d_logits) {
+          rejected_dense_step = step;
+        } else if (sparse_ids && sparse_probs && sel_top_k > 0) {
           const size_t sb = static_cast<size_t>(step) * sel_top_k;
           build_dedup_sparse_sub(sparse_ids + sb, sparse_probs + sb, sel_top_k, V, sub);
           if (!det_children.empty() && sub.count > 0) {
@@ -642,11 +657,25 @@ void verify_specinfer_tree_sample_gpu(engine::HybridDenseEngine& target,
     }
     if (!resid_valid) sub.count = 0;
     const double u_draw = u01(rng);
-    bonus_tok = target.sample_gpu_residual_row(cur_node, temperature, min_p,
-                                               stats.row_max[cur_node], stats.row_Z[cur_node],
-                                               sub, u_draw,
-                                               use_mask ? mask_ptrs[static_cast<size_t>(cur_node)] : nullptr,
-                                               mask_words);
+    if (rejected_dense_step >= 0 && det_children.empty() && dense_draft && dense_draft->d_logits &&
+        dense_draft->row_Z[rejected_dense_step] > 1e-30) {
+      bonus_tok = target.sample_gpu_dense_residual_row(
+          cur_node,
+          dense_draft->d_logits + static_cast<size_t>(rejected_dense_step) * static_cast<size_t>(V),
+          dense_draft->mult, dense_draft->softcap,
+          dense_draft->row_max[rejected_dense_step], dense_draft->row_Z[rejected_dense_step],
+          temperature, min_p,
+          stats.row_max[cur_node], stats.row_Z[cur_node],
+          u_draw,
+          use_mask ? mask_ptrs[static_cast<size_t>(cur_node)] : nullptr,
+          mask_words);
+    } else {
+      bonus_tok = target.sample_gpu_residual_row(cur_node, temperature, min_p,
+                                                 stats.row_max[cur_node], stats.row_Z[cur_node],
+                                                 sub, u_draw,
+                                                 use_mask ? mask_ptrs[static_cast<size_t>(cur_node)] : nullptr,
+                                                 mask_words);
+    }
     return;
   }
 }
@@ -1107,10 +1136,22 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   const bool use_dense_q = ((dflash_drafter != nullptr && !dflash2_sparse) || companion_drafter != nullptr);
   const bool drafter_need_logits = (!greedy) || has_grammar;
   const bool use_gpu_grammar_greedy = greedy && has_grammar && !use_logit_mods && (V <= 524288);
+  const bool use_gpu_dense_dflash_grammar_greedy =
+      use_gpu_grammar_greedy && (dflash_drafter != nullptr) && (!dflash2_sparse) &&
+      (companion_drafter == nullptr) && (dflash_drafter->device_logits() != nullptr) &&
+      (dflash_drafter->block_size() <= engine::kMaxSpecWindow);
+  const bool use_gpu_dense_dflash =
+      (!greedy) && (!use_logit_mods) &&
+      (cfg.top_p >= 1.0f || cfg.top_p <= 0.0f) &&
+      (cfg.top_k <= 0 || cfg.top_k >= V) &&
+      (dflash_drafter != nullptr) && (!dflash2_sparse) && (companion_drafter == nullptr) &&
+      (dflash_drafter->device_logits() != nullptr) &&
+      (dflash_drafter->block_size() <= engine::kMaxSpecWindow) &&
+      target.supports_gpu_dense_residual(dflash_drafter->device_ordinal());
   const bool use_gpu_spec_sample = (!greedy) && (!use_logit_mods) &&
                                    (cfg.top_p >= 1.0f || cfg.top_p <= 0.0f) &&
                                    (cfg.top_k <= 0 || cfg.top_k >= V) &&
-                                   (!use_dense_q);
+                                   ((!use_dense_q) || use_gpu_dense_dflash);
   const bool need_host_logits = ((!greedy && !use_gpu_spec_sample) ||
                                  (has_grammar && !use_gpu_grammar_greedy && !use_gpu_spec_sample) ||
                                  use_logit_mods);
@@ -1312,7 +1353,13 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
   std::vector<float> draft_chain_probs;
   std::vector<float> dl_buf((companion_drafter && drafter_need_logits) ? static_cast<size_t>(V) : 0);
   std::vector<int32_t> df_toks(dflash_drafter ? static_cast<size_t>(max_df_block) : 0);
-  std::vector<float> df_logits((dflash_drafter && drafter_need_logits && !dflash2_sparse) ? static_cast<size_t>(max_df_block) * V : 0);
+  std::vector<float> df_logits((dflash_drafter && drafter_need_logits && !dflash2_sparse &&
+                                !use_gpu_dense_dflash && !use_gpu_dense_dflash_grammar_greedy)
+                                   ? static_cast<size_t>(max_df_block) * V : 0);
+  std::vector<float> df_gpu_prob(use_gpu_dense_dflash ? static_cast<size_t>(max_df_block) : 0);
+  std::vector<float> df_gpu_rmax(use_gpu_dense_dflash ? static_cast<size_t>(max_df_block) : 0);
+  std::vector<double> df_gpu_rZ(use_gpu_dense_dflash ? static_cast<size_t>(max_df_block) : 0);
+  std::vector<double> df_gpu_u(use_gpu_dense_dflash ? static_cast<size_t>(max_df_block) : 0);
   std::vector<int32_t> df_sparse_ids((dflash2_sparse && (!greedy || has_grammar || spec_trace)) ? static_cast<size_t>(max_df_block * sel_top_k) : 0);
   std::vector<float> df_sparse_probs((dflash2_sparse && !greedy) ? static_cast<size_t>(max_df_block * sel_top_k) : 0);
   DFlashProposal df_prop;
@@ -1906,8 +1953,10 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         const int verify_sz = std::min(win_budget, dflash_drafter->block_size());
         const int K = verify_sz - 1;
         target.prefetch_layer0_dma();
+        const bool df_want_host_logits =
+            drafter_need_logits && !use_gpu_dense_dflash && !use_gpu_dense_dflash_grammar_greedy;
         dflash_drafter->propose_block(cur_tok, verify_sz, df_toks.data(),
-                                      drafter_need_logits ? df_logits.data() : nullptr,
+                                      df_want_host_logits ? df_logits.data() : nullptr,
                                       0.0f, 0ULL, nullptr, nullptr, nullptr);
         dflash_ran_this_round = true;
         dflash_ingest_pending = false;
@@ -1915,38 +1964,111 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
         tree.tokens.push_back(cur_tok);
         tree.parent.push_back(-1);
         if (has_grammar) node_states.push_back(g_state);
-        draft_chain_probs.assign(greedy ? 0 : static_cast<size_t>(K) * V, 0.0f);
 
-        JsonGrammarState d_gstate = g_state;
-        for (int step = 0; step < K; ++step) {
-          int32_t d_out = df_toks[static_cast<size_t>(step)];
-          float* step_logits = drafter_need_logits ? (df_logits.data() + static_cast<size_t>(step) * V) : nullptr;
-          if (has_grammar) {
-            const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, step_logits, V);
-            if (greedy) d_out = dg_top;
-          }
-          if (!greedy) {
-            softmax_temp(step_logits, V, cfg.temperature, p_buf);
-            std::copy(p_buf.begin(), p_buf.end(), draft_chain_probs.begin() + static_cast<size_t>(step) * V);
-            d_out = sample_categorical(p_buf, rng);
-          }
-          if (is_stop_tok(d_out)) {
-            if (!greedy) {
+        if (use_gpu_dense_dflash) {
+          std::uniform_real_distribution<double> u01_df(0.0, 1.0);
+          if (!has_grammar) {
+            for (int step = 0; step < K; ++step) df_gpu_u[static_cast<size_t>(step)] = u01_df(rng);
+            dflash_drafter->sample_draft_rows_gpu(
+                0, K, cfg.temperature, df_gpu_u.data(),
+                df_toks.data(), df_gpu_prob.data(), df_gpu_rmax.data(), df_gpu_rZ.data());
+            for (int step = 0; step < K; ++step) {
+              const int32_t d_out = df_toks[static_cast<size_t>(step)];
               const int nid = static_cast<int>(tree.tokens.size());
               tree.parent.push_back(nid - 1);
               tree.tokens.push_back(d_out);
               node_stoch_step[static_cast<size_t>(nid)] = step;
-              if (has_grammar) node_states.push_back(d_gstate);
+              if (is_stop_tok(d_out)) break;
             }
-            break;
+          } else {
+            JsonGrammarState d_gstate = g_state;
+            for (int step = 0; step < K; ++step) {
+              const auto& bits = cfg.grammar->allowed_bitset(d_gstate);
+              const uint64_t* mptr = bits.data();
+              const int mwords = static_cast<int>(bits.size());
+              const double u_step = u01_df(rng);
+              int32_t d_out = 0;
+              dflash_drafter->sample_draft_rows_gpu(
+                  step, 1, cfg.temperature, &u_step,
+                  &d_out, &df_gpu_prob[static_cast<size_t>(step)],
+                  &df_gpu_rmax[static_cast<size_t>(step)], &df_gpu_rZ[static_cast<size_t>(step)],
+                  &mptr, mwords);
+              if (df_gpu_rZ[static_cast<size_t>(step)] <= 1e-30) break;
+              const int nid = static_cast<int>(tree.tokens.size());
+              tree.parent.push_back(nid - 1);
+              tree.tokens.push_back(d_out);
+              node_stoch_step[static_cast<size_t>(nid)] = step;
+              if (is_stop_tok(d_out)) {
+                node_states.push_back(d_gstate);
+                break;
+              }
+              d_gstate = cfg.grammar->advance(d_gstate, d_out);
+              node_states.push_back(d_gstate);
+            }
           }
-          const int nid = static_cast<int>(tree.tokens.size());
-          tree.parent.push_back(nid - 1);
-          tree.tokens.push_back(d_out);
-          if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
-          if (has_grammar) {
+        } else if (use_gpu_dense_dflash_grammar_greedy) {
+          JsonGrammarState d_gstate = g_state;
+          for (int step = 0; step < K; ++step) {
+            int32_t d_out = df_toks[static_cast<size_t>(step)];
+            const bool unc_ok = is_stop_tok(d_out)
+                                    ? cfg.grammar->can_end(d_gstate)
+                                    : cfg.grammar->is_token_allowed(d_gstate, d_out);
+            if (!unc_ok) {
+              const auto& bits = cfg.grammar->allowed_bitset(d_gstate);
+              const uint64_t* mptr = bits.data();
+              const int mwords = static_cast<int>(bits.size());
+              const double u0 = 0.0;
+              float rmax = -1e38f;
+              double rZ = 0.0;
+              dflash_drafter->sample_draft_rows_gpu(
+                  step, 1, /*temperature=*/0.0f, &u0,
+                  &d_out, nullptr, &rmax, &rZ, &mptr, mwords);
+              if (rZ <= 0.5) {
+                const auto& ends = cfg.grammar->end_tokens();
+                d_out = (!ends.empty() && ends[0] >= 0 && ends[0] < V) ? ends[0] : 0;
+              }
+            }
+            if (is_stop_tok(d_out)) break;
+            const int nid = static_cast<int>(tree.tokens.size());
+            tree.parent.push_back(nid - 1);
+            tree.tokens.push_back(d_out);
             d_gstate = cfg.grammar->advance(d_gstate, d_out);
             node_states.push_back(d_gstate);
+          }
+        } else {
+          draft_chain_probs.assign(greedy ? 0 : static_cast<size_t>(K) * V, 0.0f);
+
+          JsonGrammarState d_gstate = g_state;
+          for (int step = 0; step < K; ++step) {
+            int32_t d_out = df_toks[static_cast<size_t>(step)];
+            float* step_logits = drafter_need_logits ? (df_logits.data() + static_cast<size_t>(step) * V) : nullptr;
+            if (has_grammar) {
+              const int32_t dg_top = cfg.grammar->mask_logits(d_gstate, step_logits, V);
+              if (greedy) d_out = dg_top;
+            }
+            if (!greedy) {
+              softmax_temp(step_logits, V, cfg.temperature, p_buf);
+              std::copy(p_buf.begin(), p_buf.end(), draft_chain_probs.begin() + static_cast<size_t>(step) * V);
+              d_out = sample_categorical(p_buf, rng);
+            }
+            if (is_stop_tok(d_out)) {
+              if (!greedy) {
+                const int nid = static_cast<int>(tree.tokens.size());
+                tree.parent.push_back(nid - 1);
+                tree.tokens.push_back(d_out);
+                node_stoch_step[static_cast<size_t>(nid)] = step;
+                if (has_grammar) node_states.push_back(d_gstate);
+              }
+              break;
+            }
+            const int nid = static_cast<int>(tree.tokens.size());
+            tree.parent.push_back(nid - 1);
+            tree.tokens.push_back(d_out);
+            if (!greedy) node_stoch_step[static_cast<size_t>(nid)] = step;
+            if (has_grammar) {
+              d_gstate = cfg.grammar->advance(d_gstate, d_out);
+              node_states.push_back(d_gstate);
+            }
           }
         }
       } else if (companion_drafter) {
@@ -2266,6 +2388,15 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
     } else {
       const int max_accept_draft = std::max(0, max_new_tokens - static_cast<int>(res.tokens.size()) - 1);
       if (use_gpu_spec_sample) {
+        GpuDenseDraftView dense_view{};
+        if (use_gpu_dense_dflash) {
+          dense_view.d_logits = dflash_drafter->device_logits();
+          dense_view.mult = dflash_drafter->spec().output_multiplier;
+          dense_view.softcap = dflash_drafter->spec().final_logit_softcap;
+          dense_view.tok_prob = df_gpu_prob.data();
+          dense_view.row_max = df_gpu_rmax.data();
+          dense_view.row_Z = df_gpu_rZ.data();
+        }
         verify_specinfer_tree_sample_gpu(
             target,
             tree,
@@ -2286,7 +2417,8 @@ SpecResult generate_speculative(engine::HybridDenseEngine& target,
             single_row_logits,
             p_buf,
             accepted_nodes,
-            bonus_tok);
+            bonus_tok,
+            use_gpu_dense_dflash ? &dense_view : nullptr);
       } else {
         verify_specinfer_tree_sample(
             tree,

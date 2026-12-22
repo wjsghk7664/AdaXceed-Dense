@@ -1,6 +1,6 @@
 # CUDAXceed Hardware Profiles (`sm_61`..`sm_121a`)
 
-Store per-machine or per-topology tuning presets for portable CUDA builds or architecture forks (`VoltaXceed`, `AmpereXceed`, `BlackwellXceed`) in this directory.
+Store per-machine or per-topology tuning presets for portable CUDA builds or architecture forks (`VoltaXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`) in this directory.
 
 Presets are generated from `vx probe` and verified via `scripts/cx_verify.sh`.
 

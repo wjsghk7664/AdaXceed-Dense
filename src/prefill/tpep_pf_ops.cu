@@ -16,6 +16,9 @@
 #include "arch/ampere/pf_fitq_imma_ampere.cuh"
 #include "arch/ampere/pf_imma_sm86.h"
 #endif
+#if defined(CX_ARCH_PACK_ADA)
+#include "arch/ada/ada_l2_policy.cuh"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -5988,11 +5991,33 @@ bool pf_ampere_fitq_cublas_moe_run(int dev, uint32_t t_gu, uint32_t t_down,
       vx::arch::ampere_pf_imma::pf_fitq_imma_build_inv_pos_from_chunks_kernel<<<static_cast<unsigned>(std::max(1, SI.num_sms)), 256, 0, s>>>(
           SI.act_chunks, SI.act_meta, order, cells, SI.act_inv_pos);
       const unsigned grid_gu = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
-      vx::arch::ampere_pf_imma::launch_gu_fused(
-          sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+      {
+#if defined(CX_ARCH_PACK_ADA)
+        const int dev_cc = pf_tpep_dev_cc(dev);
+        const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
+        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+        const size_t xq_bytes = static_cast<size_t>(n_f) * static_cast<size_t>(H >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+        vx::arch::ada::AdaL2PersistGuard l2_xq(
+            s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+            (dev_cc >= 89) ? static_cast<void*>(SI.act_xq) : nullptr, xq_bytes);
+#endif
+        vx::arch::ampere_pf_imma::launch_gu_fused(
+            sm86_opt, t_gu, grid_gu, s, SI.act_chunks, SI.act_meta, SI.act_xq, order, k_keep, slab_gu, gu_row, H, ff, SI.act_hq);
+      }
       const unsigned grid_dn = static_cast<unsigned>(std::max(1, SI.num_sms * 2));
-      vx::arch::ampere_pf_imma::launch_down(
-          sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+      {
+#if defined(CX_ARCH_PACK_ADA)
+        const int dev_cc = pf_tpep_dev_cc(dev);
+        const auto ada_tel = (dev_cc >= 89) ? vx::arch::ada::query_ada_telemetry(dev, s) : vx::arch::ada::AdaDeviceTelemetry{};
+        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+        const size_t hq_bytes = static_cast<size_t>(npos) * static_cast<size_t>(ff >> 7) * sizeof(vx::arch::ampere_pf_imma::PfFitqAct128);
+        vx::arch::ada::AdaL2PersistGuard l2_hq(
+            s, ada_tel, ada_env, vx::arch::ada::AdaWorkloadKind::Prefill,
+            (dev_cc >= 89) ? static_cast<void*>(SI.act_hq) : nullptr, hq_bytes);
+#endif
+        vx::arch::ampere_pf_imma::launch_down(
+            sm86_opt, t_down, grid_dn, s, SI.act_chunks, SI.act_meta, SI.act_hq, 2 * slab_gu, down_row, H, ff, SI.act_y_f16);
+      }
       g_fitq_moe_used_imma[dev].store(true, std::memory_order_release);
       VX_CK(cudaGetLastError());
       return true;

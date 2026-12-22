@@ -6974,16 +6974,16 @@ void launch_m5_fitq1_packed_linear(uint8_t code, const uint32_t* streams, const 
                                    float* y_out, float* y_tmp, cudaStream_t s) {
   if (R <= 0 || M <= 0 || K <= 0) return;
   const bool need_rot_out = (rot_out > 1);
-  const int sms = fitq1_device_sm_count();
   const bool use_imma = !exact_mode && !det_mode && (R >= 2) && ((K & 31) == 0);
   const bool align16_x = (reinterpret_cast<uintptr_t>(x_i8) & 15u) == 0u;
   const bool align16_w = (reinterpret_cast<uintptr_t>(streams) & 15u) == 0u;
   const bool align16_y = (reinterpret_cast<uintptr_t>(y_out) & 15u) == 0u && ((ld_y & 3) == 0);
-  const bool can_fuse_128 = use_imma && ((M & 127) == 0) && (rot_out == 1 || rot_out == 128) && align16_x && align16_y;
+  const bool can_fuse_128 = use_imma && ((M & 127) == 0) && (rot_out == 1 || rot_out == 128) &&
+                            align16_x && align16_w && align16_y;
   const bool use_dp4a_128 = !exact_mode && !det_mode && !use_imma && ((M & 127) == 0) &&
                             (rot_out == 1 || rot_out == 128) && ((K & 63) == 0) &&
                             align16_x && align16_w && align16_y && ((M >> 7) >= 2);
-  const bool will_fuse_inv_rot = (can_fuse_128 && ((R >= 33) || ((M >> 7) >= (sms + 1) / 2))) || use_dp4a_128;
+  const bool will_fuse_inv_rot = (can_fuse_128 && ((R >= 33) || ((M >> 7) >= 16))) || use_dp4a_128;
 
   if (need_rot_out && add_to_y && !will_fuse_inv_rot) {
     // Non-fused path with add_to_y + rot_out > 1: stage raw y~ in y_tmp, then inv_rot_out adds into y_out.

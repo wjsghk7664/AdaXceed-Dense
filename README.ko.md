@@ -33,12 +33,12 @@
 - **단일 표준 바이너리 스위트 (`vx`)**:
   - `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` 하나로 **MoE/하이브리드**(`qwen4exp`, `mistral5`, `gemma4`, `ds41`)를 점검·플래닝·채팅·서빙·벤치마크합니다.
   - **범용 Dense/VLM**(`Muse-Glimmer`, `Gemma 2/3/4 Dense`, `Llama 3/3.3`, `Qwen 2.5/3`, `Phi-3/4`, `EXAONE`, `Mistral`, `Command-R`)도 자동 라우팅합니다.
-  - 경량 `*-Dense` 포크 프로필은 모든 MoE 번역 단위를 제외하고 `vx`와 함께 `vxd` / `axd` / `bxd` 호환 별칭을 생성합니다.
+  - 경량 `*-Dense` 포크 프로필은 모든 MoE 번역 단위를 제외하고 `vx`와 함께 `vxd` / `axd` / `adx` / `bxd` 호환 별칭을 생성합니다.
 - **전 모델 상시 실행 2-Tier 보장**:
-  - 세대별 최적화 팩(`volta`, `ampere`, `blackwell`)이 단일 팻 바이너리에 링크되어 런타임 SM에 따라 자동 디스패치됩니다.
+  - 세대별 최적화 팩(`volta`, `ampere`, `ada`, `blackwell`)이 단일 팻 바이너리에 링크되어 런타임 SM에 따라 자동 디스패치됩니다.
   - 범용 `portable` CUDA 팩으로 미특화 모델도 즉시 실행(`✅ Portable Compat`)되며, 포크 특화 커널 완성 시 업스트림에 합류(`⭐ Native Specialized`)합니다.
 - **외부 추론 프레임워크 의존성 제로**:
-  - 세대별 Tensor Core PTX/SASS(`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, 5세대 `mxf4nvf4` `NVFP4`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩을 내장했습니다.
+  - 세대별 Tensor Core PTX/SASS(`HMMA.884`, `m16n8k16`/`m16n8k32` `IMMA`, Ada 풀레이트 `FP8 E4M3/128` QMMA, 5세대 `mxf4nvf4` `NVFP4`)와 3-Tier `VRAM ↔ RAM ↔ NVMe SSD` 오프로딩을 내장했습니다.
   - 무손실 투기적 디코딩(`DFlash`/`DFlash-2`/`DMTP`/`Native MTP`/`DSpark`/`Suffix 2.0`)과 상용 OpenAI / Anthropic / Ollama HTTP 서버를 제공합니다.
 
 > [!NOTE]
@@ -62,12 +62,12 @@ cmake --build build-cuda -j
 cmake -S . -B build-native -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_NATIVE_ARCH=ON -DVX_WERROR=ON
 cmake --build build-native -j
 
-# 특화 포크 프로필 또는 경량 Dense 전용 프로필 빌드 (vx + axd/bxd/vxd 별칭 생성)
+# 특화 포크 프로필 또는 경량 Dense 전용 프로필 빌드 (vx + vxd/axd/adx/bxd 별칭 생성)
 cmake -S . -B build-dense -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DCX_FORK_PROFILE=amperexceed-dense -DVX_WERROR=ON
+  -DCX_FORK_PROFILE=adaxceed-dense -DVX_WERROR=ON
 cmake --build build-dense -j
 
-# GPU 없는 호스트 단위 테스트 빌드 (19/19 CTest)
+# GPU 없는 호스트 단위 테스트 빌드 (20/20 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host -j && ctest --test-dir build-host --output-on-failure
 ```
@@ -88,7 +88,7 @@ cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release `
   -DVX_CUDA_ARCH="75-real;86-real;120a-real" -DVX_WERROR=ON
 cmake --build build-cuda --parallel 8
 
-# 호스트 단위 테스트 (19/19 CTest)
+# 호스트 단위 테스트 (20/20 CTest)
 cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_CUDA=OFF -DVX_WERROR=ON
 cmake --build build-host --parallel 8
 ctest --test-dir build-host --output-on-failure
@@ -195,16 +195,16 @@ $env:VX_DFLASH2_MODEL = ".\models\qwen4-dflash2-b16"
 
 로컬 바이너리에 컴파일된 실시간 지원 매트릭스는 **`vx arch-matrix`** (또는 `vx arch-matrix --json -`)로 언제든 확인할 수 있습니다.
 
-| 모델 패밀리 (대표 모델) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Ada · Hopper (`sm_75/89/90a`) |
-| :--- | :--- | :--- | :--- | :--- |
-| **범용 Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **네이티브 특화**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way 하이브리드, 배치 `DFlash-2` | ⭐ **네이티브 특화**<br>5세대 `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **포터블 호환**<br>범용 GGUF & 역양자화 TC/SIMT |
-| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **네이티브 특화**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` MoE 순차 확대 예정* | ✅ **포터블 호환**<br>범용 TC / `__dp4a` 폴백 |
-| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP(N)+EP(N+K)` | ⭐ **네이티브 특화**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트 링 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
-| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **포터블 호환**<br>🔜 *`VoltaXceed` `VTQ` 순차 확대 예정* | ⭐ **네이티브 특화**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
-| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **네이티브 특화**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티-GPU | ✅ **포터블 호환**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 확대 예정* | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` 네이티브 `MXFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 CUDA 폴백 |
+| 모델 패밀리 (대표 모델) | Volta (`sm_70`: V100 / Titan V) | Ampere (`sm_80/86`: A100 / CMP 170HX / RTX 30) | Ada (`sm_89`: RTX 4060–4090 / L40S / RTX 6000 Ada) | Blackwell (`sm_100a/120a/121a`: RTX 50 / PRO 6000 / DGX Spark) | Turing · Hopper (`sm_75/90a`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **범용 Dense & VLM**<br>*(Muse-Glimmer-30B, Gemma 2/3/4 12B·31B, Llama 3/3.3 70B, Qwen 2.5/3 32B, Phi-3/4, EXAONE)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, `TP=2`, 50L Vision | ⭐ **네이티브 특화**<br>`FITQ 1.0` & `FITQ-128` `IMMA`, 3-Way 하이브리드, 배치 `DFlash-2` | ⭐ **네이티브 특화**<br>`Ada-Dual-8`: `AdaPair-S8` IMMA + 풀레이트 `FP8 E4M3/128` + 적응형 L2 | ⭐ **네이티브 특화**<br>5세대 `NVFP4` (`mxf4nvf4`), `W4A4`/`MXFP8`, ARM64 UMA | ✅ **포터블 호환**<br>범용 GGUF & 역양자화 TC/SIMT |
+| **`qwen4exp` MoE**<br>*(Qwen4-35B-A3B, Qwen3.8-Flash-Next 125.7B)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 3-Tier, `DFlash2`/`MTP` | ⭐ **네이티브 특화**<br>`FITQ-128` `IMMA`, PCIe/NVLink `TP+EP`, `1×RAM mmap` | ⭐ **네이티브 특화**<br>`Ada-Dual-8`: IMMA `FITQ`/`VTQ` + 적응형 L2 영속성 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` MoE 순차 확대 예정* | ✅ **포터블 호환**<br>범용 TC / `__dp4a` 폴백 |
+| **`mistral5` Latent MoE**<br>*(NemoChonk-Nano-95B-A7B-Preview)* | ⭐ **네이티브 특화**<br>`VTQ 1.0` `HMMA.884`, 비대칭 `TP(N)+EP(N+K)` | ⭐ **네이티브 특화**<br>`FITQ 1.0` `128×128 IMMA`, `LL128-F16` 호스트 링 | ⭐ **네이티브 특화**<br>IMMA `FITQ 1.0` + 적응형 L2 영속성 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
+| **`gemma4` MoE**<br>*(Gemma 4 26B-A4B-it + DFlash B=16)* | ✅ **포터블 호환**<br>🔜 *`VoltaXceed` `VTQ` 순차 확대 예정* | ⭐ **네이티브 특화**<br>`sm_80/86` SWA+Global `K==V` + `DFlash B=16` | ⭐ **네이티브 특화**<br>`sm_89` SWA+Global `K==V` + `DFlash B=16` + 적응형 L2 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` `NVFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 FP16/역양자화 폴백 |
+| **`ds41` CED MoE + Engram**<br>*(DeepSeek-V4.1-Flash + DSpark)* | ⭐ **네이티브 특화**<br>`HMMA.884` Reg-FP8/MXFP4, Zero-Serial 멀티-GPU | ✅ **포터블 호환**<br>🔜 *`AmpereXceed` `IMMA`/FP4 순차 확대 예정* | ✅ **포터블 호환**<br>범용 CUDA 폴백 | ✅ **포터블 호환**<br>🔜 *`BlackwellXceed` 네이티브 `MXFP4` 순차 확대 예정* | ✅ **포터블 호환**<br>범용 CUDA 폴백 |
 
 - **⭐ 네이티브 특화 (`native_specialized`)**:
-  - 세대 전용 Tensor Core PTX/SASS 커널(Volta `HMMA.884`, Ampere `m16n8k16`/`m16n8k32` `IMMA` + `cp.async`, Blackwell 5세대 `kind::mxf4nvf4` `NVFP4`).
+  - 세대 전용 Tensor Core PTX/SASS 커널(Volta `HMMA.884`, Ampere `m16n8k16`/`m16n8k32` `IMMA` + `cp.async`, Ada `Ada-Dual-8` `AdaPair-S8` IMMA + 풀레이트 `FP8 E4M3/128` QMMA, Blackwell 5세대 `kind::mxf4nvf4` `NVFP4`).
   - 하드웨어 맞춤 가중치 레이아웃(`VTQ 1.0` / `FITQ 1.0` / `FITQ-128` / `NVFP4`)을 적용한 최고 성능 계층입니다.
 - **✅ 포터블 호환 (`portable_compat`)**:
   - 전용 커널 미구현 모델도 `src/arch/portable/` 범용 CUDA 커널·워프 셔플 폴백으로 `vx inspect`/`plan`/`chat`/`serve`/`bench` 전 기능을 즉시 실행합니다.
@@ -225,12 +225,14 @@ flowchart TD
   subgraph MOE["MoE + Dense 통합 포크 프로필 (CX_MODEL_SCOPE=all)"]
     VX["VoltaXceed\nsm_70 · VTQ 1.0 · HMMA.884"]
     AX["AmpereXceed\nsm_80/86 · FITQ · IMMA"]
+    ADX_M["AdaXceed 프로필\nsm_89 · Ada-Dual-8 (IMMA+FP8)"]
     BX["BlackwellXceed 프로필\nsm_100a/120a/121a · NVFP4"]
   end
 
   subgraph DENSE["경량 Dense/VLM 전용 포크 프로필 (CX_MODEL_SCOPE=dense)"]
     VXD["VoltaXceed-Dense (vx + vxd)\nsm_70 · VTQ 1.0 · 50L VLM"]
     AXD["AmpereXceed-Dense (vx + axd)\nsm_80/86 · FITQ 1.0 · 3-Way 하이브리드"]
+    ADXD["AdaXceed-Dense (vx + adx)\nsm_89 · Ada-Dual-8 · 적응형 L2"]
     BXD["BlackwellXceed-Dense (vx + bxd)\nsm_120a/121a · NVFP4 · DGX Spark"]
   end
 
@@ -238,12 +240,13 @@ flowchart TD
     T1["VTQ · fitq-Volta · fitq-engram-assembler · volta-doctor"]
   end
 
-  HUB --> VX & AX & BX
-  HUB --> VXD & AXD & BXD
+  HUB --> VX & AX & ADX_M & BX
+  HUB --> VXD & AXD & ADXD & BXD
   VX -. "특화 커널 업스트림 합류" .-> HUB
   AX -. "특화 커널 업스트림 합류" .-> HUB
+  ADX_M -. "특화 커널 업스트림 합류" .-> HUB
   BX -. "특화 커널 업스트림 합류" .-> HUB
-  VXD & AXD & BXD -. "src/dense/ 동기화" .-> HUB
+  VXD & AXD & ADXD & BXD -. "src/dense/ 동기화" .-> HUB
   T1 --- HUB
 ```
 
@@ -254,9 +257,11 @@ flowchart TD
 | **CUDAXceed** *(기본 허브)* | [`wjsghk7664/CUDAXceed`](https://github.com/wjsghk7664/CUDAXceed) | `nvcc` 지원 전 SM (`sm_61..sm_121a`) | `all` *(자동 필터)* | `all` *(MoE + Dense)* | `vx`, `vx-serve`, `vx-prefill`, `vx-spec`, `vx-tier` |
 | **`voltaxceed`** | [`wjsghk7664/VoltaXceed`](https://github.com/wjsghk7664/VoltaXceed) | Volta `sm_70` *(V100 / Titan V, CUDA 12.8–12.9)* | `volta;portable` | `all` | `vx` *(+ 스위트)* |
 | **`amperexceed`** | [`wjsghk7664/AmpereXceed`](https://github.com/wjsghk7664/AmpereXceed) | Ampere `sm_80;sm_86` *(A100 / CMP 170HX / RTX 30)* | `ampere;portable` | `all` | `vx` *(+ 스위트)* |
+| **`adaxceed`** | 내장 프로필 (`-DCX_FORK_PROFILE=adaxceed`) | Ada `sm_89` *(RTX 4060–4090 / L40S / RTX 6000 Ada)* | `ada;ampere;portable` | `all` | `vx` *(+ 스위트)* |
 | **`blackwellxceed`** | 내장 프로필 (`-DCX_FORK_PROFILE=blackwellxceed`) | Blackwell `sm_100a;sm_120a;sm_121a` *(B200 / RTX 50 / Spark)* | `blackwell;ampere;portable` | `all` | `vx` *(+ 스위트)* |
 | **`voltaxceed-dense`** | [`wjsghk7664/VoltaXceed-Dense`](https://github.com/wjsghk7664/VoltaXceed-Dense) | Volta `sm_70` *(Dense/VLM 전용)* | `volta;portable` | `dense` *(MoE 제외)* | `vx` + `vxd` 별칭 |
 | **`amperexceed-dense`** | [`wjsghk7664/AmpereXceed-Dense`](https://github.com/wjsghk7664/AmpereXceed-Dense) | Ampere `sm_80;sm_86` *(Dense/VLM 전용)* | `ampere;portable` | `dense` *(MoE 제외)* | `vx` + `axd` 별칭 |
+| **`adaxceed-dense`** | 내장 프로필 (`-DCX_FORK_PROFILE=adaxceed-dense`) | Ada `sm_89` *(Dense/VLM 전용)* | `ada;ampere;portable` | `dense` *(MoE 제외)* | `vx` + `adx` 별칭 |
 | **`blackwellxceed-dense`** | [`wjsghk7664/BlackwellXceed-Dense`](https://github.com/wjsghk7664/BlackwellXceed-Dense) | Blackwell `sm_120a;sm_121a` *(Dense/VLM 전용)* | `blackwell;ampere;portable` | `dense` *(MoE 제외)* | `vx` + `bxd` 별칭 |
 
 **동반 생태계 도구**:
@@ -305,7 +310,7 @@ CUDAXceed는 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하�
   - **동일 세대 이종 조합**: `RTX 3090 + RTX 3060`, `A100 + RTX 3090`, `V100 32 GB + 16 GB`.
   - **교차 아키텍처 조합**: `RTX 5090 sm_120a + RTX 3090 sm_86`, `A100 sm_80 + V100 sm_70`, `RTX 4090 + RTX 3060`.
 - **GPU별 독립 최적 라우팅 (`RankRoute` + `PerDeviceOnce`)**:
-  - 각 GPU가 자신의 아키텍처 팩(`blackwell` / `ampere` / `volta` / `portable`), Tensor Core MMA 경로, `cp.async` 스테이지 깊이를 독립 선택합니다.
+  - 각 GPU가 자신의 아키텍처 팩(`blackwell` / `ada` / `ampere` / `volta` / `portable`), Tensor Core MMA 경로, `cp.async` 스테이지 깊이를 독립 선택합니다.
   - SM별 공유 메모리 한계(`sm_80` 164 KB, `sm_86` 100 KB, `sm_120a` 99 KB, `sm_70` 96 KB)를 독립 구성하며 단일 GPU 전역 정적 캐시를 제거했습니다(CI 린트 `vx-no-global-cuda-static`).
 - **4가지 이종 실행 토폴로지 (`--gpu-mode` / `--parallel` + `--gpu-share`)**:
   - **`peer` (Primary + Peer Expert Tier)**: Dense 레이어·KV 캐시·LM Head·`DFlash2` 드래프터·핫(Hot) 전문가를 최상위 Primary GPU에 고정합니다.
@@ -348,6 +353,9 @@ CUDAXceed는 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하�
 | :--- | :--- | ---: | :--- | ---: |
 | **Blackwell `sm_120a`**<br>`1× RTX 5090 32GB` | `Muse-Glimmer-1.5-30B`<br>*Pure `NVFP4` (`14.61 GiB`)* | **`1,034.5 tok/s`**<br>*(`DFlash-2` 무손실)* | `DGX Spark GB10` (`sm_121a`): **`172.6 tok/s`** | Full-VRAM 5세대 `NVFP4` |
 | **Blackwell `sm_120a`**<br>`1× RTX 5090 32GB` | `Gemma 4 31B Dense`<br>*Pure `NVFP4` (`16.10 GiB`)* | **`776.3 tok/s`**<br>*(`DFlash` 무손실, `256K`)* | `16GB` `Win16G`: **`261.0`** · `12GB` `Win12G`: **`228.4 tok/s`** | Full-VRAM 5세대 `NVFP4` |
+| **Ada `sm_89`**<br>`1× RTX 4090 24GB` | `Muse-Glimmer-1.5-30B`<br>*`Win16G` `NVFP4+VTQ` (`Ada-Dual-8`)* | **`744.7 tok/s`**<br>*(EN/KO `744.2`, AR **`61.9`**)* | `C=16` 순수 디코드 **`1,463.9 tok/s`** *(R3 `1,467.4`, `16/16` 일치)* · `T=0.7` **`737.5`** | **`3,723 / 3,957 / 3,835`** |
+| **Ada `sm_89`**<br>`1× RTX 4090 24GB` | `Gemma-4-12B-it`<br>*Pure `NVFP4` (`6.24 GiB`, `D=512` TC)* | **`676.3 tok/s`** *(코드)*<br>*(Guided JSON **`535.2`**, AR **`101.6`**)* | `T=0.7` GPU SpecInfer: 코드 **`656.1`** (`4.11×`) · 자유 JSON **`509.2`** (`4.59×`) | **`6,519 / 6,374 / 5,566`** |
+| **Ada `sm_89`**<br>`1× RTX 4060 Ti 16GB` | `Muse-30B-Win16G` &<br>`Gemma-4-12B NVFP4` *(가성비 Ada)* | **`227.3 tok/s`** *(Muse KO, AR `19.7`)*<br>**`230.2 tok/s`** *(Gemma, AR `33.8`)* | `C=16` 순수 디코드 **`521.9 tok/s`** (`16/16` 일치) · `T=0.7` Muse KO **`225.6`** | **`963 / 941 / 906`** *(30B)*<br>**`1,512 / 800 / 479`** *(12B)* |
 | **Ampere `sm_80`**<br>`2× A100-SXM4-80GB NVLink` | `Qwen4-35B-A3B`<br>*`FITQ-4.2bpw` (`DFlash2`/`DMTP`)* | **`799.8 tok/s`**<br>*(`E[τ]=9.85`, 1× `697.1`)* | `C=8` **`1,314 tok/s`** · `T=0.7` 코드 **`698.3 tok/s`** | **`18,237 / 18,952 / 18,809`** |
 | **Ampere `sm_80`**<br>`2× A100-SXM4-80GB NVLink` | `Qwen3.8-Flash-Next 125.7B`<br>*`FITQ-4.2bpw` (`DFlash2`)* | **`552.5 tok/s`**<br>*(`E[τ]=13.5`, 1× `453.7`)* | `C=8` **`819.6 tok/s`** · `T=0.7` 코드 **`475.6 tok/s`** | **`10,421 / 11,888 / 11,811`** |
 | **Ampere `sm_86`**<br>`1× RTX 3090 24GB` | `Qwen4-35B-A3B`<br>*`FITQ-4.2bpw` (`100%` VRAM)* | **`639.3 tok/s`**<br>*(KO Struct, EN `636.6`)* | `C=8` **`905.6`** *(ov `1,074.8`)* · `T=0.7` **`526.3 tok/s`** | **`8,947 / 7,957 / 7,674`** |
@@ -424,7 +432,22 @@ CUDAXceed는 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하�
 </details>
 
 <details>
-<summary><b>상세 벤치마크 3 — Blackwell (<code>sm_120a</code> RTX 50 시리즈 &amp; <code>sm_121a</code> DGX Spark ARM64)</b></summary>
+<summary><b>상세 벤치마크 3 — Ada Lovelace (<code>sm_89</code> RTX 4090 24GB &amp; RTX 4060 Ti 16GB, <code>Ada-Dual-8</code>) 순수 디코드 &amp; 프리필</b></summary>
+
+전체 실측표 및 적응형 텔레메트리 상세: **[`profiles/ada/README.md`](profiles/ada/README.md)**.
+
+- **`1× RTX 4090 24GB` (`sm_89`, `72 MB` L2, `128` SMs, 실측 `f32/f16 = 1.71×` → 자동 `F16Block128` `660 TFLOPS`)**:
+  - **`Gemma-4-12B-it NVFP4`**: 순수 프리필 `4K/16K/32K` **`6,518.6 / 6,374.0 / 5,566.1 tok/s`** (v1 Legacy 대비 `1.77× / 2.79× / 3.80×`); 순수 AR **`101.63 tok/s`**; `DFlash T=0.0` 코드 **`676.3`**, Struct **`668.4`**, 산문 **`259.0`**, 자유 JSON **`389.2`**, Grammar-Guided JSON **`535.2 tok/s`** (`+33.6%`); `T=0.7` GPU SpecInfer 코드 **`656.1`** (`4.11×`), Struct **`645.7`** (R2 `721.8`, `4.19×`), 산문 **`240.5`** (`3.62×`), 자유 JSON **`509.2`** (`4.59×`), Grammar-Guided **`488.8 tok/s`** (`2.82×`).
+  - **`Muse-30B-Win16G` (`NVFP4+VTQ_T3P5`, `12.48 GiB`)**: 순수 프리필 `4K/16K/32K` **`3,722.5 / 3,957.2 / 3,834.7 tok/s`** (OFF 대비 `+35.8%..+39.4%`); 순수 AR **`61.91 tok/s`** (v1 OFF 대비 `+23.4%`, GDDR6X 루프라인 `88.1%`); `DFlash-2` EN/KO `T=0.0` Struct **`744.7 / 744.2`**, 코드 **`671.8 / 576.1`**, 자유 JSON **`355.1 / 392.7`**, Grammar JSON **`356.5 / 365.6`**; `T=0.7` EN/KO Struct **`737.5 / 735.4`**, 코드 **`664.6 / 662.5`**, 자유 JSON **`461.6 / 475.6`**, Grammar JSON **`388.2 / 483.2 tok/s`**.
+  - **다중 요청 순수 디코드 (`C=1..16`, `Muse-30B-Win16G` `T=0.0`)**: `structured_c16` **`710.5 / 969.4 / 1,150.7 / 1,463.9 tok/s`** (`parity=16/16`); `code_c16` **`626.9 / 595.2 / 766.6 / 784.3 tok/s`** (`parity=14/16`).
+- **`1× RTX 4060 Ti 16GB` (`sm_89`, `32 MB` L2, `34` SMs — 가성비 하위 컨슈머 Ada)**:
+  - **`Gemma-4-12B-it NVFP4`**: 순수 프리필 `4K/16K/32K` **`1,512.0 / 799.6 / 478.5 tok/s`** (4K Legacy 대비 `+36.6%`); 순수 AR **`33.77 tok/s`**; `DFlash T=0.0` 코드 **`230.2`**, Struct **`224.2`**, Grammar JSON **`172.1 tok/s`**.
+  - **`Muse-30B-Win16G`**: 순수 프리필 `4K/16K/32K` **`962.9 / 941.2 / 905.9 tok/s`** (OFF 대비 `+14.8%`); 순수 AR **`19.74 tok/s`** (GDDR6 루프라인 `99%`); `DFlash-2` EN/KO `T=0.0` Struct **`226.7 / 227.3`**, `T=0.7` **`225.0 / 225.6 tok/s`**; `C=1..16` 순수 디코드 `structured_c16` **`224.6 / 349.3 / 408.6 / 521.9 tok/s`** (`parity=16/16`).
+
+</details>
+
+<details>
+<summary><b>상세 벤치마크 4 — Blackwell (<code>sm_120a</code> RTX 50 시리즈 &amp; <code>sm_121a</code> DGX Spark ARM64)</b></summary>
 
 | 모델 & Blackwell 레시피 | 모델 크기 | 대상 하드웨어 | 무손실 `DFlash` / `DFlash-2` 실측 결과 |
 | :--- | ---: | :--- | :--- |
@@ -437,7 +460,7 @@ CUDAXceed는 **상위/최신 GPU를 하위 공통 분모로 하향 평준화하�
 </details>
 
 <details>
-<summary><b>상세 가이드 4 — 하드웨어별 최적 토폴로지 · 드래프터 · 품질 튜닝 치트시트</b></summary>
+<summary><b>상세 가이드 5 — 하드웨어별 최적 토폴로지 · 드래프터 · 품질 튜닝 치트시트</b></summary>
 
 | 하드웨어 구성 | 추천 MoE 구성 | 추천 범용 Dense 구성 | 핵심 팁 |
 | :--- | :--- | :--- | :--- |
@@ -479,13 +502,13 @@ SHA-256 검증이 완료된 사전 양자화 모델과 전용 투기적 드래�
 
 | 문서 | 주요 내용 |
 | :--- | :--- |
-| **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** | `CX_ARCH_PACKS × CX_MODEL_SCOPE` 2축 빌드 체계, 6종 포크 프로필, 무충돌 업스트림 합류 워크플로우 |
+| **[docs/ARCH_FORK_GUIDE.md](docs/ARCH_FORK_GUIDE.md)** | `CX_ARCH_PACKS × CX_MODEL_SCOPE` 2축 빌드 체계, 8종 포크 프로필, 무충돌 업스트림 합류 워크플로우 |
 | **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | 종단간 실행 파이프라인, 3-Tier Moving Market, 윈도우 트랙 훅, 소스 디렉터리 맵 |
 | **[docs/MODELS.md](docs/MODELS.md)** | MoE, Dense/VLM, `DFlash2`/`DMTP` 전체 카탈로그, 양자화 등급·KL 표, 메모리 레짐 |
 | **[docs/PRECISION_MODES.md](docs/PRECISION_MODES.md)** | `--mode default\|reproducible\|exact\|lossless\|fast`, 무손실/릴랙스 정책, `--opt-in` / `--disable` 규칙 |
 | **[docs/QUALITY_GUIDE.ko.md](docs/QUALITY_GUIDE.ko.md)** · **[English](docs/QUALITY_GUIDE.md)** | 외래어/한자 혼입 차단, `--lang-guard`, `--ko-en-penalty`, 추천 샘플링 레시피 |
 | **[docs/CLI_AND_ENV.md](docs/CLI_AND_ENV.md)** | 전체 CLI 플래그, HTTP 서빙 제어 옵션, 공개 `VX_*` 환경 변수 레퍼런스 |
-| **[profiles/ampere/README.md](profiles/ampere/README.md)** · **[profiles/volta/README.md](profiles/volta/README.md)** | 아키텍처별 하드웨어 프로필, VRAM 예산, 토폴로지별 실측 벤치마크 |
+| **[profiles/ada/README.md](profiles/ada/README.md)** · **[profiles/ampere/README.md](profiles/ampere/README.md)** · **[profiles/volta/README.md](profiles/volta/README.md)** | 아키텍처별 하드웨어 프로필, VRAM 예산, 토폴로지별 실측 벤치마크 |
 | **[benchmarks/prompts/README.md](benchmarks/prompts/README.md)** | 표준 `sparkDash` / `sparkDash-KO` 프롬프트 스위트 및 `SHA256SUMS.txt` |
 | **[CHANGELOG.md](CHANGELOG.md)** · **[CONTRIBUTING.md](CONTRIBUTING.md)** · **[SECURITY.md](SECURITY.md)** | 릴리스 변경 이력, 기여자 검증 게이트, 보안 정책 |
 

@@ -1671,6 +1671,15 @@ CpuFfnPool::CpuFfnPool(int num_threads, const std::vector<int>& active_numa_node
   }
   active_threads_ = local_threads_;
 
+  // Guarantee every NUMA stripe has at least one local worker thread; on
+  // high-NUMA servers (e.g. 8-NUMA dual-socket EPYC) with explicit low thread
+  // count (`--threads 4`), keeping > local_threads_ stripes leaves tail stripes
+  // with 0 workers and silently drops their FFN neurons.
+  if (static_cast<int>(stripe_nodes_.size()) > local_threads_) {
+    stripe_nodes_.resize(static_cast<size_t>(std::max(1, local_threads_)));
+    stripe_cpus.resize(stripe_nodes_.size());
+  }
+
   // 3. Assign workers `0 .. local_threads_-1` round-robin to DRAM stripes, then workers `local_threads_ .. num_threads_-1`
   //    from compute-only dies round-robin across stripes (contiguous ranks in BOTH `local_threads_` and `num_threads_` modes!).
   std::vector<vx::platform::LogicalCpu> pin_targets(static_cast<size_t>(num_threads_));

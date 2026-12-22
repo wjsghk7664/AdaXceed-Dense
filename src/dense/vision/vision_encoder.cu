@@ -407,7 +407,13 @@ std::vector<uint8_t> prepare_weight_host(const vx::gguf::ModelFiles& mf, const v
     if ((K % 128) != 0) vx::fail("vision: VTQ weight '{}' has K={} not divisible by 128", ti.name, K);
     const size_t src_rb = vx::quant::row_bytes(ti.type, K);
     std::vector<uint8_t> packed(ti.nbytes);
-    axd::kern::vtq_gpu::pack_vtq_qp(ti.type, raw, N, src_rb, packed.data(), K / 128);
+    if (vx::arch::ada::device_uses_adapair_s8()) {
+      const std::pair<const uint8_t*, int> one{raw, N};
+      vx::arch::ada::pack_vtq_concat_adapair(
+          ti.type, std::span<const std::pair<const uint8_t*, int>>(&one, 1), src_rb, packed.data(), K / 128);
+    } else {
+      axd::kern::vtq_gpu::pack_vtq_qp(ti.type, raw, N, src_rb, packed.data(), K / 128);
+    }
     out_is_qp = true;
     return packed;
   }
@@ -948,6 +954,21 @@ struct VisionEncoder::Impl {
         const dim3 grid(static_cast<unsigned>((N_out + 255) / 256), static_cast<unsigned>(m));
         k_f16_gemm_tn_f32_fallback<<<grid, 256, 0, compute_stream>>>(w_h, N_out, K, d_chunk_x_f16, m, d_y_f32, N_out);
       }
+      return;
+    }
+    const bool is_nvfp4_or_mxfp = (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) ||
+                                  (type == static_cast<uint32_t>(vx::GgmlType::MXFP4)) ||
+                                  (type == static_cast<uint32_t>(vx::GgmlType::MXFP8));
+    if (is_nvfp4_or_mxfp) {
+      const size_t n_el = static_cast<size_t>(m) * static_cast<size_t>(K);
+      k_cast_f32_to_f16<<<static_cast<unsigned>((n_el + 255) / 256), 256, 0, compute_stream>>>(
+          d_x_f32, d_chunk_x_f16, n_el);
+      axd::kern::gpu::launch_dense_linear_cuda(
+          compute_stream, type, d_w, rb, N_out, K, d_x_f32, K,
+          nullptr, nullptr, nullptr, m, d_y_f32, N_out,
+          /*accumulate=*/false, /*exact_fp32=*/false, /*allow_tc=*/true,
+          d_chunk_x_f16, /*force_wmma_fp16=*/false,
+          d_w_unpack_scratch, w_unpack_bytes, /*fitq_sp=*/is_qp);
       return;
     }
     axd::kern::gpu::launch_dense_linear_cuda(

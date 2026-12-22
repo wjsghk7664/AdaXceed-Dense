@@ -132,6 +132,18 @@ class EngineBackend {
                                           const GpuSparseSub& sub, double u_rand,
                                           const uint64_t* row_mask, int mask_words) = 0;
 
+  virtual bool supports_gpu_dense_residual(int /*draft_device*/) const { return false; }
+
+  virtual int32_t sample_gpu_dense_residual_row(int /*row*/, const float* /*d_draft_row*/,
+                                                float /*draft_mult*/, float /*draft_softcap*/,
+                                                float /*draft_row_max*/, double /*draft_row_Z*/,
+                                                float /*temperature*/, float /*min_p*/,
+                                                float /*target_row_max*/, double /*target_row_Z*/,
+                                                double /*u_rand*/,
+                                                const uint64_t* /*row_mask*/, int /*mask_words*/) {
+    return 0;
+  }
+
   virtual void commit_tree_path(std::span<const int32_t> accepted_nodes) = 0;
 
   virtual void prefetch_layer0_dma() = 0;

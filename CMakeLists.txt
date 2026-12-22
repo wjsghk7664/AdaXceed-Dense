@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.24)
-project(CUDAXceed VERSION 0.7.0 LANGUAGES CXX)
+project(CUDAXceed VERSION 0.8.0 LANGUAGES CXX)
 
 # Portable CUDA upstream base for Qwen3.8-Flash-Next (qwen4exp).
-# Architecture forks (VoltaXceed / AmpereXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
+# Architecture forks (VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed) set -DCX_ARCH_PACK=<pack>.
 include(cmake/arch_pack.cmake)
 if(DEFINED CX_CUDA_ARCH AND NOT DEFINED VX_CUDA_ARCH)
   set(VX_CUDA_ARCH "${CX_CUDA_ARCH}")
@@ -11,7 +11,7 @@ if(DEFINED CX_NATIVE_ARCH AND NOT VX_NATIVE_ARCH)
   set(VX_NATIVE_ARCH "${CX_NATIVE_ARCH}")
 endif()
 
-# CUDAXceed (portable CUDA base; architecture forks: VoltaXceed / AmpereXceed / BlackwellXceed):
+# CUDAXceed (portable CUDA base; architecture forks: VoltaXceed / AmpereXceed / AdaXceed / BlackwellXceed):
 # a 3-tier (VRAM / RAM / SSD) offloading inference engine across Pascal through Blackwell (sm_61 to sm_121a).
 # Host code is portable C++20 (Linux and Windows); GPU code builds fatbinaries (SASS + PTX) or single-arch native targets.
 option(VX_CUDA "Build the CUDA parts (sm_61..sm_121a)" ON)
@@ -71,6 +71,9 @@ if(NOT DEFINED CX_BRAND_NAME OR "${CX_BRAND_NAME}" STREQUAL "")
   elseif(CX_ARCH_PACK STREQUAL "ampere")
     set(CX_BRAND_NAME "AmpereXceed")
     set(CX_BRAND_SLUG "amperexceed")
+  elseif(CX_ARCH_PACK STREQUAL "ada")
+    set(CX_BRAND_NAME "AdaXceed")
+    set(CX_BRAND_SLUG "adaxceed")
   elseif(CX_ARCH_PACK STREQUAL "blackwell")
     set(CX_BRAND_NAME "BlackwellXceed")
     set(CX_BRAND_SLUG "blackwellxceed")
@@ -833,6 +836,12 @@ if(VX_CUDA)
 endif()
 add_test(NAME vx-hetero-fixture COMMAND vx-hetero-fixture)
 set_tests_properties(vx-hetero-fixture PROPERTIES TIMEOUT 60)
+
+add_executable(vx-ada-policy-fixture tests/ada_policy_fixture.cpp)
+target_include_directories(vx-ada-policy-fixture PRIVATE src)
+target_link_libraries(vx-ada-policy-fixture PRIVATE vxhost)
+add_test(NAME vx-ada-policy-fixture COMMAND vx-ada-policy-fixture)
+set_tests_properties(vx-ada-policy-fixture PROPERTIES TIMEOUT 60)
 
 if(CX_ENABLE_MOE_MODELS AND CX_ENABLE_DS41)
   add_executable(vx-ds41-cpu-moe-fixture tests/ds41_cpu_moe_fixture.cpp)

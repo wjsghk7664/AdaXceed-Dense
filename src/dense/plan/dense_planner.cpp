@@ -272,8 +272,68 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.pcie_h2d_bw_gbs = 26.0;
     e.cpu_avx2_bw_gbs = 80.0;
     e.cpu_workers = 16;
+  } else if (slug == "rtx4060-8g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4060 8GB (sm_89, GDDR6, 24MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 8ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 7550ull * 1024 * 1024;
+    e.gddr_bw_gbs = 250.0;
+    e.pcie_h2d_bw_gbs = 12.5;  // PCIe Gen4 x8
+    e.cpu_avx2_bw_gbs = 54.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx4060ti-16g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4060 Ti 16GB (sm_89, GDDR6, 32MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 268.0;
+    e.pcie_h2d_bw_gbs = 12.5;  // PCIe Gen4 x8
+    e.cpu_avx2_bw_gbs = 58.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx4070-12g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4070 12GB (sm_89, GDDR6X, 36MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 11400ull * 1024 * 1024;
+    e.gddr_bw_gbs = 465.0;
+    e.pcie_h2d_bw_gbs = 24.5;
+    e.cpu_avx2_bw_gbs = 60.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx4070s-12g" || slug == "rtx4070super-12g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4070 Super 12GB (sm_89, GDDR6X, 48MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 12ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 11400ull * 1024 * 1024;
+    e.gddr_bw_gbs = 470.0;
+    e.pcie_h2d_bw_gbs = 24.5;
+    e.cpu_avx2_bw_gbs = 60.0;
+    e.cpu_workers = 12;
+  } else if (slug == "rtx4070tis-16g" || slug == "rtx4070tisuper-16g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4070 Ti Super 16GB (sm_89, GDDR6X, 48MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 620.0;
+    e.pcie_h2d_bw_gbs = 24.5;
+    e.cpu_avx2_bw_gbs = 62.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx4080-16g" || slug == "rtx4080s-16g") {
+    e.gpu_name = "NVIDIA GeForce RTX 4080 Super 16GB (sm_89, GDDR6X, 64MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.vram_total_bytes = 16ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 15200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 685.0;
+    e.pcie_h2d_bw_gbs = 25.0;
+    e.cpu_avx2_bw_gbs = 64.0;
+    e.cpu_workers = 16;
   } else if (slug == "rtx4090-24g") {
-    e.gpu_name = "NVIDIA GeForce RTX 4090 24GB (sm_89, GDDR6X)";
+    e.gpu_name = "NVIDIA GeForce RTX 4090 24GB (sm_89, GDDR6X, 72MB L2)";
     e.cc_major = 8;
     e.cc_minor = 9;
     e.vram_total_bytes = 24ull * 1024 * 1024 * 1024;
@@ -281,6 +341,28 @@ HardwareEnvelope make_preset_card(std::string_view slug) {
     e.gddr_bw_gbs = 960.0;
     e.pcie_h2d_bw_gbs = 25.0;
     e.cpu_avx2_bw_gbs = 64.0;
+    e.cpu_workers = 16;
+  } else if (slug == "l40s-48g") {
+    e.gpu_name = "NVIDIA L40S 48GB (sm_89, GDDR6, 96MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.is_wddm = false;
+    e.vram_total_bytes = 48ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 47200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 810.0;
+    e.pcie_h2d_bw_gbs = 25.5;
+    e.cpu_avx2_bw_gbs = 80.0;
+    e.cpu_workers = 16;
+  } else if (slug == "rtx6000ada-48g") {
+    e.gpu_name = "NVIDIA RTX 6000 Ada 48GB (sm_89, GDDR6 ECC, 96MB L2)";
+    e.cc_major = 8;
+    e.cc_minor = 9;
+    e.is_wddm = false;
+    e.vram_total_bytes = 48ull * 1024 * 1024 * 1024;
+    e.vram_free_bytes = 47200ull * 1024 * 1024;
+    e.gddr_bw_gbs = 890.0;
+    e.pcie_h2d_bw_gbs = 25.5;
+    e.cpu_avx2_bw_gbs = 80.0;
     e.cpu_workers = 16;
   } else if (slug == "rtx5070-12g") {
     e.gpu_name = "NVIDIA GeForce RTX 5070 12GB (sm_120a, GDDR7)";

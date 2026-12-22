@@ -405,6 +405,18 @@ Behind Docker UIs (e.g., Open WebUI) or reverse proxies, pass `--api-key <secret
 | **`VX_G4_CPU_HYBRID`** | `auto` | Zero-copy `mmap` CPU-hybrid offload for cold decode experts (`auto`; `0`=LRU only; `1`=force). |
 | **`VX_G4_RESIDENT_PCT`** | *(unset)* | Optional `[0..100]` cap on static VRAM routed-expert residency percentage (testing/profiling). |
 
+#### Ada Lovelace (`sm_89`, `Ada-Dual-8`) Runtime Controls
+
+| Variable | Default | Description |
+|---|---|---|
+| **`VX_ADA_ENABLE`** | `auto` | Master switch for Ada `sm_89` native `Ada-Dual-8` pack (`auto`=enabled on `sm_89`; `0`=force Ampere/portable fallback). |
+| **`VX_ADA_ADAPAIR`** | `auto` | Zero-SMEM `AdaPair-S8` direct-IMMA path for `VTQ 1.0` (`64..69`) weights (`auto`\|`0`\|`1`). |
+| **`VX_ADA_NVFP4_FP8`** | `auto` | L2-resident `NVFP4` / `MXFP8` -> Block-128 `FP8 E4M3` full-rate QMMA prefill bridge (`auto`\|`0`\|`1`). |
+| **`VX_ADA_VTQ_FP8_PF`** | `auto` | Coalesced SMEM-staged `VTQ -> E4M3/128` FP8 long-prefill bridge (`auto`=routed dynamically by `plan_vtq_fp8_min_m`; `1`=force from `M>=128`; `0`=Direct-IMMA only). |
+| **`VX_ADA_FP8_ACC`** | `auto` | FP8 QMMA accumulate precision (`auto`=live 4-warp `f32/f16` cycle-ratio probe selecting `F16Block128` on GeForce / `F32Direct` on L40S; `f16`\|`f32` override). |
+| **`VX_ADA_L2_PERSIST`** / **`VX_ADA_L2_FRAC`** | `auto` / *(auto)* | CUDA-Graph-safe & WDDM-safe L2 persistence guard (`auto`=`0.50` WDDM / `0.70` Linux-TCC; `VX_ADA_L2_FRAC` in `[0.0, 0.90]`). |
+| **`VX_ADA_STRIP_ROWS`** | *(auto)* | Optional 64-aligned row-strip override for L2-resident FP8 weight strips (default auto-sized to `<= 25%` of live GPU L2). |
+
 ### 4.8 Platform, Diagnostics & Windows WDDM
 
 | Variable | Default | Description |

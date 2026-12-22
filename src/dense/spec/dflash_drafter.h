@@ -155,6 +155,18 @@ class DFlashDrafter {
 
   void sync_stream() const;
 
+  // Device pointer to `[n_draft, n_vocab]` raw draft logits from the most recent `propose_block()` call,
+  // plus owning CUDA device ordinal, enabling zero-D2H GPU SpecInfer verification (`T > 0`).
+  const float* device_logits() const;
+  int device_ordinal() const;
+
+  // Exact GPU-side categorical sampling on resident `d_logits[row_offset .. row_offset + n_rows)` (`~60 B` D2H!).
+  void sample_draft_rows_gpu(int row_offset, int n_rows, float temperature,
+                             const double* u_rands,
+                             int32_t* out_toks, float* out_probs,
+                             float* out_row_max, double* out_row_Z,
+                             const uint64_t* const* row_masks = nullptr, int mask_words = 0);
+
   // Runs one non-autoregressive block-diffusion pass rooted at `root_token` (at position `committed_len()`)
   // for `verify_size` (`2 <= verify_size <= block_size()`) positions, writing `verify_size - 1` drafted token IDs
   // to `draft_tokens_out[0 .. verify_size - 2]`, plus optional `DFlashProposal` multi-branch tree proposals

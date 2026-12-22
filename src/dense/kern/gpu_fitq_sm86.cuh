@@ -28,6 +28,8 @@
 #include "kern/arch_policy.cuh"
 #include "kern/cublas_loader.h"
 #include "kern/fitq_sp.cuh"
+#include "arch/ada/ada_nvfp4_e4m3_sm89.cuh"
+#include "arch/ada/adapair_s8_imma_sm89.cuh"
 #include "kern/gpu_ggml_dequant_sm120.cuh"
 #include "kern/gpu_mxfp8_gemm_sm120.cuh"
 #include "kern/gpu_nvfp4_sm120.cuh"
@@ -153,7 +155,8 @@ __device__ __forceinline__ void store_rot128_outputs(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    FitqAct128* __restrict__ xq_mapped = nullptr) {
+    FitqAct128* __restrict__ xq_mapped = nullptr,
+    bool vtq_adapair = false) {
   if (vtq_r64) {
     vx::quant::vtq::rot128_2x64_in_reg(v0, v1, v2, v3, lane);
   } else {
@@ -187,18 +190,28 @@ __device__ __forceinline__ void store_rot128_outputs(
     const int q3 = max(-127, min(127, __float2int_rn(v3 * inv_s)));
     if (vtq_r64) {
       if (xq) {
-        auto* dst = reinterpret_cast<vtq_gpu::VtqAct128*>(xq) + static_cast<size_t>(r) * nb + b;
-        const int q_dst = (lane >> 2) & 3;
-        const int w_dst = ((lane >> 4) << 2) | (lane & 3);
-        dst->qs[q_dst][w_dst] = pack_s8x4(q0, q1, q2, q3);
-        int32_t s_slice = q0 + q1 + q2 + q3;
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 1);
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 2);
-        s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 16);
-        if ((lane & 19) == 0) dst->sum_q[q_dst] = static_cast<int16_t>(s_slice);
-        if (lane == 0) {
-          dst->scale = scale;
-          dst->pad = 0u;
+        if (vtq_adapair) {
+          auto* dst = reinterpret_cast<vx::arch::ada::AdapairAct128*>(xq) + static_cast<size_t>(r) * nb + b;
+          const int ks = vx::arch::ada::adapair_act_kstep(lane);
+          const int ui = vx::arch::ada::adapair_act_u32_idx(lane);
+          dst->qs[ks][ui] = pack_s8x4(q0, q1, q2, q3);
+          if (lane == 0) {
+            dst->scale = scale;
+          }
+        } else {
+          auto* dst = reinterpret_cast<vtq_gpu::VtqAct128*>(xq) + static_cast<size_t>(r) * nb + b;
+          const int q_dst = (lane >> 2) & 3;
+          const int w_dst = ((lane >> 4) << 2) | (lane & 3);
+          dst->qs[q_dst][w_dst] = pack_s8x4(q0, q1, q2, q3);
+          int32_t s_slice = q0 + q1 + q2 + q3;
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 1);
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 2);
+          s_slice += __shfl_xor_sync(0xFFFFFFFFu, s_slice, 16);
+          if ((lane & 19) == 0) dst->sum_q[q_dst] = static_cast<int16_t>(s_slice);
+          if (lane == 0) {
+            dst->scale = scale;
+            dst->pad = 0u;
+          }
         }
       }
     } else {
@@ -233,7 +246,8 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
-    bool vtq_r64 = false) {
+    bool vtq_r64 = false,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -243,7 +257,7 @@ static __global__ void __launch_bounds__(256, 4) k_quantize_fitq_act128(
     const int r = idx / nb;
     const int b = idx - r * nb;
     const float* src = x + static_cast<size_t>(r) * ldx + b * 128 + lane * 4;
-    store_rot128_outputs(src[0], src[1], src[2], src[3], r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(src[0], src[1], src[2], src[3], r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -262,7 +276,8 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
     FitqAct128* __restrict__ xq_mapped_opt = nullptr,
     uint32_t* __restrict__ done_cnt_dev = nullptr,
     volatile uint32_t* __restrict__ ready_flag_mapped = nullptr,
-    uint32_t ready_tag = 0) {
+    uint32_t ready_tag = 0,
+    bool vtq_adapair = false) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -337,7 +352,7 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_and_rot128(
       }
       v0 = v[0]; v1 = v[1]; v2 = v[2]; v3 = v[3];
     }
-    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt);
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, xq_mapped_opt, vtq_adapair);
   }
 
   if (ready_flag_mapped != nullptr) {
@@ -370,7 +385,8 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    const float* __restrict__ sub2 = nullptr, int lds2 = 0) {
+    const float* __restrict__ sub2 = nullptr, int lds2 = 0,
+    bool vtq_adapair = false) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -484,7 +500,7 @@ static __global__ void __launch_bounds__(256) k_postnorm_res_and_rmsnorm_rot128(
     }
     if (ym && ((ldy & 3) == 0)) *reinterpret_cast<float4*>(ym + base) = make_float4(v0, v1, v2, v3);
     else if (ym) { ym[base] = v0; ym[base + 1] = v1; ym[base + 2] = v2; ym[base + 3] = v3; }
-    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, m, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -499,12 +515,14 @@ inline void launch_postnorm_res_and_fitq_act(
     float* d_y_opt, int ldy,
     FitqAct128* d_xq, float* d_x_rot_fp32, float* d_x_sum_fp32,
     __half* d_x_rot_f16, bool vtq_r64 = false,
-    const float* d_sub2 = nullptr, int lds2 = 0) {
+    const float* d_sub2 = nullptr, int lds2 = 0,
+    bool allow_adapair = true) {
   if (M <= 0 || D <= 0) return;
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   k_postnorm_res_and_rmsnorm_rot128<<<M, 256, 0, stream>>>(
       d_res, ldr, d_sub, lds, d_post_w, post_eps, d_layer_scalar,
       d_next_w, next_eps, D, add_unit_offset, d_y_opt, ldy,
-      d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, d_sub2, lds2);
+      d_xq, d_x_rot_fp32, d_x_sum_fp32, d_x_rot_f16, vtq_r64, d_sub2, lds2, use_ada);
 }
 
 // Fused GeGLU / SwiGLU + In-Register BS=128/2x64 FWHT Rotation + FP16 / INT8 Activation Prep (`n_slice % 128 == 0`):
@@ -517,7 +535,8 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     float* __restrict__ x_rot_fp32,
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
-    bool vtq_r64 = false) {
+    bool vtq_r64 = false,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -544,7 +563,7 @@ static __global__ void __launch_bounds__(256, 4) k_glu_activate_and_rot128(
     if (h_out_opt) {
       *reinterpret_cast<float4*>(h_out_opt + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -558,7 +577,8 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     float* __restrict__ x_sum_fp32,
     __half* __restrict__ x_rot_f16,
     bool vtq_r64 = false,
-    int ld_gate = 0) {
+    int ld_gate = 0,
+    bool vtq_adapair = false) {
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -579,7 +599,7 @@ static __global__ void __launch_bounds__(256, 4) k_sigmoid_gate_and_rot128(
     if (write_attn_out) {
       *reinterpret_cast<float4*>(attn_out + off) = make_float4(v0, v1, v2, v3);
     }
-    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64);
+    store_rot128_outputs(v0, v1, v2, v3, r, b, nb, lane, xq, x_rot_fp32, x_sum_fp32, x_rot_f16, vtq_r64, nullptr, vtq_adapair);
   }
 }
 
@@ -3459,11 +3479,13 @@ inline void launch_quantize_fitq_act(cudaStream_t stream, const float* d_x, int 
                                      float* d_x_rot = nullptr,
                                      float* d_x_sum = nullptr,
                                      __half* d_x_rot_f16 = nullptr,
-                                     bool vtq_r64 = false) {
+                                     bool vtq_r64 = false,
+                                     bool allow_adapair = true) {
   const int total_blks = M * (K / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
-    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
+    k_quantize_fitq_act128<<<grid, 256, 0, stream>>>(d_x, ldx, M, K, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
   }
 }
 
@@ -3481,12 +3503,14 @@ inline void launch_rmsnorm_and_fitq_act(cudaStream_t stream,
                                         FitqAct128* d_xq_mapped_opt = nullptr,
                                         uint32_t* d_done_cnt = nullptr,
                                         volatile uint32_t* d_ready_flag_mapped = nullptr,
-                                        uint32_t ready_tag = 0) {
+                                        uint32_t ready_tag = 0,
+                                        bool allow_adapair = true) {
   if (M <= 0 || D <= 0) return;
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   k_rmsnorm_and_rot128<<<static_cast<unsigned>(M), 256, 0, stream>>>(
       d_x, ldx, d_w, D, eps, add_unit_offset, d_y_opt, ldy, d_y_mapped_opt, ldm,
       d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64,
-      d_xq_mapped_opt, d_done_cnt, d_ready_flag_mapped, ready_tag);
+      d_xq_mapped_opt, d_done_cnt, d_ready_flag_mapped, ready_tag, use_ada);
 }
 
 inline void launch_glu_and_fitq_act(cudaStream_t stream,
@@ -3497,12 +3521,14 @@ inline void launch_glu_and_fitq_act(cudaStream_t stream,
                                     float* d_x_rot,
                                     float* d_x_sum,
                                     __half* d_x_rot_f16,
-                                    bool vtq_r64 = false) {
+                                    bool vtq_r64 = false,
+                                    bool allow_adapair = true) {
   const int total_blks = M * (n_slice / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
     k_glu_activate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64);
+        d_gate, d_up, M, n_slice, is_geglu, d_h_opt, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, use_ada);
   }
 }
 
@@ -3514,12 +3540,14 @@ inline void launch_sigmoid_gate_and_fitq_act(cudaStream_t stream,
                                              float* d_x_sum,
                                              __half* d_x_rot_f16,
                                              bool vtq_r64 = false,
-                                             int ld_gate = 0) {
+                                             int ld_gate = 0,
+                                             bool allow_adapair = true) {
   const int total_blks = M * (q_dim / 128);
   const int grid = std::min(1024, (total_blks + 7) / 8);
+  const bool use_ada = allow_adapair && vtq_r64 && vx::arch::ada::device_uses_adapair_s8(-1, stream);
   if (grid > 0) {
     k_sigmoid_gate_and_rot128<<<grid, 256, 0, stream>>>(
-        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, ld_gate);
+        d_attn_out, d_gate, M, q_dim, write_attn_out, d_xq, d_x_rot, d_x_sum, d_x_rot_f16, vtq_r64, ld_gate, use_ada);
   }
 }
 
@@ -4563,8 +4591,27 @@ inline void dispatch_vtq_linear_typed(cudaStream_t stream, const uint8_t* d_w, i
                                       int M, const OutSeg4& out_segs, bool accumulate,
                                       bool exact_fp32, bool allow_tc, bool force_wmma_fp16,
                                       void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                      bool is_qp = false) {
+                                      bool is_qp = false, bool allow_adapair = true) {
   if (N <= 0 || M <= 0) return;
+  if (allow_adapair && is_qp && !force_wmma_fp16 && vx::arch::ada::device_uses_adapair_s8(-1, stream)) {
+    if ((exact_fp32 || d_xq == nullptr || (!allow_tc && M > 1)) && d_x_rot != nullptr) {
+      const int grid = (N + 7) / 8;
+      vx::arch::ada::k_adapair_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
+          d_w, N, K, d_x_rot, M, out_segs, accumulate);
+      return;
+    }
+    if (d_xq != nullptr) {
+      if (M >= 128 && d_w_unpack_scratch != nullptr) {
+        drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      }
+      const auto sc = get_volta_splitk_scratch();
+      vx::arch::ada::launch_adapair_s8_linear_sm89<VTYPE, OutSeg4>(
+          stream, d_w, N, K, reinterpret_cast<const vx::arch::ada::AdapairAct128*>(d_xq), M,
+          out_segs, accumulate, sc.d_ws, sc.d_cnt, sc.max_splits, sc.max_rows, sc.ws_elems,
+          d_w_unpack_scratch, unpack_scratch_bytes);
+      return;
+    }
+  }
   if (exact_fp32) {
     const int grid = (N + 7) / 8;
     vtq_gpu::k_vtq_exact_fp32_gemv<VTYPE, OutSeg4><<<grid, 256, 0, stream>>>(
@@ -4861,7 +4908,7 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
                                         bool is_sp, bool prefer_two_term = false,
                                         bool pre_quant_nvfp4 = false) {
   if (N <= 0 || M <= 0) return;
-  if (exact_fp32 || !allow_tc || (!pre_quant_nvfp4 && d_x_f16 == nullptr) || (K & 63) != 0) {
+  if (exact_fp32 || !allow_tc || (K & 63) != 0) {
     const int grid = (N + 7) / 8;
     nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
         d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
@@ -4878,6 +4925,25 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
             d_w_unpack_scratch, unpack_scratch_bytes, two_term, pre_quant_nvfp4)) {
       return;
     }
+  }
+#if defined(CX_ARCH_PACK_ADA)
+  if (!device_supports_sm120a_fp4(stream) && M > 32 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+    const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
+    if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      if (vx::arch::ada::launch_ada_nvfp4_fp8_gemm(
+              stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+              d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
+        return;
+      }
+    }
+  }
+#endif
+  if (d_x_f16 == nullptr) {
+    const int grid = (N + 7) / 8;
+    nvfp4_gpu::k_nvfp4_exact_fp32_gemv<OutSeg4><<<grid, 256, 0, stream>>>(
+        d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
+    return;
   }
   if (M > 32 && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
@@ -4961,8 +5027,20 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch();
           if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+#if defined(CX_ARCH_PACK_ADA)
+            const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
+            if (ada_tel.is_ada_exact()) {
+              S1 = vx::arch::ada::plan_adaptive_split_k(
+                  N, K, 1, 32, 1, 64, ada_tel,
+                  std::min({sc.max_splits, max_s_m1, nb_split}), 4);
+            } else {
+              S1 = std::min({sc.max_splits, max_s_m1, nb_split,
+                             std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+            }
+#else
             S1 = std::min({sc.max_splits, max_s_m1, nb_split,
                            std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
+#endif
             d_ws = sc.d_ws;
             d_cnt = sc.d_cnt;
           }
@@ -5076,6 +5154,20 @@ inline void dispatch_mxfp_linear_sm120(cudaStream_t stream, uint32_t type, const
       return;
     }
   }
+#if defined(CX_ARCH_PACK_ADA)
+  if (is_fp8 && !exact_fp32 && allow_tc && M >= 16 && (K & 127) == 0 &&
+      !device_supports_sm120a_fp4(stream) && d_w_unpack_scratch != nullptr) {
+    const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
+    if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
+      drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
+      if (vx::arch::ada::launch_ada_mxfp8_fp8_gemm(
+              stream, d_w, rb, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
+              d_w_unpack_scratch, unpack_scratch_bytes)) {
+        return;
+      }
+    }
+  }
+#endif
   if (!exact_fp32 && allow_tc && M >= 16 && d_x_f16 != nullptr && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128 && (K & 31) == 0) {
     bool segs_aligned = true;
@@ -5139,7 +5231,7 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
                                           const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                           void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
                                           bool fitq_sp = false, bool prefer_two_term = false,
-                                          bool pre_quant_nvfp4 = false) {
+                                          bool pre_quant_nvfp4 = false, bool allow_adapair = true) {
   if (N <= 0 || M <= 0) return;
   if (type == static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4)) {
     dispatch_nvfp4_linear_sm120(stream, d_w, N, K, d_x, ldx, d_x_rot_f16, M, out_segs, accumulate,
@@ -5187,27 +5279,27 @@ inline void launch_dense_linear_segs_cuda(cudaStream_t stream, uint32_t type,
     switch (type) {
       case vx::quant::vtq::kVTQ_T2:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T2P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T2P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T3:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T3P5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T3P5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T4:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T4>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       case vx::quant::vtq::kVTQ_T5:
         dispatch_vtq_linear_typed<vx::quant::vtq::kVTQ_T5>(
-            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+            stream, d_w, N, K, d_xq, d_x_rot, d_x_rot_f16, M, out_segs, accumulate, exact_fp32, allow_tc, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp, allow_adapair);
         return;
       default:
         break;
@@ -5230,10 +5322,12 @@ inline void launch_dense_linear_cuda(cudaStream_t stream, uint32_t type,
                                      bool accumulate = false, bool exact_fp32 = false, bool allow_tc = true,
                                      const __half* d_x_rot_f16 = nullptr, bool force_wmma_fp16 = false,
                                      void* d_w_unpack_scratch = nullptr, size_t unpack_scratch_bytes = 0,
-                                     bool fitq_sp = false) {
+                                     bool fitq_sp = false, bool allow_adapair = true,
+                                     float out_scale = 1.0f) {
   launch_dense_linear_segs_cuda(stream, type, d_w, rb, N, K, d_x, ldx, d_xq, d_x_rot, d_x_sum,
-                                M, OutSeg4::single(d_y, N, ldy), accumulate, exact_fp32, allow_tc,
-                                d_x_rot_f16, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes, fitq_sp);
+                                M, OutSeg4::single(d_y, N, ldy, out_scale), accumulate, exact_fp32, allow_tc,
+                                d_x_rot_f16, force_wmma_fp16, d_w_unpack_scratch, unpack_scratch_bytes,
+                                fitq_sp, false, false, allow_adapair);
 }
 
 }  // namespace axd::kern::gpu
