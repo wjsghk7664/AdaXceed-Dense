@@ -2900,6 +2900,86 @@ int run_gpu_kcheck(int device) {
                     ok_nv_f8 ? "PASS" : "FAIL", aM, aN, aK, launched_fp8 ? 1 : 0, st_nv.cos, st_nv.rel_l2);
         if (d_wnv) (void)cudaFree(d_wnv);
         if (d_sc) (void)cudaFree(d_sc);
+
+        // 2b) Thorough Zero-Scratch Fused NVFP4->E4M3 QMMA parity:
+        //     Case A: M=65, N=192 (BM=64, NVFP4-SP aligned, M-tail)
+        //     Case B: M=140, N=133 (BM=128/64, NVFP4-SP non-8-aligned tail rows)
+        //     Case C: M=80, N=133 (canonical 36B non-SP, accumulate=true)
+        struct FusedCase { int M; int N; bool is_sp; bool acc; };
+        const FusedCase fcases[3] = {{65, 192, true, false}, {140, 133, true, false}, {80, 133, false, true}};
+        bool ok_fus = true;
+        double min_fus_cos = 1.0;
+        double max_fus_rel = 0.0;
+        const int fK = 512;
+        const int fNb64 = fK / 64;
+        const uint32_t fnv_tp = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+        const size_t fnv_rb = vx::quant::row_bytes(fnv_tp, fK);
+        void* d_fsc = nullptr;
+        const size_t fsc_bytes = 512ull * 1024;  // Deliberately tiny 512 KiB scratch -> proves 0 B weight scratch!
+        bool fcu_ok = ada_ck(cudaMalloc(&d_fsc, fsc_bytes), "malloc d_fsc");
+        for (const auto& fc : fcases) {
+          if (!fcu_ok) break;
+          std::vector<float> hx(static_cast<size_t>(fc.M) * fK);
+          for (size_t i = 0; i < hx.size(); ++i) {
+            hx[i] = 0.55f * std::sin(0.019f * static_cast<float>(i + 5)) +
+                    0.25f * std::cos(0.037f * static_cast<float>(i + 11));
+          }
+          std::vector<uint8_t> hw_can(static_cast<size_t>(fc.N) * fnv_rb);
+          for (int r = 0; r < fc.N; ++r) {
+            for (int b = 0; b < fNb64; ++b) {
+              uint8_t* blk = hw_can.data() + static_cast<size_t>(r) * fnv_rb + static_cast<size_t>(b) * 36;
+              for (int sb = 0; sb < 4; ++sb) blk[sb] = static_cast<uint8_t>(0x28u + ((r * 3 + b * 5 + sb * 7) & 0x27u));
+              for (int i = 0; i < 32; ++i) blk[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+            }
+          }
+          std::vector<uint8_t> hw_dev = hw_can;
+          if (fc.is_sp) {
+            hw_dev.assign(hw_can.size(), 0u);
+            const std::pair<const uint8_t*, int> seg{hw_can.data(), fc.N};
+            kern::nvfp4_gpu::pack_nvfp4_concat_sp(std::span<const std::pair<const uint8_t*, int>>(&seg, 1),
+                                                  fnv_rb, hw_dev.data(), fNb64);
+          }
+          std::vector<float> hy_init(static_cast<size_t>(fc.M) * fc.N, 0.0f);
+          if (fc.acc) {
+            for (size_t i = 0; i < hy_init.size(); ++i) hy_init[i] = 0.25f * std::cos(0.013f * static_cast<float>(i + 1));
+          }
+          uint8_t* d_fw = nullptr;
+          float *d_fx = nullptr, *d_fy_ref = nullptr, *d_fy_fus = nullptr;
+          fcu_ok &= ada_ck(cudaMalloc(&d_fw, hw_dev.size() + 64), "malloc d_fw");
+          fcu_ok &= ada_ck(cudaMalloc(&d_fx, hx.size() * sizeof(float)), "malloc d_fx");
+          fcu_ok &= ada_ck(cudaMalloc(&d_fy_ref, hy_init.size() * sizeof(float)), "malloc d_fy_ref");
+          fcu_ok &= ada_ck(cudaMalloc(&d_fy_fus, hy_init.size() * sizeof(float)), "malloc d_fy_fus");
+          if (fcu_ok) {
+            fcu_ok &= ada_ck(cudaMemcpy(d_fw, hw_dev.data(), hw_dev.size(), cudaMemcpyHostToDevice), "h2d fw");
+            fcu_ok &= ada_ck(cudaMemcpy(d_fx, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d fx");
+            fcu_ok &= ada_ck(cudaMemcpy(d_fy_ref, hy_init.data(), hy_init.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d fy_ref");
+            fcu_ok &= ada_ck(cudaMemcpy(d_fy_fus, hy_init.data(), hy_init.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d fy_fus");
+            kern::nvfp4_gpu::k_nvfp4_exact_fp32_gemv<kern::gpu::OutSeg4><<<(fc.N + 7) / 8, 256>>>(
+                d_fw, fc.N, fK, d_fx, fK, fc.M, kern::gpu::OutSeg4::single(d_fy_ref, fc.N, fc.N), fc.acc, fc.is_sp);
+            const bool lf = vx::arch::ada::launch_ada_nvfp4_fused_fp8_gemm(
+                nullptr, d_fw, fc.N, fK, nullptr, d_fx, fK, fc.M,
+                kern::gpu::OutSeg4::single(d_fy_fus, fc.N, fc.N), fc.acc, d_fsc, fsc_bytes, fc.is_sp);
+            fcu_ok &= ada_ck(cudaGetLastError(), "fused nvfp4 fp8 launch");
+            fcu_ok &= ada_ck(cudaDeviceSynchronize(), "fused nvfp4 fp8 sync");
+            std::vector<float> h_ref(hy_init.size()), h_fus(hy_init.size());
+            if (fcu_ok) {
+              fcu_ok &= ada_ck(cudaMemcpy(h_ref.data(), d_fy_ref, h_ref.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h fref");
+              fcu_ok &= ada_ck(cudaMemcpy(h_fus.data(), d_fy_fus, h_fus.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h ffus");
+            }
+            const auto st_fc = eval_vec_match(h_ref, h_fus);
+            min_fus_cos = std::min(min_fus_cos, st_fc.cos);
+            max_fus_rel = std::max(max_fus_rel, st_fc.rel_l2);
+            if (!fcu_ok || !lf || !vec_match_ok(st_fc, 0.996, 0.10)) ok_fus = false;
+          }
+          if (d_fw) (void)cudaFree(d_fw);
+          if (d_fx) (void)cudaFree(d_fx);
+          if (d_fy_ref) (void)cudaFree(d_fy_ref);
+          if (d_fy_fus) (void)cudaFree(d_fy_fus);
+        }
+        if (d_fsc) (void)cudaFree(d_fsc);
+        if (!ok_fus && fcu_ok) ++failures;
+        std::printf(" [%s] Ada Fused Zero-Scratch NVFP4->E4M3 QMMA (SP/Tail/Canon, M=65/140/80, 512KiB sc): min_cos=%.6f, max_relL2=%.2e\n",
+                    ok_fus ? "PASS" : "FAIL", min_fus_cos, max_fus_rel);
       }
     }
 
@@ -3229,6 +3309,170 @@ int run_gpu_kcheck(int device) {
       if (d_fv) (void)cudaFree(d_fv);
       if (d_fks) (void)cudaFree(d_fks);
       if (d_fvs) (void)cudaFree(d_fvs);
+    }
+
+    // 6) Verify Ada `k_nvfp4_sp_m1_2st_sm89` (2-ST/warp 64 rows/CTA, S=1 & S=4 Split-K, aligned N=192 & tail N=133)
+    //    + bit-exact fused `k_postnorm_res_rmsnorm_f16` / `k_rmsnorm_rows(..., y_f16)` / `k_glu_activate(..., y_f16)`!
+    {
+      const int n_cases[2] = {192, 133};
+      const int m1K = 512;
+      bool ok_m1_2st = true;
+      double worst_cos = 1.0;
+      float worst_sk = 0.0f;
+      std::vector<float> hx_f32(static_cast<size_t>(m1K));
+      std::vector<__half> hx_f16(static_cast<size_t>(m1K));
+      for (int k = 0; k < m1K; ++k) {
+        hx_f32[static_cast<size_t>(k)] = 0.35f * std::sin(0.031f * static_cast<float>(k + 1));
+        hx_f16[static_cast<size_t>(k)] = __float2half_rn(hx_f32[static_cast<size_t>(k)]);
+        hx_f32[static_cast<size_t>(k)] = __half2float(hx_f16[static_cast<size_t>(k)]);
+      }
+      __half* d_m1x = nullptr;
+      (void)cudaMalloc(&d_m1x, hx_f16.size() * sizeof(__half));
+      (void)cudaMemcpy(d_m1x, hx_f16.data(), hx_f16.size() * sizeof(__half), cudaMemcpyHostToDevice);
+      const uint32_t nv_tp = static_cast<uint32_t>(vx::GgmlType::GGML_NVFP4);
+      const size_t nv_rb = vx::quant::row_bytes(nv_tp, m1K);
+
+      for (int m1N : n_cases) {
+        std::vector<uint8_t> w_can(static_cast<size_t>(m1N) * nv_rb);
+        const int nb64 = m1K / 64;
+        for (int r = 0; r < m1N; ++r) {
+          for (int b = 0; b < nb64; ++b) {
+            uint8_t* blk = w_can.data() + static_cast<size_t>(r) * nv_rb + static_cast<size_t>(b) * 36;
+            for (int sb = 0; sb < 4; ++sb) blk[sb] = static_cast<uint8_t>(0x30u + ((r + b + sb) & 0x1Fu));
+            for (int i = 0; i < 32; ++i) blk[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+          }
+        }
+        std::vector<float> y_ref(static_cast<size_t>(m1N), 0.0f);
+        std::vector<float> row_deq(static_cast<size_t>(m1K));
+        for (int r = 0; r < m1N; ++r) {
+          vx::quant::dequant_row_scaled(nv_tp, w_can.data() + static_cast<size_t>(r) * nv_rb, m1K, 1.0f, row_deq.data());
+          double acc = 0.0;
+          for (int k = 0; k < m1K; ++k) acc += static_cast<double>(row_deq[static_cast<size_t>(k)]) * hx_f32[static_cast<size_t>(k)];
+          y_ref[static_cast<size_t>(r)] = static_cast<float>(acc);
+        }
+        std::vector<uint8_t> w_sp(w_can.size(), 0u);
+        const std::pair<const uint8_t*, int> seg{w_can.data(), m1N};
+        kern::nvfp4_gpu::pack_nvfp4_concat_sp(std::span<const std::pair<const uint8_t*, int>>(&seg, 1),
+                                              nv_rb, w_sp.data(), nb64);
+        uint8_t* d_wsp = nullptr;
+        float *d_y1 = nullptr, *d_y4 = nullptr, *d_ws = nullptr;
+        unsigned int* d_cnt = nullptr;
+        (void)cudaMalloc(&d_wsp, w_sp.size() + 64);
+        (void)cudaMalloc(&d_y1, static_cast<size_t>(m1N) * sizeof(float));
+        (void)cudaMalloc(&d_y4, static_cast<size_t>(m1N) * sizeof(float));
+        (void)cudaMalloc(&d_ws, 4ull * static_cast<size_t>(m1N) * sizeof(float));
+        (void)cudaMalloc(&d_cnt, static_cast<size_t>((m1N + 15) / 16) * sizeof(unsigned int));
+        (void)cudaMemset(d_cnt, 0, static_cast<size_t>((m1N + 15) / 16) * sizeof(unsigned int));
+        (void)cudaMemcpy(d_wsp, w_sp.data(), w_sp.size(), cudaMemcpyHostToDevice);
+
+        vx::arch::ada::launch_ada_nvfp4_sp_m1_2st_sm89<kern::gpu::OutSeg4>(
+            nullptr, d_wsp, m1N, m1K, d_m1x, kern::gpu::OutSeg4::single(d_y1, m1N, m1N), false, 1, nullptr, nullptr);
+        vx::arch::ada::launch_ada_nvfp4_sp_m1_2st_sm89<kern::gpu::OutSeg4>(
+            nullptr, d_wsp, m1N, m1K, d_m1x, kern::gpu::OutSeg4::single(d_y4, m1N, m1N), false, 4, d_ws, d_cnt);
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+          ok_m1_2st = false;
+        }
+        std::vector<float> hy1(static_cast<size_t>(m1N)), hy4(static_cast<size_t>(m1N));
+        (void)cudaMemcpy(hy1.data(), d_y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hy4.data(), d_y4, hy4.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const auto st1 = eval_vec_match(y_ref, hy1);
+        const auto st4 = eval_vec_match(y_ref, hy4);
+        float sk_diff = 0.0f;
+        for (int r = 0; r < m1N; ++r) sk_diff = std::max(sk_diff, std::fabs(hy1[static_cast<size_t>(r)] - hy4[static_cast<size_t>(r)]));
+        worst_cos = std::min({worst_cos, st1.cos, st4.cos});
+        worst_sk = std::max(worst_sk, sk_diff);
+        if (!vec_match_ok(st1, 0.99995, 5e-3) || !vec_match_ok(st4, 0.99995, 5e-3) || sk_diff > 1e-3f) {
+          ok_m1_2st = false;
+        }
+
+        // Also verify high-occupancy 16-row/CTA M=1 NVFP4-SP kernel (S=1 & S=4, aligned & tail)!
+        (void)cudaMemset(d_cnt, 0, static_cast<size_t>((m1N + 15) / 16) * sizeof(unsigned int));
+        vx::arch::ada::launch_ada_nvfp4_sp_m1_16r_sm89<kern::gpu::OutSeg4>(
+            nullptr, d_wsp, m1N, m1K, d_m1x, kern::gpu::OutSeg4::single(d_y1, m1N, m1N), false, 1, nullptr, nullptr);
+        vx::arch::ada::launch_ada_nvfp4_sp_m1_16r_sm89<kern::gpu::OutSeg4>(
+            nullptr, d_wsp, m1N, m1K, d_m1x, kern::gpu::OutSeg4::single(d_y4, m1N, m1N), false, 4, d_ws, d_cnt);
+        if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+          ok_m1_2st = false;
+        }
+        (void)cudaMemcpy(hy1.data(), d_y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        (void)cudaMemcpy(hy4.data(), d_y4, hy4.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        const auto st16_1 = eval_vec_match(y_ref, hy1);
+        const auto st16_4 = eval_vec_match(y_ref, hy4);
+        float sk16_diff = 0.0f;
+        for (int r = 0; r < m1N; ++r) sk16_diff = std::max(sk16_diff, std::fabs(hy1[static_cast<size_t>(r)] - hy4[static_cast<size_t>(r)]));
+        worst_cos = std::min({worst_cos, st16_1.cos, st16_4.cos});
+        worst_sk = std::max(worst_sk, sk16_diff);
+        if (!vec_match_ok(st16_1, 0.99995, 5e-3) || !vec_match_ok(st16_4, 0.99995, 5e-3) || sk16_diff > 1e-3f) {
+          ok_m1_2st = false;
+        }
+        (void)cudaFree(d_wsp); (void)cudaFree(d_y1); (void)cudaFree(d_y4); (void)cudaFree(d_ws); (void)cudaFree(d_cnt);
+      }
+      (void)cudaFree(d_m1x);
+      if (!ok_m1_2st) ++failures;
+      std::printf(" [%s] Ada NVFP4-SP M=1 2-ST & 16-row (N=192 & tail N=133, S=1 & S=4): min_cos=%.7f, max_sk_diff=%.2e\n",
+                  ok_m1_2st ? "PASS" : "FAIL", worst_cos, worst_sk);
+
+      // Verify fused `k_postnorm_res_rmsnorm_f16` matches separate `k_sublayer_postnorm_residual` + `k_rmsnorm_rows` + cast!
+      const int fD = 512, fRows = 4;
+      std::vector<float> h_res(static_cast<size_t>(fRows) * fD), h_sub(static_cast<size_t>(fRows) * fD);
+      std::vector<float> h_pw(static_cast<size_t>(fD)), h_nw(static_cast<size_t>(fD));
+      const float h_sc = 0.875f;
+      for (size_t i = 0; i < h_res.size(); ++i) {
+        h_res[i] = 0.7f * std::sin(0.017f * static_cast<float>(i + 1));
+        h_sub[i] = 0.5f * std::cos(0.023f * static_cast<float>(i + 3));
+      }
+      for (int i = 0; i < fD; ++i) {
+        h_pw[static_cast<size_t>(i)] = 0.1f * std::sin(0.011f * static_cast<float>(i));
+        h_nw[static_cast<size_t>(i)] = 0.1f * std::cos(0.013f * static_cast<float>(i));
+      }
+      float *d_r_ref = nullptr, *d_r_fus = nullptr, *d_sub = nullptr, *d_pw = nullptr, *d_nw = nullptr, *d_sc = nullptr;
+      float *d_y_ref = nullptr, *d_y_fus = nullptr;
+      __half *d_h_ref = nullptr, *d_h_fus = nullptr;
+      (void)cudaMalloc(&d_r_ref, h_res.size() * sizeof(float));
+      (void)cudaMalloc(&d_r_fus, h_res.size() * sizeof(float));
+      (void)cudaMalloc(&d_sub, h_sub.size() * sizeof(float));
+      (void)cudaMalloc(&d_pw, h_pw.size() * sizeof(float));
+      (void)cudaMalloc(&d_nw, h_nw.size() * sizeof(float));
+      (void)cudaMalloc(&d_sc, sizeof(float));
+      (void)cudaMalloc(&d_y_ref, h_res.size() * sizeof(float));
+      (void)cudaMalloc(&d_y_fus, h_res.size() * sizeof(float));
+      (void)cudaMalloc(&d_h_ref, h_res.size() * sizeof(__half));
+      (void)cudaMalloc(&d_h_fus, h_res.size() * sizeof(__half));
+      (void)cudaMemcpy(d_r_ref, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_r_fus, h_res.data(), h_res.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_sub, h_sub.data(), h_sub.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_pw, h_pw.data(), h_pw.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), cudaMemcpyHostToDevice);
+      (void)cudaMemcpy(d_sc, &h_sc, sizeof(float), cudaMemcpyHostToDevice);
+
+      kern::gpu::k_sublayer_postnorm_residual<<<fRows, 256>>>(
+          d_r_ref, fD, d_sub, fD, nullptr, 0, d_pw, d_sc, fD, 1e-6f, true);
+      kern::gpu::k_rmsnorm_rows<<<fRows, 256>>>(
+          d_r_ref, fD, d_nw, fD, 1e-6f, true, d_y_ref, fD, nullptr, 0, d_h_ref);
+      kern::gpu::k_postnorm_res_rmsnorm_f16<<<fRows, 256>>>(
+          d_r_fus, fD, d_sub, fD, nullptr, 0, d_pw, d_sc, d_nw, fD, 1e-6f, 1e-6f, true, d_y_fus, fD, d_h_fus);
+      (void)cudaDeviceSynchronize();
+      std::vector<float> hr1(h_res.size()), hr2(h_res.size()), hy1(h_res.size()), hy2(h_res.size());
+      std::vector<__half> hh1(h_res.size()), hh2(h_res.size());
+      (void)cudaMemcpy(hr1.data(), d_r_ref, hr1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hr2.data(), d_r_fus, hr2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hy1.data(), d_y_ref, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hy2.data(), d_y_fus, hy2.size() * sizeof(float), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hh1.data(), d_h_ref, hh1.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+      (void)cudaMemcpy(hh2.data(), d_h_fus, hh2.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+      float max_rd = 0.0f, max_yd = 0.0f, max_hd = 0.0f;
+      for (size_t i = 0; i < h_res.size(); ++i) {
+        max_rd = std::max(max_rd, std::fabs(hr1[i] - hr2[i]));
+        max_yd = std::max(max_yd, std::fabs(hy1[i] - hy2[i]));
+        max_hd = std::max(max_hd, std::fabs(__half2float(hh1[i]) - __half2float(hh2[i])));
+      }
+      const bool ok_fus = (max_rd < 1e-6f) && (max_yd < 1e-6f) && (max_hd == 0.0f);
+      if (!ok_fus) ++failures;
+      std::printf(" [%s] Fused PostNorm+Res+RMSNorm+FP16 (M=%d, D=%d): res_diff=%.1e, y_diff=%.1e, f16_diff=%.1e\n",
+                  ok_fus ? "PASS" : "FAIL", fRows, fD, max_rd, max_yd, max_hd);
+      (void)cudaFree(d_r_ref); (void)cudaFree(d_r_fus); (void)cudaFree(d_sub);
+      (void)cudaFree(d_pw); (void)cudaFree(d_nw); (void)cudaFree(d_sc);
+      (void)cudaFree(d_y_ref); (void)cudaFree(d_y_fus); (void)cudaFree(d_h_ref); (void)cudaFree(d_h_fus);
     }
 
     (void)cudaFree(d_ax); (void)cudaFree(d_axrot); (void)cudaFree(d_axq);

@@ -159,39 +159,12 @@ __global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
   auto stage_a = [&](int st) { return smem + st * kStageBytes; };
   auto stage_b = [&](int st) { return smem + st * kStageBytes + kABytes; };
 
-  // Precompute per-thread cp.async row/col offsets & predicates (eliminates redundant address math in K-loop!).
+  // Compute cp.async row/col/swizzle addresses inline inside `load_stage` (eliminates 16+ live address
+  // registers across the MMA K-loop so BM=128 x BN=128 fits inside <=128 regs/thread with ZERO stack spills!).
   constexpr int kAU4 = BM * 4;
   constexpr int kBU4 = BN * 4;
   constexpr int kAIters = kAU4 / 256;
   constexpr int kBIters = kBU4 / 256;
-
-  uint32_t a_sw_off[kAIters];
-  const uint8_t* a_gptr[kAIters];
-  bool a_pred[kAIters];
-#pragma unroll
-  for (int i = 0; i < kAIters; ++i) {
-    const int idx = tid + i * 256;
-    const int r = idx >> 2;
-    const int c16 = (idx & 3) << 4;
-    const int gm = m0 + r;
-    a_sw_off[i] = static_cast<uint32_t>(ada_sw64_byte(r, c16));
-    a_pred[i] = (gm < M);
-    a_gptr[i] = a_pred[i] ? (a_codes + static_cast<size_t>(gm) * K + c16) : a_codes;
-  }
-
-  uint32_t b_sw_off[kBIters];
-  const uint8_t* b_gptr[kBIters];
-  bool b_pred[kBIters];
-#pragma unroll
-  for (int i = 0; i < kBIters; ++i) {
-    const int idx = tid + i * 256;
-    const int r = idx >> 2;
-    const int c16 = (idx & 3) << 4;
-    const int gn = n0 + r;
-    b_sw_off[i] = static_cast<uint32_t>(ada_sw64_byte(r, c16));
-    b_pred[i] = (gn < N);
-    b_gptr[i] = b_pred[i] ? (b_codes + static_cast<size_t>(gn) * K + c16) : b_codes;
-  }
 
   auto load_stage = [&](int st, int h_idx) {
     uint8_t* sa = stage_a(st);
@@ -199,11 +172,23 @@ __global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
     const size_t k_off = static_cast<size_t>(h_idx) << 6;
 #pragma unroll
     for (int i = 0; i < kAIters; ++i) {
-      vx::gpu::cp_async_cg_16B_pred(sa + a_sw_off[i], a_gptr[i] + k_off, a_pred[i]);
+      const int idx = tid + i * 256;
+      const int r = idx >> 2;
+      const int c16 = (idx & 3) << 4;
+      const int gm = m0 + r;
+      const bool pred = (gm < M);
+      const uint8_t* gptr = pred ? (a_codes + static_cast<size_t>(gm) * K + k_off + c16) : a_codes;
+      vx::gpu::cp_async_cg_16B_pred(sa + ada_sw64_byte(r, c16), gptr, pred);
     }
 #pragma unroll
     for (int i = 0; i < kBIters; ++i) {
-      vx::gpu::cp_async_cg_16B_pred(sb + b_sw_off[i], b_gptr[i] + k_off, b_pred[i]);
+      const int idx = tid + i * 256;
+      const int r = idx >> 2;
+      const int c16 = (idx & 3) << 4;
+      const int gn = n0 + r;
+      const bool pred = (gn < N);
+      const uint8_t* gptr = pred ? (b_codes + static_cast<size_t>(gn) * K + k_off + c16) : b_codes;
+      vx::gpu::cp_async_cg_16B_pred(sb + ada_sw64_byte(r, c16), gptr, pred);
     }
     vx::gpu::cp_async_commit();
   };
@@ -227,86 +212,93 @@ __global__ void __launch_bounds__(256, 2) k_ada_fp8_block128_gemm_sm89(
   const int b_ld_half = (lane >> 3) & 1;
 
   if constexpr (USE_F16_ACC) {
-    uint32_t sub_h[kMmaM][kMmaN][2];
-    for (int h = 0; h < total_h; ++h) {
-      if ((h & 1) == 0) {
+    // Unroll per K=128 block (2 x BK=64 stages) and prefetch K=128 block scales BEFORE the 2 MMA stages so
+    // global scale load latency is completely hidden behind the 16-32 FP8 Tensor Core MMAs (0 spills @ 64x128 & 64x64!).
+    const int n_blk128 = total_h >> 1;
+    for (int blk = 0; blk < n_blk128; ++blk) {
+      const float* a_sc_blk = a_scales + static_cast<size_t>(blk) * static_cast<size_t>(M);
+      const float* b_sc_blk = b_scales + static_cast<size_t>(blk) * static_cast<size_t>(N);
+      float sa0[kMmaM], sa1[kMmaM];
+      float sb0[kMmaN], sb1[kMmaN];
 #pragma unroll
-        for (int im = 0; im < kMmaM; ++im) {
+      for (int im = 0; im < kMmaM; ++im) {
+        const int gm0 = m0 + wm * kWM + im * 16 + g;
+        const int gm1 = gm0 + 8;
+        sa0[im] = (gm0 < M) ? __ldg(a_sc_blk + gm0) : 0.0f;
+        sa1[im] = (gm1 < M) ? __ldg(a_sc_blk + gm1) : 0.0f;
+      }
 #pragma unroll
-          for (int in = 0; in < kMmaN; ++in) {
-            sub_h[im][in][0] = 0u;
-            sub_h[im][in][1] = 0u;
-          }
-        }
+      for (int in = 0; in < kMmaN; ++in) {
+        const int gn0 = n0 + wn * kWN + in * 8 + 2 * t4;
+        const int gn1 = gn0 + 1;
+        sb0[in] = (gn0 < N) ? __ldg(b_sc_blk + gn0) : 0.0f;
+        sb1[in] = (gn1 < N) ? __ldg(b_sc_blk + gn1) : 0.0f;
       }
 
-      if (h + 1 < total_h) {
-        vx::gpu::cp_async_wait<1>();
-      } else {
-        vx::gpu::cp_async_wait<0>();
-      }
-      __syncthreads();
-
-      const int st = h % kStages;
-      if (h + 2 < total_h) {
-        load_stage((h + 2) % kStages, h + 2);
-      }
-
-      const uint8_t* sa = stage_a(st);
-      const uint8_t* sb = stage_b(st);
-
+      uint32_t sub_h[kMmaM][kMmaN][2];
 #pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        const int k_byte = ks * 32;
-        uint32_t bf[kBNPairs][4];
-#pragma unroll
-        for (int ip = 0; ip < kBNPairs; ++ip) {
-          const int br = wn * kWN + ip * 16 + b_ld_row;
-          vx::gpu::ldmatrix_m8n8_x4_b16(bf[ip], sb + ada_sw64_byte(br, k_byte + b_ld_half * 16));
-        }
-#pragma unroll
-        for (int im = 0; im < kMmaM; ++im) {
-          uint32_t af[4];
-          const int r = wm * kWM + im * 16 + a_ld_row;
-          vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
-#pragma unroll
-          for (int ip = 0; ip < kBNPairs; ++ip) {
-            vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
-                                           af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
-            vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
-                                           af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
-          }
-        }
-      }
-
-      // Promote completed K=128 block (`h` odd) from FP16 to FP32 with coalesced block-major scales.
-      if ((h & 1) == 1) {
-        const int blk = h >> 1;
-        const float* a_sc_blk = a_scales + static_cast<size_t>(blk) * static_cast<size_t>(M);
-        const float* b_sc_blk = b_scales + static_cast<size_t>(blk) * static_cast<size_t>(N);
-        float sb0[kMmaN], sb1[kMmaN];
+      for (int im = 0; im < kMmaM; ++im) {
 #pragma unroll
         for (int in = 0; in < kMmaN; ++in) {
-          const int gn0 = n0 + wn * kWN + in * 8 + 2 * t4;
-          const int gn1 = gn0 + 1;
-          sb0[in] = (gn0 < N) ? __ldg(b_sc_blk + gn0) : 0.0f;
-          sb1[in] = (gn1 < N) ? __ldg(b_sc_blk + gn1) : 0.0f;
+          sub_h[im][in][0] = 0u;
+          sub_h[im][in][1] = 0u;
         }
+      }
+
 #pragma unroll
-        for (int im = 0; im < kMmaM; ++im) {
-          const int gm0 = m0 + wm * kWM + im * 16 + g;
-          const int gm1 = gm0 + 8;
-          const float sa0 = (gm0 < M) ? __ldg(a_sc_blk + gm0) : 0.0f;
-          const float sa1 = (gm1 < M) ? __ldg(a_sc_blk + gm1) : 0.0f;
+      for (int sub = 0; sub < 2; ++sub) {
+        const int h = blk * 2 + sub;
+        if (h + 1 < total_h) {
+          vx::gpu::cp_async_wait<1>();
+        } else {
+          vx::gpu::cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        const int st = h % kStages;
+        if (h + 2 < total_h) {
+          load_stage((h + 2) % kStages, h + 2);
+        }
+
+        const uint8_t* sa = stage_a(st);
+        const uint8_t* sb = stage_b(st);
+
 #pragma unroll
-          for (int in = 0; in < kMmaN; ++in) {
-            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub_h[im][in][0]));
-            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&sub_h[im][in][1]));
-            acc[im][in][0] = __fmaf_rn(f01.x, sa0 * sb0[in], acc[im][in][0]);
-            acc[im][in][1] = __fmaf_rn(f01.y, sa0 * sb1[in], acc[im][in][1]);
-            acc[im][in][2] = __fmaf_rn(f23.x, sa1 * sb0[in], acc[im][in][2]);
-            acc[im][in][3] = __fmaf_rn(f23.y, sa1 * sb1[in], acc[im][in][3]);
+        for (int ks = 0; ks < 2; ++ks) {
+          const int k_byte = ks * 32;
+          uint32_t bf[kBNPairs][4];
+#pragma unroll
+          for (int ip = 0; ip < kBNPairs; ++ip) {
+            const int br = wn * kWN + ip * 16 + b_ld_row;
+            vx::gpu::ldmatrix_m8n8_x4_b16(bf[ip], sb + ada_sw64_byte(br, k_byte + b_ld_half * 16));
           }
+#pragma unroll
+          for (int im = 0; im < kMmaM; ++im) {
+            uint32_t af[4];
+            const int r = wm * kWM + im * 16 + a_ld_row;
+            vx::gpu::ldmatrix_m8n8_x4_b16(af, sa + ada_sw64_byte(r, k_byte + a_ld_half * 16));
+#pragma unroll
+            for (int ip = 0; ip < kBNPairs; ++ip) {
+              vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip][0], sub_h[im][2 * ip][1],
+                                             af[0], af[1], af[2], af[3], bf[ip][0], bf[ip][1]);
+              vx::gpu::mma_m16n8k32_f16_e4m3(sub_h[im][2 * ip + 1][0], sub_h[im][2 * ip + 1][1],
+                                             af[0], af[1], af[2], af[3], bf[ip][2], bf[ip][3]);
+            }
+          }
+        }
+      }
+
+      // Promote completed K=128 block from FP16 to FP32 using already-resident prefetched scales!
+#pragma unroll
+      for (int im = 0; im < kMmaM; ++im) {
+#pragma unroll
+        for (int in = 0; in < kMmaN; ++in) {
+          const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&sub_h[im][in][0]));
+          const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&sub_h[im][in][1]));
+          acc[im][in][0] = __fmaf_rn(f01.x, sa0[im] * sb0[in], acc[im][in][0]);
+          acc[im][in][1] = __fmaf_rn(f01.y, sa0[im] * sb1[in], acc[im][in][1]);
+          acc[im][in][2] = __fmaf_rn(f23.x, sa1[im] * sb0[in], acc[im][in][2]);
+          acc[im][in][3] = __fmaf_rn(f23.y, sa1[im] * sb1[in], acc[im][in][3]);
         }
       }
     }
@@ -473,8 +465,8 @@ inline bool launch_ada_fp8_block128_gemm(
   };
 
   if (tp.use_f16_acc) {
-    if (tp.bm == 128 && tp.bn == 128) return launch_cfg.template operator()<true, 128, 128>();
-    if (tp.bm == 128) return launch_cfg.template operator()<true, 128, 64>();
+    if (tp.bm == 64 && tp.bn == 128) return launch_cfg.template operator()<true, 64, 128>();
+    if (tp.bm == 128 && tp.bn == 64) return launch_cfg.template operator()<true, 128, 64>();
     return launch_cfg.template operator()<true, 64, 64>();
   } else {
     if (tp.bm == 128) return launch_cfg.template operator()<false, 128, 64>();

@@ -218,6 +218,23 @@ inline bool device_uses_ada_fp8_gemm(int dev = -1, cudaStream_t stream = nullptr
 #endif
 }
 
+// Single source of truth for whether `NVFP4` at batch `M` routes to Ada FP8 GEMM (vs direct fused `k_nvfp4_sp_tc`).
+// Shared by `hybrid_engine.cu`, `dflash_drafter.cu`, and `gpu_fitq_sm86.cuh` so activation casting never diverges!
+inline bool device_uses_ada_nvfp4_fp8_for_m(int M, int dev = -1, cudaStream_t stream = nullptr) {
+#if defined(CX_ARCH_PACK_ADA)
+  const auto tel = query_ada_telemetry(dev, stream);
+  const auto& env = cached_ada_env_config();
+  if (!ada_feature_enabled(env.enable_ada_pack, env.enable_nvfp4_fp8,
+                           tel.is_ada_exact() && tel.compiled_has_fp8)) {
+    return false;
+  }
+  return M >= plan_nvfp4_fp8_min_m(tel, env);
+#else
+  (void)M; (void)dev; (void)stream;
+  return false;
+#endif
+}
+
 // Per-device L2 persisting cache limit setup (runs at most once per device, never inside CUDA Graph capture).
 inline bool ensure_l2_persist_limit(int dev, size_t limit_bytes, cudaStream_t stream) {
   if (dev < 0 || dev >= vx::gpu::kMaxDeviceContexts || limit_bytes == 0) return false;

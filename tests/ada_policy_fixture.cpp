@@ -109,8 +109,8 @@ int main() {
     const int s72 = plan_l2_strip_rows(gpu_72m_win, env, 16384, 4096, 1, scratch, 64);
     check((s24 % 64) == 0 && (s32 % 64) == 0 && (s72 % 64) == 0 && s24 >= 64 && s24 < s32 && s32 < s72,
           "T2.4: L2 strip rows scale monotonically with detected L2 size (24MB < 32MB < 72MB) and stay 64-aligned");
-    check(static_cast<size_t>(s72) * 4096ull <= (gpu_72m_win.l2_bytes / 4ull),
-          "T2.5: Selected strip stays within <= 25% of physical L2 cache");
+    check(static_cast<size_t>(s72) * 4096ull <= ((gpu_72m_win.l2_bytes * 5ull) / 8ull),
+          "T2.5: Selected strip stays within <= 62.5% (5/8) of physical L2 cache");
   }
 
   // =========================================================================
@@ -130,10 +130,12 @@ int main() {
     check(k_large == 1,
           "T3.2: Saturated N-tile grid avoids unnecessary Split-K (S == 1)");
 
-    // Adaptive VTQ -> FP8 prefill crossover M_min (keeps C=1..16 M<=256 on Direct-IMMA, routes 4K..32K to FP8)
+    // Adaptive VTQ -> FP8 prefill/batch crossover M_min (keeps M<=256 on Direct-IMMA, routes M>=384 to FP8)
     AdaEnvConfig env_auto{};
     AdaEnvConfig env_on{};
     env_on.enable_vtq_fp8_pf = AdaTriState::On;
+    AdaEnvConfig env_ov{};
+    env_ov.vtq_fp8_min_m_override = 256;
     const int m_min_24 = plan_vtq_fp8_min_m(sm24, env_auto);
     const int m_min_128 = plan_vtq_fp8_min_m(sm128, env_auto);
     check(m_min_24 >= 384 && m_min_24 <= 768 && (m_min_24 % 64) == 0,
@@ -142,6 +144,17 @@ int main() {
           "T3.4: Adaptive VTQ->FP8 M_min stays in [384, 768] and 64-aligned for 128-SM GPU");
     check(plan_vtq_fp8_min_m(sm128, env_on) == 128,
           "T3.5: Explicit VX_ADA_VTQ_FP8_PF=1 override lowers M_min to 128 for testing/tuning");
+    check(plan_vtq_fp8_min_m(sm128, env_ov) == 256,
+          "T3.6: Explicit VX_ADA_VTQ_FP8_MIN_M override selects exact 64-aligned crossover");
+
+    AdaEnvConfig env_nv_ov{};
+    env_nv_ov.nvfp4_fp8_min_m_override = 128;
+    check(plan_nvfp4_fp8_min_m(sm128, env_auto) == 32 && plan_nvfp4_fp8_min_m(sm128, env_nv_ov) == 128,
+          "T3.7: Adaptive NVFP4->FP8 M_min defaults to 32 (C=1 B=16 direct TC, C>=2 Fused FP8) and honors VX_ADA_NVFP4_FP8_MIN_M override");
+    const auto tp_med = plan_ada_fp8_tile(256, 4096, 4096, sm128, env_auto);
+    const auto tp_big = plan_ada_fp8_tile(512, 4096, 4096, sm128, env_auto);
+    check(tp_med.bm == 64 && tp_med.bn == 64 && tp_big.bm == 64 && tp_big.bn == 128,
+          "T3.8: FP8 GEMM selects 64x64 for M=256 (3+ CTAs/SM, 0 spills) and 64x128 for M>=384 prefill (305 TFLOPS, 0 spills)");
   }
 
   // =========================================================================

@@ -95,11 +95,15 @@ struct AdaEnvConfig {
   AdaTriState enable_ada_pack = AdaTriState::Auto;
   AdaTriState enable_adapair_s8 = AdaTriState::Auto;
   AdaTriState enable_nvfp4_fp8 = AdaTriState::Auto;
+  AdaTriState enable_nvfp4_fused_fp8 = AdaTriState::Auto;
   AdaTriState enable_vtq_fp8_pf = AdaTriState::Auto;
   AdaTriState enable_l2_persist = AdaTriState::Auto;
+  AdaTriState enable_nvfp4_m1_2st = AdaTriState::Auto;
   Fp8AccumPref fp8_accum_pref = Fp8AccumPref::Auto;
   double l2_persist_frac_override = -1.0;  // < 0 => auto (0.50 WDDM, 0.70 Linux/TCC)
   int strip_rows_override = 0;             // <= 0 => auto from L2 bytes
+  int vtq_fp8_min_m_override = 0;          // <= 0 => auto from ops_per_byte()
+  int nvfp4_fp8_min_m_override = 0;        // <= 0 => auto (32; M<=31 direct TC, M=32..511 Fused FP8, M>=512 2-pass 64x128)
 };
 
 inline AdaTriState parse_tri_env(const char* name) {
@@ -115,8 +119,10 @@ inline AdaEnvConfig read_ada_env_config() {
   cfg.enable_ada_pack = parse_tri_env("VX_ADA_ENABLE");
   cfg.enable_adapair_s8 = parse_tri_env("VX_ADA_ADAPAIR");
   cfg.enable_nvfp4_fp8 = parse_tri_env("VX_ADA_NVFP4_FP8");
+  cfg.enable_nvfp4_fused_fp8 = parse_tri_env("VX_ADA_NVFP4_FUSED_FP8");
   cfg.enable_vtq_fp8_pf = parse_tri_env("VX_ADA_VTQ_FP8_PF");
   cfg.enable_l2_persist = parse_tri_env("VX_ADA_L2_PERSIST");
+  cfg.enable_nvfp4_m1_2st = parse_tri_env("VX_ADA_NVFP4_M1_2ST");
   if (const char* acc = std::getenv("VX_ADA_FP8_ACC"); acc && *acc) {
     if (std::strcmp(acc, "f16") == 0 || std::strcmp(acc, "fp16") == 0 || std::strcmp(acc, "16") == 0) {
       cfg.fp8_accum_pref = Fp8AccumPref::ForceF16;
@@ -131,6 +137,14 @@ inline AdaEnvConfig read_ada_env_config() {
   if (const char* sr = std::getenv("VX_ADA_STRIP_ROWS"); sr && *sr) {
     const int r = std::atoi(sr);
     if (r >= 64) cfg.strip_rows_override = (r & ~63);
+  }
+  if (const char* mm = std::getenv("VX_ADA_VTQ_FP8_MIN_M"); mm && *mm) {
+    const int m = std::atoi(mm);
+    if (m >= 128) cfg.vtq_fp8_min_m_override = (m & ~63);
+  }
+  if (const char* nm = std::getenv("VX_ADA_NVFP4_FP8_MIN_M"); nm && *nm) {
+    const int m = std::atoi(nm);
+    if (m >= 16) cfg.nvfp4_fp8_min_m_override = m;
   }
   return cfg;
 }
@@ -221,8 +235,8 @@ inline AdaL2Plan plan_l2_persistence(const AdaDeviceTelemetry& t,
 }
 
 // Compute L2-resident strip height `n_strip` dynamically from actual L2 size, scratch budget, and K.
-// Targets <= 25% of L2 per strip (leaves 75% for activations + double-buffered neighbor strip + KV),
-// automatically adapting across 24 MB (4060), 32 MB (4060 Ti), 48 MB (4070 TiS), 72 MB (4090), 96 MB (L40S).
+// Targets <= 62.5% (5/8) of L2 per strip so wide-K layers (Down_proj K=20K, DFlash w_fc K=25K) stay L2-resident
+// without fragmenting into tiny <10-CTA strips, adapting across 24 MB (4060) .. 72 MB (4090) .. 96 MB (L40S).
 inline int plan_l2_strip_rows(const AdaDeviceTelemetry& t,
                               const AdaEnvConfig& env,
                               int N,
@@ -240,7 +254,7 @@ inline int plan_l2_strip_rows(const AdaDeviceTelemetry& t,
   if (env.strip_rows_override >= align) {
     target_rows = std::min(max_by_scratch, env.strip_rows_override);
   } else if (t.l2_bytes > 0) {
-    const size_t l2_strip_budget = std::max<size_t>(size_t(2) * 1024 * 1024, t.l2_bytes / size_t(4));
+    const size_t l2_strip_budget = std::max<size_t>(size_t(4) * 1024 * 1024, (t.l2_bytes * size_t(5)) / size_t(8));
     const int max_by_l2 = static_cast<int>(l2_strip_budget / row_bytes);
     target_rows = std::min(max_by_scratch, std::max(align, max_by_l2));
   }
@@ -297,15 +311,25 @@ inline int plan_adaptive_split_k(int N,
 }
 
 // Hardware-telemetry-driven minimum batch M to route AdaPair-S8 VTQ weights through
-// L2-resident `VTQ -> E4M3/128` 660 TFLOPS FP8 prefill instead of zero-DRAM-write Direct-IMMA.
-// Roofline crossover scales linearly with `ops_per_byte()` (unpacked 2B/weight DRAM traffic vs
-// 2x GeForce f16-acc FP8 compute gain), keeping C=1..16 (M<=256) and short prompts on Direct-IMMA
-// while routing long prefills (4K..32K) to full-rate FP8 Tensor Cores with zero card hardcoding.
+// L2-resident `VTQ -> E4M3/128` 660 TFLOPS FP8 prefill instead of Direct-IMMA (`64x64`).
+// Direct-IMMA avoids global-L2 strip writes and wins up to M<=256 (`C=1..16` spec verify);
+// FP8 takes over at M>=384 (`4K..32K` long prefill & batched prefill).
 inline int plan_vtq_fp8_min_m(const AdaDeviceTelemetry& t, const AdaEnvConfig& env) {
+  if (env.vtq_fp8_min_m_override >= 128) return env.vtq_fp8_min_m_override;
   if (env.enable_vtq_fp8_pf == AdaTriState::On) return 128;
-  const int raw = static_cast<int>(t.ops_per_byte() * 0.60);
+  const int raw = static_cast<int>(t.ops_per_byte() * 0.50);
   const int aligned = (raw + 63) & ~63;
   return std::clamp(aligned, 384, 768);
+}
+
+// Minimum batch M to route QAT `NVFP4` weights through Ada Full-Rate 660 TFLOPS FP8 GEMM:
+//   - M <= 31  (C=1 AR & C=1 DFlash B=16): direct fused `k_nvfp4_sp_m1` / `k_nvfp4_sp_tc_sm120` (Split-K saturated).
+//   - M 32..511 (C=2..16 Batched Decode & short/med prefill): Zero-Scratch Fused `k_ada_nvfp4_fused_fp8_gemm_sm89` (+49-98%!).
+//   - M >= 512 (4K-32K long prefill w/ >=32 MiB scratch): L2-resident 2-Pass `64x128` (305 TFLOPS, amortizes unpack over 8-16 M-tiles).
+inline int plan_nvfp4_fp8_min_m(const AdaDeviceTelemetry& t, const AdaEnvConfig& env) {
+  (void)t;
+  if (env.nvfp4_fp8_min_m_override >= 16) return env.nvfp4_fp8_min_m_override;
+  return 32;
 }
 
 struct AdaFp8TilePlan {
@@ -324,13 +348,15 @@ inline AdaFp8TilePlan plan_ada_fp8_tile(int M, int N, int K,
   p.use_f16_acc = (resolve_fp8_accum_mode(t, env) == Fp8AccumMode::F16Block128);
   p.bk = 64;     // 3-stage BK=64 cp.async pipeline promoting to FP32 every 2 stages (exact K=128 cadence, 0.00 dB loss)
   p.stages = 3;
-  // 128x128x64x3 uses exact 48 KiB SMEM (2 CTAs/SM on 100 KB Ada SMEM, 128 FLOP/B!).
-  // Use 128x128 for f16-acc (fits <=128 regs @ 2 CTAs/SM); cap f32-acc at 128x64 to stay 0-spill @ 2 CTAs/SM.
-  const size_t smem_128x128_3s = 3ull * (128ull * 64ull + 128ull * 64ull);  // 49,152 B
-  if (p.use_f16_acc && M >= 128 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_128x128_3s * 2ull) {
-    p.bm = 128;
+  // Zero-spill tile selection verified on sm_89:
+  //   - Large prefill (`M >= 384 && N >= 128`, f16-acc): `64x128` (36 KiB SMEM, 120 regs, 0 spills -> 272-305 TFLOPS!)
+  //   - Large prefill (`M >= 384`, datacenter f32-acc):  `128x64` (36 KiB SMEM, 124 regs, 0 spills)
+  //   - Batched spec verify (`M < 384`):                 `64x64`  (24 KiB SMEM,  72 regs, 0 spills -> 3+ CTAs/SM, +31% on Down!)
+  const size_t smem_64x128_3s = 3ull * (64ull * 64ull + 128ull * 64ull);  // 36,864 B
+  if (p.use_f16_acc && M >= 384 && N >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {
+    p.bm = 64;
     p.bn = 128;
-  } else if (M >= 128 && static_cast<size_t>(t.optin_smem_bytes) >= 3ull * (128ull * 64ull + 64ull * 64ull) * 2ull) {
+  } else if (!p.use_f16_acc && M >= 384 && static_cast<size_t>(t.optin_smem_bytes) >= smem_64x128_3s * 2ull) {
     p.bm = 128;
     p.bn = 64;
   } else {

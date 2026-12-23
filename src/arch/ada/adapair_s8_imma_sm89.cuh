@@ -1316,10 +1316,11 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
   if (scratch_bytes <= min_w_need + a_row_bytes_est * 64ull) return false;
 
   const size_t l2_strip_want = (tel.l2_bytes > 0)
-                                   ? (std::max<size_t>(size_t(2) * 1024 * 1024, tel.l2_bytes / size_t(4)) + size_t(2) * 1024 * 1024)
-                                   : (size_t(8) * 1024 * 1024);
-  const size_t w_reserve = std::min(scratch_bytes / 2, std::max(min_w_need, l2_strip_want));
-  const size_t act_cap_b = (scratch_bytes > w_reserve) ? (scratch_bytes - w_reserve) : (scratch_bytes / 2);
+                                   ? (std::max<size_t>(size_t(4) * 1024 * 1024, (tel.l2_bytes * size_t(5)) / size_t(8)) +
+                                      size_t(2) * 1024 * 1024)
+                                   : (size_t(16) * 1024 * 1024);
+  const size_t w_reserve = std::min((scratch_bytes * size_t(3)) / size_t(4), std::max(min_w_need, l2_strip_want));
+  const size_t act_cap_b = (scratch_bytes > w_reserve) ? (scratch_bytes - w_reserve) : (scratch_bytes / 4);
   int m_chunk = static_cast<int>(act_cap_b / a_row_bytes_est);
   if (m_chunk >= 128) m_chunk &= ~127;
   else if (m_chunk >= 64) m_chunk &= ~63;

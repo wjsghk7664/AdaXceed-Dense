@@ -85,6 +85,11 @@ endif()
 if(NOT DEFINED CX_BRAND_SLUG OR "${CX_BRAND_SLUG}" STREQUAL "")
   string(TOLOWER "${CX_BRAND_NAME}" CX_BRAND_SLUG)
 endif()
+if(DEFINED CX_FORK_VERSION AND NOT "${CX_FORK_VERSION}" STREQUAL "")
+  set(CX_EFFECTIVE_VERSION "${CX_FORK_VERSION}")
+else()
+  set(CX_EFFECTIVE_VERSION "${PROJECT_VERSION}")
+endif()
 set_source_files_properties(
   src/cli/vx_main.cpp
   src/cli/vx_dense_only_main.cpp
@@ -103,7 +108,7 @@ set_source_files_properties(
   src/spec/vx_spec_main.cpp
   src/spec/vx_spec_gpu.cpp
   PROPERTIES COMPILE_DEFINITIONS
-    "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
+    "VX_VERSION_STR=\"${CX_EFFECTIVE_VERSION}\";CX_BRAND_NAME=\"${CX_BRAND_NAME}\";CX_BRAND_SLUG=\"${CX_BRAND_SLUG}\""
 )
 
 set(CMAKE_CXX_STANDARD 20)

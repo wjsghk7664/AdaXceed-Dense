@@ -54,12 +54,13 @@ __device__ __forceinline__ float dev_relu(float x) {
   return (x > 0.0f) ? x : 0.0f;
 }
 
-// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped`) ----
+// ---- 1. RMSNorm (`M` rows x `D` cols, with optional zero-copy mapped host mirror `y_mapped` & fused FP16 `y_f16`) ----
 static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
     const float* __restrict__ x, int ldx,
     const float* __restrict__ w, int D, float eps, bool add_unit_offset,
     float* __restrict__ y, int ldy,
-    float* __restrict__ y_mapped = nullptr, int ldm = 0) {
+    float* __restrict__ y_mapped = nullptr, int ldm = 0,
+    __half* __restrict__ y_f16 = nullptr) {
   __shared__ float warp_sums[8];
   __shared__ float s_bcast;
   const int m = static_cast<int>(blockIdx.x);
@@ -68,8 +69,9 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
   const int lane = tid & 31;
 
   const float* xm = x + static_cast<size_t>(m) * ldx;
-  float* ym = y + static_cast<size_t>(m) * ldy;
+  float* ym = y ? (y + static_cast<size_t>(m) * ldy) : nullptr;
   float* mm = y_mapped ? (y_mapped + static_cast<size_t>(m) * ldm) : nullptr;
+  __half* hm = y_f16 ? (y_f16 + static_cast<size_t>(m) * D) : nullptr;
 
   float sq = 0.0f;
   for (int i = tid; i < D; i += 256) {
@@ -95,8 +97,9 @@ static __global__ void __launch_bounds__(256) k_rmsnorm_rows(
       scale *= (add_unit_offset ? (1.0f + wi) : wi);
     }
     const float out_v = xm[i] * scale;
-    ym[i] = out_v;
+    if (ym) ym[i] = out_v;
     if (mm) mm[i] = out_v;
+    if (hm) hm[i] = __float2half_rn(out_v);
   }
 }
 
@@ -4605,17 +4608,20 @@ static __global__ void __launch_bounds__(256) k_commit_kv_slot(
   }
 }
 
-// ---- 5. Fused GeGLU / SwiGLU (`h[M, N_ff] = act(gate) * up`) + Gate-Only Router (`g_act[M, N_cpu] = act(gate)`) ----
+// ---- 5. Fused GeGLU / SwiGLU (`h[M, N_ff] = act(gate) * up`) + optional fused FP16 output + Gate-Only Router ----
 static __global__ void __launch_bounds__(256) k_glu_activate(
     const float* gate,
     const float* __restrict__ up,
     int total_elems, bool is_geglu,
-    float* out) {
+    float* out,
+    __half* __restrict__ out_f16 = nullptr) {
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx < total_elems) {
     const float g = gate[idx];
     const float u = up[idx];
-    out[idx] = (is_geglu ? dev_gelu_tanh(g) : dev_silu(g)) * u;
+    const float h = (is_geglu ? dev_gelu_tanh(g) : dev_silu(g)) * u;
+    if (out) out[idx] = h;
+    if (out_f16) out_f16[idx] = __float2half_rn(h);
   }
 }
 
@@ -4644,11 +4650,14 @@ static __global__ void __launch_bounds__(256) k_gate_only_activate(
 static __global__ void __launch_bounds__(256) k_sigmoid_gate_mul_inplace(
     float* __restrict__ attn_out,
     const float* __restrict__ gate,
-    int total_elems) {
+    int total_elems,
+    __half* __restrict__ out_f16 = nullptr) {
   const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
   if (idx < total_elems) {
     const float g = gate[idx];
-    attn_out[idx] *= (1.0f / (1.0f + expf(-g)));
+    const float v = attn_out[idx] * (1.0f / (1.0f + expf(-g)));
+    attn_out[idx] = v;
+    if (out_f16) out_f16[idx] = __float2half_rn(v);
   }
 }
 
@@ -4745,6 +4754,195 @@ static __global__ void __launch_bounds__(256) k_sublayer_postnorm_residual(
       const float v = gpu_m[i] + (cpu_m ? cpu_m[i] : 0.0f);
       const float nw = norm_add_unit ? (1.0f + post_norm_w[i]) : post_norm_w[i];
       res_m[i] = (res_m[i] + v * (inv_rms * nw)) * l_scale;
+    }
+  }
+}
+
+// ---- 6b. Fused PostNorm+Residual + Next RMSNorm + Optional FP16 Activation Cast (bit-exact 3-in-1 for NVFP4!) ----
+// Eliminates 2 dependent kernel launches + 2 full DRAM passes per sub-layer on 4-norm models (Gemma-4-12B/31B)!
+static __global__ void __launch_bounds__(256) k_postnorm_res_rmsnorm_f16(
+    float* __restrict__ residual, int ldr,
+    const float* __restrict__ sub_gpu, int lds,
+    const float* __restrict__ sub_cpu, int ldc,
+    const float* __restrict__ post_norm_w,
+    const float* __restrict__ block_exit_scalar_ptr,
+    const float* __restrict__ next_norm_w,
+    int D, float post_eps, float next_eps, bool norm_add_unit,
+    float* __restrict__ y_f32, int ldy,
+    __half* __restrict__ y_f16) {
+  __shared__ float warp_sums[8];
+  __shared__ float s_bcast;
+  const int m = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  float* res_m = residual + static_cast<size_t>(m) * ldr;
+  const float* gpu_m = sub_gpu + static_cast<size_t>(m) * lds;
+  const float* cpu_m = sub_cpu ? (sub_cpu + static_cast<size_t>(m) * ldc) : nullptr;
+  float* ym = y_f32 ? (y_f32 + static_cast<size_t>(m) * ldy) : nullptr;
+  __half* hm = y_f16 ? (y_f16 + static_cast<size_t>(m) * D) : nullptr;
+  const float l_scale = block_exit_scalar_ptr ? block_exit_scalar_ptr[0] : 1.0f;
+
+  const bool vec4 = ((D & 3) == 0) && ((ldr & 3) == 0) && ((lds & 3) == 0) &&
+                    (!cpu_m || (ldc & 3) == 0) && (!ym || (ldy & 3) == 0);
+  const int D4 = D >> 2;
+
+  // Pass 1 (only when post_norm_w != nullptr): compute post-norm inv_rms of (sub_gpu + sub_cpu).
+  float post_inv_rms = 1.0f;
+  if (post_norm_w) {
+    float sq_post = 0.0f;
+    if (vec4) {
+      const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
+      const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
+      for (int i = tid; i < D4; i += 256) {
+        float4 v = g4[i];
+        if (c4) {
+          const float4 cv = c4[i];
+          v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+        }
+        sq_post = __fmaf_rn(v.x, v.x, sq_post);
+        sq_post = __fmaf_rn(v.y, v.y, sq_post);
+        sq_post = __fmaf_rn(v.z, v.z, sq_post);
+        sq_post = __fmaf_rn(v.w, v.w, sq_post);
+      }
+    } else {
+      for (int i = tid; i < D; i += 256) {
+        const float v = gpu_m[i] + (cpu_m ? cpu_m[i] : 0.0f);
+        sq_post += v * v;
+      }
+    }
+    sq_post = warp_reduce_sum(sq_post);
+    if (lane == 0) warp_sums[warp] = sq_post;
+    __syncthreads();
+    if (warp == 0) {
+      float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
+      tot = warp_reduce_sum(tot);
+      if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + post_eps);
+    }
+    __syncthreads();
+    post_inv_rms = s_bcast;
+  }
+
+  // Pass 2: update residual in-place AND accumulate sq_next for next RMSNorm in the same pass!
+  float sq_next = 0.0f;
+  if (vec4) {
+    float4* r4 = reinterpret_cast<float4*>(res_m);
+    const float4* g4 = reinterpret_cast<const float4*>(gpu_m);
+    const float4* c4 = cpu_m ? reinterpret_cast<const float4*>(cpu_m) : nullptr;
+    if (post_norm_w) {
+      const float4* pw4 = reinterpret_cast<const float4*>(post_norm_w);
+      for (int i = tid; i < D4; i += 256) {
+        float4 v = g4[i];
+        if (c4) {
+          const float4 cv = c4[i];
+          v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+        }
+        const float4 pw = __ldg(pw4 + i);
+        const float4 rv = r4[i];
+        const float nw0 = norm_add_unit ? (1.0f + pw.x) : pw.x;
+        const float nw1 = norm_add_unit ? (1.0f + pw.y) : pw.y;
+        const float nw2 = norm_add_unit ? (1.0f + pw.z) : pw.z;
+        const float nw3 = norm_add_unit ? (1.0f + pw.w) : pw.w;
+        float4 rn;
+        rn.x = (rv.x + v.x * (post_inv_rms * nw0)) * l_scale;
+        rn.y = (rv.y + v.y * (post_inv_rms * nw1)) * l_scale;
+        rn.z = (rv.z + v.z * (post_inv_rms * nw2)) * l_scale;
+        rn.w = (rv.w + v.w * (post_inv_rms * nw3)) * l_scale;
+        r4[i] = rn;
+        sq_next = __fmaf_rn(rn.x, rn.x, sq_next);
+        sq_next = __fmaf_rn(rn.y, rn.y, sq_next);
+        sq_next = __fmaf_rn(rn.z, rn.z, sq_next);
+        sq_next = __fmaf_rn(rn.w, rn.w, sq_next);
+      }
+    } else {
+      for (int i = tid; i < D4; i += 256) {
+        float4 v = g4[i];
+        if (c4) {
+          const float4 cv = c4[i];
+          v.x += cv.x; v.y += cv.y; v.z += cv.z; v.w += cv.w;
+        }
+        const float4 rv = r4[i];
+        float4 rn;
+        rn.x = (rv.x + v.x) * l_scale;
+        rn.y = (rv.y + v.y) * l_scale;
+        rn.z = (rv.z + v.z) * l_scale;
+        rn.w = (rv.w + v.w) * l_scale;
+        r4[i] = rn;
+        sq_next = __fmaf_rn(rn.x, rn.x, sq_next);
+        sq_next = __fmaf_rn(rn.y, rn.y, sq_next);
+        sq_next = __fmaf_rn(rn.z, rn.z, sq_next);
+        sq_next = __fmaf_rn(rn.w, rn.w, sq_next);
+      }
+    }
+  } else if (post_norm_w) {
+    for (int i = tid; i < D; i += 256) {
+      const float v = gpu_m[i] + (cpu_m ? cpu_m[i] : 0.0f);
+      const float nw = norm_add_unit ? (1.0f + post_norm_w[i]) : post_norm_w[i];
+      const float r_new = (res_m[i] + v * (post_inv_rms * nw)) * l_scale;
+      res_m[i] = r_new;
+      sq_next += r_new * r_new;
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      const float v = gpu_m[i] + (cpu_m ? cpu_m[i] : 0.0f);
+      const float r_new = (res_m[i] + v) * l_scale;
+      res_m[i] = r_new;
+      sq_next += r_new * r_new;
+    }
+  }
+  sq_next = warp_reduce_sum(sq_next);
+  if (lane == 0) warp_sums[warp] = sq_next;
+  __syncthreads();
+  if (warp == 0) {
+    float tot = (lane < 8) ? warp_sums[lane] : 0.0f;
+    tot = warp_reduce_sum(tot);
+    if (lane == 0) s_bcast = rsqrtf(tot / static_cast<float>(D) + next_eps);
+  }
+  __syncthreads();
+
+  // Pass 3: read L1-hot updated residual, apply next RMSNorm, and emit FP32 + fused FP16!
+  const float next_inv_rms = s_bcast;
+  if (vec4) {
+    const float4* r4 = reinterpret_cast<const float4*>(res_m);
+    const float4* nw4 = next_norm_w ? reinterpret_cast<const float4*>(next_norm_w) : nullptr;
+    float4* y4 = ym ? reinterpret_cast<float4*>(ym) : nullptr;
+    uint2* h4 = hm ? reinterpret_cast<uint2*>(hm) : nullptr;
+    for (int i = tid; i < D4; i += 256) {
+      const float4 rv = r4[i];
+      float4 ov;
+      if (nw4) {
+        const float4 nw = __ldg(nw4 + i);
+        ov.x = rv.x * (next_inv_rms * (norm_add_unit ? (1.0f + nw.x) : nw.x));
+        ov.y = rv.y * (next_inv_rms * (norm_add_unit ? (1.0f + nw.y) : nw.y));
+        ov.z = rv.z * (next_inv_rms * (norm_add_unit ? (1.0f + nw.z) : nw.z));
+        ov.w = rv.w * (next_inv_rms * (norm_add_unit ? (1.0f + nw.w) : nw.w));
+      } else {
+        ov.x = rv.x * next_inv_rms;
+        ov.y = rv.y * next_inv_rms;
+        ov.z = rv.z * next_inv_rms;
+        ov.w = rv.w * next_inv_rms;
+      }
+      if (y4) y4[i] = ov;
+      if (h4) {
+        const __half2 h01 = __floats2half2_rn(ov.x, ov.y);
+        const __half2 h23 = __floats2half2_rn(ov.z, ov.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h01);
+        u.y = *reinterpret_cast<const uint32_t*>(&h23);
+        h4[i] = u;
+      }
+    }
+  } else {
+    for (int i = tid; i < D; i += 256) {
+      float scale = next_inv_rms;
+      if (next_norm_w) {
+        const float wi = next_norm_w[i];
+        scale *= (norm_add_unit ? (1.0f + wi) : wi);
+      }
+      const float out_v = res_m[i] * scale;
+      if (ym) ym[i] = out_v;
+      if (hm) hm[i] = __float2half_rn(out_v);
     }
   }
 }

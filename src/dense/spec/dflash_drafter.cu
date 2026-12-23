@@ -1954,7 +1954,12 @@ struct DFlashDrafter::Impl {
       AXD_DF_CK(cudaMalloc(&d_x_rot_f16, act_cap * max_nb128 * 128 * sizeof(__half)));
       size_t free_b = 0, total_b = 0;
       if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        const size_t min_ada = any_raw_f16 ? (size_t(16) << 20) : size_t(0);
+        size_t min_ada = 0;
+        if (any_raw_f16 || any_vtq) {
+          // Prefer 48 MiB when VRAM has ample headroom so wide-K drafter projections (w_fc K=25600, LMHead N=262K)
+          // run in 1-2 L2-sized strips instead of fragmenting into 16 tiny low-CTA strips.
+          min_ada = (free_b > (256ull << 20)) ? (size_t(48) << 20) : (size_t(16) << 20);
+        }
         const size_t want_b = std::max<size_t>(min_ada, size_t(256) * static_cast<size_t>(max_k) * sizeof(__half));
         if (free_b > want_b + (64ull << 20)) {
           if (cudaMalloc(&d_w_unpack_scratch, want_b) == cudaSuccess) {
@@ -2101,9 +2106,11 @@ struct DFlashDrafter::Impl {
       if (d_x_rot_f16 != nullptr) {
         bool direct_ada_fp8 = false;
 #if defined(CX_ARCH_PACK_ADA)
-        if ((is_nvfp4_t ? (M > 32) : (is_mxfp8_t && M >= 16)) && (ncols & 127) == 0 &&
+        if ((ncols & 127) == 0 &&
             d_w_unpack_scratch != nullptr && unpack_scratch_bytes > 0 &&
-            vx::arch::ada::device_uses_ada_fp8_gemm(-1, stream)) {
+            (is_nvfp4_t
+                 ? vx::arch::ada::device_uses_ada_nvfp4_fp8_for_m(M, -1, stream)
+                 : (is_mxfp8_t && M >= 16 && vx::arch::ada::device_uses_ada_fp8_gemm(-1, stream)))) {
           direct_ada_fp8 = true;
         }
 #endif
@@ -2871,14 +2878,20 @@ void DFlashDrafter::propose_block(int32_t root_token,
     for (auto& g : impl_->propose_graphs) {
       if (g.key == key) { entry = &g; break; }
     }
-    if (!entry && impl_->propose_graphs.size() < 16) {
+    if (!entry && impl_->propose_graphs.size() < 12) {
       impl_->propose_graphs.push_back(DFlashGraphEntry{key, 0, nullptr});
       entry = &impl_->propose_graphs.back();
     }
     if (entry) {
       if (entry->exec) {
-        AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-        launched_graph = true;
+        if (cudaGraphLaunch(entry->exec, impl_->stream) == cudaSuccess) {
+          launched_graph = true;
+        } else {
+          (void)cudaGetLastError();
+          (void)cudaStreamSynchronize(impl_->stream);
+          impl_->clear_propose_graphs();
+          impl_->cuda_graph_disabled = true;
+        }
       } else if (entry->seen == 0) {
         entry->seen = 1;
         emit_propose_gpu();
@@ -2893,10 +2906,13 @@ void DFlashDrafter::propose_block(int32_t root_token,
             if (cap_end == cudaSuccess && graph != nullptr) {
               cudaGraphExec_t exec = nullptr;
               if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-                entry->exec = exec;
                 (void)cudaGraphDestroy(graph);
-                AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-                launched_graph = true;
+                if (cudaGraphLaunch(exec, impl_->stream) == cudaSuccess) {
+                  entry->exec = exec;
+                  launched_graph = true;
+                } else {
+                  (void)cudaGraphExecDestroy(exec);
+                }
               } else {
                 (void)cudaGraphDestroy(graph);
               }
@@ -2907,6 +2923,8 @@ void DFlashDrafter::propose_block(int32_t root_token,
         }
         if (!launched_graph) {
           (void)cudaGetLastError();
+          (void)cudaStreamSynchronize(impl_->stream);
+          impl_->clear_propose_graphs();
           impl_->cuda_graph_disabled = true;
         }
       }
@@ -3383,14 +3401,20 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
     for (auto& g : impl_->propose_batch_graphs) {
       if (g.key == bkey) { entry = &g; break; }
     }
-    if (!entry && impl_->propose_batch_graphs.size() < 24u) {
+    if (!entry && impl_->propose_batch_graphs.size() < 12u) {
       impl_->propose_batch_graphs.push_back(DFlashBatchGraphEntry{bkey, 0, nullptr});
       entry = &impl_->propose_batch_graphs.back();
     }
     if (entry) {
       if (entry->exec) {
-        AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-        launched_batch_graph = true;
+        if (cudaGraphLaunch(entry->exec, impl_->stream) == cudaSuccess) {
+          launched_batch_graph = true;
+        } else {
+          (void)cudaGetLastError();
+          (void)cudaStreamSynchronize(impl_->stream);
+          impl_->clear_propose_graphs();
+          impl_->cuda_graph_disabled = true;
+        }
       } else if (entry->seen == 0) {
         entry->seen = 1;
         emit_batch_gpu();
@@ -3405,11 +3429,14 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
             if (cap_end == cudaSuccess && graph != nullptr) {
               cudaGraphExec_t exec = nullptr;
               if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-                entry->exec = exec;
-                entry->seen = 2;
                 (void)cudaGraphDestroy(graph);
-                AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-                launched_batch_graph = true;
+                if (cudaGraphLaunch(exec, impl_->stream) == cudaSuccess) {
+                  entry->exec = exec;
+                  entry->seen = 2;
+                  launched_batch_graph = true;
+                } else {
+                  (void)cudaGraphExecDestroy(exec);
+                }
               } else {
                 (void)cudaGraphDestroy(graph);
               }
@@ -3420,6 +3447,8 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
         }
         if (!launched_batch_graph) {
           (void)cudaGetLastError();
+          (void)cudaStreamSynchronize(impl_->stream);
+          impl_->clear_propose_graphs();
           impl_->cuda_graph_disabled = true;
         }
       }

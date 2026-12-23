@@ -1422,7 +1422,8 @@ inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr
       return {};
     }
   }
-  const int max_tiles = std::max(VoltaSplitKScratch::kMaxTiles, (sc.max_rows + 31) / 32);
+  const int max_tiles = std::max(VoltaSplitKScratch::kMaxTiles, (sc.max_rows + 15) / 16);
+  sc.max_tiles = max_tiles;
   const size_t cnt_b = static_cast<size_t>(max_tiles) * sizeof(unsigned int);
   if (cudaMalloc(&sc.d_cnt, cnt_b) != cudaSuccess ||
       cudaMemsetAsync(sc.d_cnt, 0, cnt_b, stream) != cudaSuccess) {
@@ -5030,9 +5031,11 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
     }
   }
 #if defined(CX_ARCH_PACK_ADA)
-  if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && M > 32 && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
+  if (!force_wmma_fp16 && !device_supports_sm120a_fp4(stream) && (K & 127) == 0 && d_w_unpack_scratch != nullptr) {
     const auto ada_tel = vx::arch::ada::query_ada_telemetry(-1, stream);
-    if (ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
+    const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+    const int fp8_min_m = vx::arch::ada::plan_nvfp4_fp8_min_m(ada_tel, ada_env);
+    if (M >= fp8_min_m && ada_tel.is_ada_exact() && ada_tel.compiled_has_fp8) {
       drain_prefill_overlap_if_pending(stream, d_w_unpack_scratch);
       if (vx::arch::ada::launch_ada_nvfp4_fp8_gemm(
               stream, d_w, N, K, d_x_f16, d_x, ldx, M, out_segs, accumulate,
@@ -5048,7 +5051,8 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         d_w, N, K, d_x, ldx, M, out_segs, accumulate, is_sp);
     return;
   }
-  if (M > 32 && d_w_unpack_scratch != nullptr &&
+  const int cublas_min_m = is_sp ? 65 : 33;
+  if (M >= cublas_min_m && d_w_unpack_scratch != nullptr &&
       unpack_scratch_bytes >= static_cast<size_t>(K) * sizeof(__half) * 128) {
     if (launch_nvfp4_prefill_sm120(stream, d_w, N, K, d_x_f16, M, out_segs, accumulate,
                                    d_w_unpack_scratch, unpack_scratch_bytes, is_sp)) {
@@ -5122,21 +5126,46 @@ inline void dispatch_nvfp4_linear_sm120(cudaStream_t stream, const uint8_t* d_w,
         if (sub_segs.y[sg]) sub_segs.y[sg] += static_cast<size_t>(m0) * sub_segs.ldy[sg];
       }
       if (mn == 1) {
+#if defined(CX_ARCH_PACK_ADA)
+        const auto& ada_env = vx::arch::ada::cached_ada_env_config();
+        const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
+        // Live sm_89 A/B proved 32-row/CTA (`k_nvfp4_sp_m1_sm120`) + `target_ctas_per_sm=6` (`105.0 tok/s` on
+        // Gemma-4-12B, 98.5% roofline) beats 16-row/CTA (`96.0 tok/s`) via 2x activation reuse; keep 16r opt-in via env.
+        const bool use_ada_m1_16r = (ada_env.enable_ada_pack != vx::arch::ada::AdaTriState::Off) &&
+                                    (ada_env.enable_nvfp4_m1_2st == vx::arch::ada::AdaTriState::On) &&
+                                    ada_tel.is_ada_exact();
+        if (use_ada_m1_16r) {
+          int S1 = 1;
+          const int n_tiles_16 = (N + 15) / 16;
+          const int max_s_m1 = 8;
+          if (nb_split >= 2 && n_tiles_16 < 6 * sms) {
+            const auto sc = get_volta_splitk_scratch(stream);
+            if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_16 <= sc.max_tiles) {
+              S1 = vx::arch::ada::plan_adaptive_split_k(
+                  N, K, 1, 16, 1, 64, ada_tel,
+                  std::min({sc.max_splits, max_s_m1, nb_split}), 6);
+              d_ws = sc.d_ws;
+              d_cnt = sc.d_cnt;
+            }
+          }
+          vx::arch::ada::launch_ada_nvfp4_sp_m1_16r_sm89<OutSeg4>(
+              stream, d_w, N, K, x_sub, sub_segs, accumulate, S1, d_ws, d_cnt);
+          continue;
+        }
+#endif
         int S1 = 1;
         const int target_ctas_m1 = (sms >= 100)
                                        ? ((K >= 16384) ? (4 * sms) : (3 * sms))
                                        : ((K >= 16384) ? (6 * sms) : (4 * sms));
-        const int max_s_m1 = (sms >= 100) ? 6 : 8;
+        const int max_s_m1 = (sms >= 100) ? 8 : 8;
         if (nb_split >= 2 && n_tiles_32 < target_ctas_m1) {
           const auto sc = get_volta_splitk_scratch(stream);
-          if (sc.d_ws && sc.d_cnt && N <= sc.max_rows) {
+          if (sc.d_ws && sc.d_cnt && N <= sc.max_rows && n_tiles_32 <= sc.max_tiles) {
 #if defined(CX_ARCH_PACK_ADA)
-            const auto& ada_env = vx::arch::ada::cached_ada_env_config();
-            const auto ada_tel = vx::arch::ada::query_ada_telemetry(dev, stream);
             if (ada_env.enable_ada_pack != vx::arch::ada::AdaTriState::Off && ada_tel.is_ada_exact()) {
               S1 = vx::arch::ada::plan_adaptive_split_k(
                   N, K, 1, 32, 1, 64, ada_tel,
-                  std::min({sc.max_splits, max_s_m1, nb_split}), 4);
+                  std::min({sc.max_splits, max_s_m1, nb_split}), 6);
             } else {
               S1 = std::min({sc.max_splits, max_s_m1, nb_split,
                              std::max(1, (target_ctas_m1 + n_tiles_32 / 2) / std::max(1, n_tiles_32))});
