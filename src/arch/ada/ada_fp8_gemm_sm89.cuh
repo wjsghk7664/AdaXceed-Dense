@@ -444,7 +444,10 @@ inline bool launch_ada_fp8_block128_gemm(
                     static_cast<unsigned>((M + BM - 1) / BM));
     k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN><<<grid, 256, kSmem, stream>>>(
         d_b_codes, d_b_scales, N_strip, K, row_offset, d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
-    return (cudaPeekAtLastError() == cudaSuccess);
+    // Once submitted, commit to this path: `false` is reserved strictly for pre-launch ineligibility
+    // (zero kernels submitted, output untouched). Any launch error remains sticky for caller CUDA checks
+    // and must never trigger a fallback kernel that could double-accumulate into `out_segs`.
+    return true;
   };
 
   if (tp.use_f16_acc) {

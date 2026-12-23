@@ -48,7 +48,6 @@ double cosine_similarity(const std::vector<float>& a, const std::vector<float>& 
     aa += av * av;
     bb += bv * bv;
   }
-  if (aa <= 1e-30 && bb <= 1e-30) return 1.0;
   if (aa <= 1e-30 || bb <= 1e-30) return 0.0;
   return ab / (std::sqrt(aa) * std::sqrt(bb));
 }
@@ -128,7 +127,10 @@ int run_gpu_kcheck(int device) {
     return 1;
   }
   cudaDeviceProp prop{};
-  (void)cudaGetDeviceProperties(&prop, device);
+  if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+    std::fprintf(stderr, "[FAIL] cudaGetDeviceProperties(%d) failed\n", device);
+    return 1;
+  }
   std::printf("================================================================================\n");
   std::printf(" AmpereXceed-Dense Hardware & Kernel Verification (`axd kcheck`)\n");
   std::printf(" Device %d: %s (sm_%d%d, %zu MiB VRAM, AVX2=%s)\n",
@@ -779,17 +781,31 @@ int run_gpu_kcheck(int device) {
       const size_t rb = vx::quant::row_bytes(68, K_vtq);
       std::vector<uint8_t> w_q(static_cast<size_t>(N_vtq) * rb), w_qp(static_cast<size_t>(N_vtq) * rb);
       double sqnr = 0.0;
-      (void)vtq128_encode_f32(device, 68, vw_f32.data(), (N_vtq * K_vtq) / 128, w_q.data(), &sqnr);
-      kern::vtq_gpu::pack_vtq_qp(68, w_q.data(), N_vtq, rb, w_qp.data(), K_vtq / 128);
+      bool vpf_cu_ok = (vtq128_encode_f32(device, 68, vw_f32.data(), (N_vtq * K_vtq) / 128, w_q.data(), &sqnr) == 0);
+      auto vpf_ck = [&](cudaError_t err, const char* what) -> bool {
+        if (err != cudaSuccess) {
+          std::printf(" [FAIL] VTQ-QP Large-M CUDA error at %s: %s\n", what, cudaGetErrorString(err));
+          ++failures;
+          return false;
+        }
+        return true;
+      };
+      if (!vpf_cu_ok) {
+        std::printf(" [FAIL] VTQ-QP Large-M: vtq128_encode_f32 failed\n");
+        ++failures;
+      }
 
       std::vector<float> y_ref_pf(static_cast<size_t>(M_pf) * N_vtq, 0.0f);
       std::vector<float> row_deq(static_cast<size_t>(K_vtq));
-      for (int r = 0; r < N_vtq; ++r) {
-        vx::quant::dequant_row(68, w_q.data() + static_cast<size_t>(r) * rb, K_vtq, row_deq.data());
-        for (int m = 0; m < M_pf; ++m) {
-          double acc = 0.0;
-          for (int k = 0; k < K_vtq; ++k) acc += static_cast<double>(row_deq[k]) * x_pf[static_cast<size_t>(m) * K_vtq + k];
-          y_ref_pf[static_cast<size_t>(m) * N_vtq + r] = static_cast<float>(acc);
+      if (vpf_cu_ok) {
+        kern::vtq_gpu::pack_vtq_qp(68, w_q.data(), N_vtq, rb, w_qp.data(), K_vtq / 128);
+        for (int r = 0; r < N_vtq; ++r) {
+          vx::quant::dequant_row(68, w_q.data() + static_cast<size_t>(r) * rb, K_vtq, row_deq.data());
+          for (int m = 0; m < M_pf; ++m) {
+            double acc = 0.0;
+            for (int k = 0; k < K_vtq; ++k) acc += static_cast<double>(row_deq[k]) * x_pf[static_cast<size_t>(m) * K_vtq + k];
+            y_ref_pf[static_cast<size_t>(m) * N_vtq + r] = static_cast<float>(acc);
+          }
         }
       }
 
@@ -799,48 +815,72 @@ int run_gpu_kcheck(int device) {
       uint8_t *dw_qp_pf = nullptr, *dw_canon_pf = nullptr;
       void* d_scratch = nullptr;
       const size_t scratch_b = static_cast<size_t>(K_vtq) * sizeof(__half) * 128;  // Forces 2 strips (128 + 3 tail rows!)
-      (void)cudaMalloc(&dx_pf, x_pf.size() * sizeof(float));
-      (void)cudaMalloc(&dy_pf, y_ref_pf.size() * sizeof(float));
-      (void)cudaMalloc(&dy_pf_imma, y_ref_pf.size() * sizeof(float));
-      (void)cudaMalloc(&dy_pf_dp4a, y_ref_pf.size() * sizeof(float));
-      (void)cudaMalloc(&dxr_pf, x_pf.size() * sizeof(__half));
-      (void)cudaMalloc(&dxq_pf, static_cast<size_t>(M_pf) * (K_vtq / 128) * sizeof(kern::gpu::FitqAct128));
-      (void)cudaMalloc(&dw_qp_pf, w_qp.size() + 64);
-      (void)cudaMalloc(&dw_canon_pf, w_q.size() + 64);
-      (void)cudaMalloc(&d_scratch, scratch_b);
-      (void)cudaMemset(dw_qp_pf + w_qp.size(), 0, 64);
-      (void)cudaMemset(dw_canon_pf + w_q.size(), 0, 64);
-      (void)cudaMemcpy(dx_pf, x_pf.data(), x_pf.size() * sizeof(float), cudaMemcpyHostToDevice);
-      (void)cudaMemcpy(dw_qp_pf, w_qp.data(), w_qp.size(), cudaMemcpyHostToDevice);
-      (void)cudaMemcpy(dw_canon_pf, w_q.data(), w_q.size(), cudaMemcpyHostToDevice);
-      kern::gpu::launch_quantize_fitq_act(nullptr, dx_pf, K_vtq, M_pf, K_vtq, dxq_pf, nullptr, nullptr, dxr_pf, /*vtq_r64=*/true, /*allow_adapair=*/false);
-      kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_qp_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, nullptr, nullptr, nullptr,
-                                          M_pf, dy_pf, N_vtq, false, false, true, dxr_pf, /*force_wmma_fp16=*/true,
-                                          d_scratch, scratch_b, /*fitq_sp=*/true, /*allow_adapair=*/false);
-      // Native Ampere 64x64 INT8 IMMA VTQ-QP (`k_vtq_qp_imma_64x64_sm86`, M=140 > 32, N=131 non-mult-64!)
-      kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_qp_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, dxq_pf, nullptr, nullptr,
-                                          M_pf, dy_pf_imma, N_vtq, false, false, true, nullptr, /*force_wmma_fp16=*/false,
-                                          nullptr, 0, /*fitq_sp=*/true, /*allow_adapair=*/false);
-      kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_canon_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, dxq_pf, nullptr, nullptr,
-                                          M_pf, dy_pf_dp4a, N_vtq, false, false, false, nullptr, /*force_wmma_fp16=*/false,
-                                          nullptr, 0, /*fitq_sp=*/false, /*allow_adapair=*/false);
-      (void)cudaDeviceSynchronize();
-      std::vector<float> hy_pf(y_ref_pf.size()), hy_pf_imma(y_ref_pf.size()), hy_pf_dp4a(y_ref_pf.size());
-      (void)cudaMemcpy(hy_pf.data(), dy_pf, hy_pf.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(hy_pf_imma.data(), dy_pf_imma, hy_pf_imma.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      (void)cudaMemcpy(hy_pf_dp4a.data(), dy_pf_dp4a, hy_pf_dp4a.size() * sizeof(float), cudaMemcpyDeviceToHost);
-      const double cos_pf = cosine_similarity(hy_pf, y_ref_pf);
-      const double cos_pf_imma = cosine_similarity(hy_pf_imma, y_ref_pf);
+      if (vpf_cu_ok) {
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dx_pf, x_pf.size() * sizeof(float)), "malloc dx_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dy_pf, y_ref_pf.size() * sizeof(float)), "malloc dy_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dy_pf_imma, y_ref_pf.size() * sizeof(float)), "malloc dy_pf_imma");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dy_pf_dp4a, y_ref_pf.size() * sizeof(float)), "malloc dy_pf_dp4a");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dxr_pf, x_pf.size() * sizeof(__half)), "malloc dxr_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dxq_pf, static_cast<size_t>(M_pf) * (K_vtq / 128) * sizeof(kern::gpu::FitqAct128)), "malloc dxq_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dw_qp_pf, w_qp.size() + 64), "malloc dw_qp_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&dw_canon_pf, w_q.size() + 64), "malloc dw_canon_pf");
+        vpf_cu_ok &= vpf_ck(cudaMalloc(&d_scratch, scratch_b), "malloc d_scratch");
+      }
+      if (vpf_cu_ok) {
+        vpf_cu_ok &= vpf_ck(cudaMemset(dw_qp_pf + w_qp.size(), 0, 64), "memset dw_qp_pf");
+        vpf_cu_ok &= vpf_ck(cudaMemset(dw_canon_pf + w_q.size(), 0, 64), "memset dw_canon_pf");
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(dx_pf, x_pf.data(), x_pf.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d dx_pf");
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(dw_qp_pf, w_qp.data(), w_qp.size(), cudaMemcpyHostToDevice), "h2d dw_qp_pf");
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(dw_canon_pf, w_q.data(), w_q.size(), cudaMemcpyHostToDevice), "h2d dw_canon_pf");
+      }
+      if (vpf_cu_ok) {
+        kern::gpu::launch_quantize_fitq_act(nullptr, dx_pf, K_vtq, M_pf, K_vtq, dxq_pf, nullptr, nullptr, dxr_pf, /*vtq_r64=*/true, /*allow_adapair=*/false);
+        kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_qp_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, nullptr, nullptr, nullptr,
+                                            M_pf, dy_pf, N_vtq, false, false, true, dxr_pf, /*force_wmma_fp16=*/true,
+                                            d_scratch, scratch_b, /*fitq_sp=*/true, /*allow_adapair=*/false);
+        // Native Ampere 64x64 INT8 IMMA VTQ-QP (`k_vtq_qp_imma_64x64_sm86`, M=140 > 32, N=131 non-mult-64!)
+        kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_qp_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, dxq_pf, nullptr, nullptr,
+                                            M_pf, dy_pf_imma, N_vtq, false, false, true, nullptr, /*force_wmma_fp16=*/false,
+                                            nullptr, 0, /*fitq_sp=*/true, /*allow_adapair=*/false);
+        kern::gpu::launch_dense_linear_cuda(nullptr, 68, dw_canon_pf, rb, N_vtq, K_vtq, dx_pf, K_vtq, dxq_pf, nullptr, nullptr,
+                                            M_pf, dy_pf_dp4a, N_vtq, false, false, false, nullptr, /*force_wmma_fp16=*/false,
+                                            nullptr, 0, /*fitq_sp=*/false, /*allow_adapair=*/false);
+        vpf_cu_ok &= vpf_ck(cudaGetLastError(), "vtq large-m launch");
+        vpf_cu_ok &= vpf_ck(cudaDeviceSynchronize(), "vtq large-m sync");
+      }
+      std::vector<float> hy_pf(y_ref_pf.size(), 0.0f), hy_pf_imma(y_ref_pf.size(), 0.0f), hy_pf_dp4a(y_ref_pf.size(), 0.0f);
+      if (vpf_cu_ok) {
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(hy_pf.data(), dy_pf, hy_pf.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h dy_pf");
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(hy_pf_imma.data(), dy_pf_imma, hy_pf_imma.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h dy_pf_imma");
+        vpf_cu_ok &= vpf_ck(cudaMemcpy(hy_pf_dp4a.data(), dy_pf_dp4a, hy_pf_dp4a.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h dy_pf_dp4a");
+      }
+      const auto st_pf = eval_vec_match(y_ref_pf, hy_pf);
+      const auto st_pf_imma = eval_vec_match(y_ref_pf, hy_pf_imma);
+      const auto st_pf_dp4a = eval_vec_match(y_ref_pf, hy_pf_dp4a);
+      bool pf_diff_finite = true;
       float max_imma64_vs_dp4a = 0.0f;
       for (size_t i = 0; i < y_ref_pf.size(); ++i) {
-        max_imma64_vs_dp4a = std::max(max_imma64_vs_dp4a, std::fabs(hy_pf_imma[i] - hy_pf_dp4a[i]));
+        const float d = std::fabs(hy_pf_imma[i] - hy_pf_dp4a[i]);
+        if (!std::isfinite(d)) { pf_diff_finite = false; break; }
+        max_imma64_vs_dp4a = std::max(max_imma64_vs_dp4a, d);
       }
-      const bool ok_vpf = (cos_pf > 0.999995) && (cos_pf_imma > 0.99992) && (max_imma64_vs_dp4a < 1e-3f);
-      if (!ok_vpf) ++failures;
+      const bool ok_vpf = vpf_cu_ok &&
+                          vec_match_ok(st_pf, 0.999995, 5e-3) &&
+                          vec_match_ok(st_pf_imma, 0.99992, 2.5e-2) &&
+                          vec_match_ok(st_pf_dp4a, 0.99992, 2.5e-2) &&
+                          pf_diff_finite && (max_imma64_vs_dp4a < 1e-3f);
+      if (!ok_vpf && vpf_cu_ok) ++failures;
       std::printf(" [%s] VTQ-QP Large-M Tensor Core (M=%d, N=%d): Volta WMMA=%.7f | Ampere IMMA-64x64=%.7f (vs dp4a=%.1e)\n",
-                  ok_vpf ? "PASS" : "FAIL", M_pf, N_vtq, cos_pf, cos_pf_imma, max_imma64_vs_dp4a);
-      (void)cudaFree(dx_pf); (void)cudaFree(dy_pf); (void)cudaFree(dy_pf_imma); (void)cudaFree(dy_pf_dp4a);
-      (void)cudaFree(dxr_pf); (void)cudaFree(dxq_pf); (void)cudaFree(dw_qp_pf); (void)cudaFree(dw_canon_pf); (void)cudaFree(d_scratch);
+                  ok_vpf ? "PASS" : "FAIL", M_pf, N_vtq, st_pf.cos, st_pf_imma.cos, max_imma64_vs_dp4a);
+      if (dx_pf) (void)cudaFree(dx_pf);
+      if (dy_pf) (void)cudaFree(dy_pf);
+      if (dy_pf_imma) (void)cudaFree(dy_pf_imma);
+      if (dy_pf_dp4a) (void)cudaFree(dy_pf_dp4a);
+      if (dxr_pf) (void)cudaFree(dxr_pf);
+      if (dxq_pf) (void)cudaFree(dxq_pf);
+      if (dw_qp_pf) (void)cudaFree(dw_qp_pf);
+      if (dw_canon_pf) (void)cudaFree(dw_canon_pf);
+      if (d_scratch) (void)cudaFree(d_scratch);
     }
 
     (void)cudaFree(dv_x); (void)cudaFree(dv_x_rot); (void)cudaFree(dv_x_rot_f16); (void)cudaFree(dv_xq);
@@ -2547,7 +2587,9 @@ int run_gpu_kcheck(int device) {
       const std::vector<float> got_zero(4, 0.0f);
       const std::vector<float> got_nan = {1.0f, std::numeric_limits<float>::quiet_NaN(), 3.0f, -4.0f};
       const bool rej_zero = !vec_match_ok(eval_vec_match(ref_nz, got_zero), 0.99, 0.1) &&
-                            (cosine_similarity(ref_nz, got_zero) == 0.0);
+                            !vec_match_ok(eval_vec_match(got_zero, got_zero), 0.99, 0.1) &&
+                            (cosine_similarity(ref_nz, got_zero) == 0.0) &&
+                            (cosine_similarity(got_zero, got_zero) == 0.0);
       const bool rej_nan = !vec_match_ok(eval_vec_match(ref_nz, got_nan), 0.99, 0.1) &&
                            (cosine_similarity(ref_nz, got_nan) == 0.0);
       if (!rej_zero || !rej_nan) {
@@ -2666,26 +2708,46 @@ int run_gpu_kcheck(int device) {
           y_cpu[static_cast<size_t>(m) * aN + r] = static_cast<float>(acc);
         }
       }
+      bool invar_finite = true;
       float max_invar_4_16 = 0.0f, max_1_vs_16 = 0.0f;
-      for (size_t i = 0; i < hy_4.size(); ++i) max_invar_4_16 = std::max(max_invar_4_16, std::fabs(hy_4[i] - hy_16[i]));
-      for (size_t i = 0; i < hy_1.size(); ++i) max_1_vs_16 = std::max(max_1_vs_16, std::fabs(hy_1[i] - hy_16[i]));
+      for (size_t i = 0; i < hy_4.size(); ++i) {
+        const float d = std::fabs(hy_4[i] - hy_16[i]);
+        if (!std::isfinite(d)) { invar_finite = false; break; }
+        max_invar_4_16 = std::max(max_invar_4_16, d);
+      }
+      for (size_t i = 0; i < hy_1.size() && invar_finite; ++i) {
+        const float d = std::fabs(hy_1[i] - hy_16[i]);
+        if (!std::isfinite(d)) { invar_finite = false; break; }
+        max_1_vs_16 = std::max(max_1_vs_16, d);
+      }
+      const std::vector<float> y_cpu_1(y_cpu.begin(), y_cpu.begin() + static_cast<ptrdiff_t>(aN));
+      const std::vector<float> y_cpu_4(y_cpu.begin(), y_cpu.begin() + static_cast<ptrdiff_t>(4 * aN));
+      const std::vector<float> y_cpu_16(y_cpu.begin(), y_cpu.begin() + static_cast<ptrdiff_t>(16 * aN));
       const auto st_ex = eval_vec_match(y_cpu, hy_ex);
+      const auto st_1 = eval_vec_match(y_cpu_1, hy_1);
+      const auto st_4 = eval_vec_match(y_cpu_4, hy_4);
+      const auto st_16 = eval_vec_match(y_cpu_16, hy_16);
       const auto st_64 = eval_vec_match(y_cpu, hy_64);
       const bool ok_ada = tier_cu_ok &&
                           vec_match_ok(st_ex, 0.999999, 1e-3) &&
+                          vec_match_ok(st_1, 0.9998, 2.5e-2) &&
+                          vec_match_ok(st_4, 0.9998, 2.5e-2) &&
+                          vec_match_ok(st_16, 0.9998, 2.5e-2) &&
                           vec_match_ok(st_64, 0.9998, 2.5e-2) &&
-                          (max_invar_4_16 == 0.0f) && (max_1_vs_16 < 1e-4f);
+                          invar_finite && (max_invar_4_16 == 0.0f) && (max_1_vs_16 < 1e-4f);
       if (!ok_ada && tier_cu_ok) ++failures;
-      std::printf(" [%s] AdaPair-S8 Zero-SMEM IMMA (VTQ type=%u): cos_exact=%.7f (relL2=%.2e), cos_m64=%.6f (relL2=%.2e), M4-vs-M16=%.1e, M1-vs-M16=%.2e\n",
-                  ok_ada ? "PASS" : "FAIL", tp, st_ex.cos, st_ex.rel_l2, st_64.cos, st_64.rel_l2, max_invar_4_16, max_1_vs_16);
+      std::printf(" [%s] AdaPair-S8 Zero-SMEM IMMA (VTQ type=%u): cos_exact=%.7f, cos(M1/4/16/64)=%.6f/%.6f/%.6f/%.6f, M4-vs-M16=%.1e, M1-vs-M16=%.2e\n",
+                  ok_ada ? "PASS" : "FAIL", tp, st_ex.cos, st_1.cos, st_4.cos, st_16.cos, st_64.cos, max_invar_4_16, max_1_vs_16);
       if (d_wada) (void)cudaFree(d_wada);
     }
 
     // 1b) Concurrent 2-stream nonblocking Split-K isolation regression test (P1-01):
-    //     Launches AdaPair-S8 M=1 with Split-K (N=128, K=4096) simultaneously on two independent nonblocking
-    //     streams with distinct inputs and weights, verifying zero cross-stream scratch/counter interference!
+    //     Scales N with GPU SM count so `plan_adaptive_split_k` is guaranteed to choose S >= 2 on
+    //     both low-SM and high-SM (28..256+ SM) GPUs, verifying zero cross-stream scratch/counter interference!
     if (ada_setup_ok) {
-      const int sN = 128, sK = 4096;
+      const int target_tiles = std::max(2, (ada_tel.sm_count + 1) / 2);
+      const int sN = std::clamp(target_tiles * 64, 128, 8192);
+      const int sK = 4096;
       const uint32_t stp = vx::quant::vtq::kVTQ_T4;
       const size_t srb = vx::quant::row_bytes(stp, sK);
       std::vector<float> sw0(static_cast<size_t>(sN) * sK), sw1(static_cast<size_t>(sN) * sK);
@@ -2736,6 +2798,12 @@ int run_gpu_kcheck(int device) {
           const auto sc1 = kern::gpu::get_volta_splitk_scratch(s1);
           const bool distinct_ws = (sc0.d_ws != nullptr) && (sc1.d_ws != nullptr) &&
                                    (sc0.d_ws != sc1.d_ws) && (sc0.d_cnt != sc1.d_cnt);
+          const int sn_tiles = (sN + 63) / 64;
+          const int ws_cap0 = (sc0.d_ws && sc0.d_cnt && sN <= sc0.max_rows && sn_tiles <= sc0.max_tiles) ? sc0.max_splits : 1;
+          const int ws_cap1 = (sc1.d_ws && sc1.d_cnt && sN <= sc1.max_rows && sn_tiles <= sc1.max_tiles) ? sc1.max_splits : 1;
+          const int plan_s0 = vx::arch::ada::plan_adaptive_split_k(sN, sK, 1, 64, 1, 128, ada_tel, ws_cap0, 4);
+          const int plan_s1 = vx::arch::ada::plan_adaptive_split_k(sN, sK, 1, 64, 1, 128, ada_tel, ws_cap1, 4);
+          const bool splitk_active = (plan_s0 >= 2) && (plan_s1 >= 2);
           for (int rep = 0; rep < 8; ++rep) {
             vx::arch::ada::launch_adapair_s8_linear_sm89<vx::quant::vtq::kVTQ_T4, kern::gpu::OutSeg4>(
                 s0, dw0, sN, sK, dq0, 1, kern::gpu::OutSeg4::single(dy0, sN, sN), false,
@@ -2766,10 +2834,11 @@ int run_gpu_kcheck(int device) {
           }
           const auto m0 = eval_vec_match(ref0, hy0);
           const auto m1 = eval_vec_match(ref1, hy1);
-          const bool ok_sk = sk_ok && distinct_ws && vec_match_ok(m0, 0.9998, 2.5e-2) && vec_match_ok(m1, 0.9998, 2.5e-2);
+          const bool ok_sk = sk_ok && distinct_ws && splitk_active &&
+                             vec_match_ok(m0, 0.9998, 2.5e-2) && vec_match_ok(m1, 0.9998, 2.5e-2);
           if (!ok_sk && sk_ok) ++failures;
-          std::printf(" [%s] Concurrent 2-Stream NonBlocking AdaPair Split-K (N=%d, K=%d): distinct_ws=%d, cos0=%.6f, cos1=%.6f\n",
-                      ok_sk ? "PASS" : "FAIL", sN, sK, distinct_ws ? 1 : 0, m0.cos, m1.cos);
+          std::printf(" [%s] Concurrent 2-Stream NonBlocking AdaPair Split-K (N=%d, K=%d, S=%d/%d): distinct_ws=%d, cos0=%.6f, cos1=%.6f\n",
+                      ok_sk ? "PASS" : "FAIL", sN, sK, plan_s0, plan_s1, distinct_ws ? 1 : 0, m0.cos, m1.cos);
         }
         if (s0) { kern::gpu::release_volta_splitk_scratch(device, s0); (void)cudaStreamDestroy(s0); }
         if (s1) { kern::gpu::release_volta_splitk_scratch(device, s1); (void)cudaStreamDestroy(s1); }

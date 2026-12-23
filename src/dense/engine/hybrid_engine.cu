@@ -581,6 +581,7 @@ struct GgufEngineImpl {
   std::vector<LayerRuntime> layers;
   LayerKvCommitDesc* d_kv_commit_descs = nullptr;
   bool any_non_sp_gpu_slice = false;
+  bool any_offload_slice = false;
   bool allow_adapair_mode = false;
 
   // Streams & Events for 3-Way Hardware Overlap
@@ -1214,7 +1215,10 @@ struct GgufEngineImpl {
         rt.d_down_vram = upload_fitq_sp_matrix(
             rt.ffn_down_type, down_tmp.data(), spec.n_embd, rt.rb_down_vram, rt.n_vram, rt.down_vram_is_sp, allow_adapair_upload);
       }
-      if (rt.n_dma > 0 || rt.n_cpu > 0 || !rt.attn_homog || !rt.ffn_homog_gated) {
+      if (rt.n_dma > 0 || rt.n_cpu > 0) {
+        any_offload_slice = true;
+        any_non_sp_gpu_slice = true;
+      } else if (!rt.attn_homog || !rt.ffn_homog_gated) {
         any_non_sp_gpu_slice = true;
       }
 
@@ -2654,7 +2658,7 @@ struct GgufEngineImpl {
       if (is_prefill_chunk && stage.l_begin + 1 < stage.l_end && layers[stage.l_begin + 1].h_pf_registered) {
         enqueue_pf_l(stage.l_begin + 1);
       }
-      if (any_non_sp_gpu_slice) (void)cudaStreamQuery(dma_stream);
+      if (any_offload_slice) (void)cudaStreamQuery(dma_stream);
 
       double step_cpu_ms = 0.0;
       double step_xw_ms = 0.0;
@@ -3168,7 +3172,7 @@ struct GgufEngineImpl {
           add_bias_rows(d_ffn_accum, spec.n_embd, rt.d_b_ffn_down, M, spec.n_embd);
         }
 
-        if (run_cpu_avx2 || (plan.hw.is_wddm && any_non_sp_gpu_slice)) {
+        if (run_cpu_avx2 || (plan.hw.is_wddm && any_offload_slice)) {
           (void)cudaStreamQuery(dma_stream);
           (void)cudaStreamQuery(compute_stream);
         }
@@ -3543,6 +3547,7 @@ struct GgufEngineImpl {
 
     const bool want_taps = (on_prefill_tap_chunk && d_tap_bf16 != nullptr && !tap_layer_ids.empty());
     const int num_taps = want_taps ? static_cast<int>(tap_layer_ids.size()) : 0;
+    const int tap_chunk_cap = std::max(1, std::min(max_batch, kPrefillChunkSize));
     std::vector<std::vector<uint16_t>> h_sc_taps_slot;
     std::vector<uint16_t> h_tap_interleave;
     if (want_taps) {
@@ -3550,7 +3555,7 @@ struct GgufEngineImpl {
       for (int ts = 0; ts < num_taps; ++ts) {
         h_sc_taps_slot[static_cast<size_t>(ts)].resize(sc_cap * static_cast<size_t>(spec.n_embd));
       }
-      h_tap_interleave.resize(static_cast<size_t>(kPrefillChunkSize) * static_cast<size_t>(num_taps) *
+      h_tap_interleave.resize(static_cast<size_t>(tap_chunk_cap) * static_cast<size_t>(num_taps) *
                               static_cast<size_t>(spec.n_embd));
     }
 
@@ -4101,13 +4106,13 @@ struct GgufEngineImpl {
         max_seq_since_reset = slot_max_seq[0];
       }
 
-      // Flush DFlash target taps in `kPrefillChunkSize` chunks!
+      // Flush DFlash target taps bounded by `min(max_batch, kPrefillChunkSize)` (matching `d_tap_bf16` capacity).
       if (want_taps) {
         AXD_CU_CK(cudaStreamSynchronize(compute_stream));
         const size_t H = static_cast<size_t>(spec.n_embd);
         const size_t tap_row_elems = static_cast<size_t>(num_taps) * H;
-        for (int sub = 0; sub < S_len; sub += kPrefillChunkSize) {
-          const int n_sub = std::min(kPrefillChunkSize, S_len - sub);
+        for (int sub = 0; sub < S_len; sub += tap_chunk_cap) {
+          const int n_sub = std::min(tap_chunk_cap, S_len - sub);
           for (int m = 0; m < n_sub; ++m) {
             for (int ts = 0; ts < num_taps; ++ts) {
               std::memcpy(h_tap_interleave.data() + (static_cast<size_t>(m) * num_taps + ts) * H,
@@ -4433,7 +4438,7 @@ class GgufEngineBackend final : public EngineBackend {
     if (!sc_disabled && !impl_->use_paged_kv && !impl_->kv_fp4 && !impl_->has_ple &&
         impl_->max_lora_rank == 0 && slot_id == 0 &&
         impl_->stage.l_begin == 0 && impl_->stage.l_end == impl_->spec.n_layer &&
-        impl_->any_non_sp_gpu_slice && total > static_cast<size_t>(micro_tile)) {
+        impl_->any_offload_slice && total > static_cast<size_t>(micro_tile)) {
       used_superchunk = impl_->try_prefill_layer_first_superchunk(
           prompt_tokens, last_logits_out, mm_spans, micro_tile, next_tok);
     }
@@ -4513,8 +4518,9 @@ class GgufEngineBackend final : public EngineBackend {
       if (impl_->on_prefill_tap_chunk && impl_->d_tap_bf16 != nullptr) {
         AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
         const size_t tap_row_elems = impl_->tap_layer_ids.size() * static_cast<size_t>(impl_->spec.n_embd);
-        for (int sub = 0; sub < chunk; sub += kPrefillChunkSize) {
-          const int n_sub = std::min(kPrefillChunkSize, chunk - sub);
+        const int tap_chunk_cap = std::max(1, std::min(impl_->max_batch, kPrefillChunkSize));
+        for (int sub = 0; sub < chunk; sub += tap_chunk_cap) {
+          const int n_sub = std::min(tap_chunk_cap, chunk - sub);
           impl_->on_prefill_tap_chunk(impl_->d_tap_bf16 + static_cast<size_t>(sub) * tap_row_elems,
                                       chunk_start_pos + sub, n_sub);
         }

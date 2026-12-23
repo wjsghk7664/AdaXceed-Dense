@@ -1359,10 +1359,8 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act(m0, mc);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
     return true;
   }
@@ -1377,10 +1375,8 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
       const int fuse_grid = std::min(4096, ((nr >> 3) * nb + 7) / 8);
       k_fuse_adapair_vtq_to_e4m3_128_sm89<VTYPE><<<fuse_grid, 256, 0, stream>>>(
           d_w_ada, r0, nr, K, w_codes, w_scales);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
   }
   return true;

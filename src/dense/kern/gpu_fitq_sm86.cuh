@@ -1339,6 +1339,22 @@ inline bool normalize_splitk_stream_key(cudaStream_t stream, uintptr_t& key_out)
   // cudaStreamPerThread is a thread-local sentinel sharing one handle value across threads;
   // disable split-K cleanly instead of aliasing across concurrent host threads.
   if (stream == cudaStreamPerThread) return false;
+#if defined(CUDA_API_PER_THREAD_DEFAULT_STREAM)
+  // Under --default-stream per-thread (PTDS), stream == nullptr resolves to an implicit
+  // per-host-thread default stream; disable split-K so concurrent threads never share slot 0.
+  if (stream == nullptr) return false;
+#elif defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)
+  if (stream == nullptr) {
+    const bool had_prior_err = (cudaPeekAtLastError() != cudaSuccess);
+    unsigned long long null_id = 0, leg_id = 0;
+    if (cudaStreamGetId(nullptr, &null_id) != cudaSuccess ||
+        cudaStreamGetId(cudaStreamLegacy, &leg_id) != cudaSuccess ||
+        null_id != leg_id) {
+      if (!had_prior_err) (void)cudaGetLastError();
+      return false;
+    }
+  }
+#endif
   if (stream == cudaStreamLegacy) {
     key_out = 0;
     return true;
@@ -1348,9 +1364,10 @@ inline bool normalize_splitk_stream_key(cudaStream_t stream, uintptr_t& key_out)
 }
 
 inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr) {
+  const bool had_prior_err = (cudaPeekAtLastError() != cudaSuccess);
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= vx::gpu::kMaxDeviceContexts) {
-    (void)cudaGetLastError();
+    if (!had_prior_err) (void)cudaGetLastError();
     return {};
   }
   uintptr_t skey = 0;
@@ -1373,11 +1390,11 @@ inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr
   }
   if (free_idx < 0) return {};  // Never share split-K scratch across distinct streams.
 
-  // Never allocate or memset during CUDA Graph capture (if unallocated, fall back cleanly to S=1).
-  if (stream != nullptr) {
+  // Never allocate or memset during CUDA Graph capture (including default stream); fall back cleanly to S=1.
+  {
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
-      (void)cudaGetLastError();
+      if (!had_prior_err) (void)cudaGetLastError();
       return {};
     }
   }
@@ -1395,13 +1412,13 @@ inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr
                            static_cast<size_t>(sc.max_rows);
   size_t want_elems = std::max(VoltaSplitKScratch::kHighBatchWsElems, dyn_elems);
   if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-    (void)cudaGetLastError();
+    if (!had_prior_err) (void)cudaGetLastError();
     sc.max_toks = VoltaSplitKScratch::kMaxToks;
     sc.max_splits = VoltaSplitKScratch::kMaxSplits;
     sc.max_rows = VoltaSplitKScratch::kMaxRows;
     want_elems = VoltaSplitKScratch::kBaseWsElems;
     if (cudaMalloc(&sc.d_ws, want_elems * sizeof(float)) != cudaSuccess) {
-      (void)cudaGetLastError();
+      if (!had_prior_err) (void)cudaGetLastError();
       return {};
     }
   }
@@ -1409,7 +1426,7 @@ inline VoltaSplitKScratch get_volta_splitk_scratch(cudaStream_t stream = nullptr
   const size_t cnt_b = static_cast<size_t>(max_tiles) * sizeof(unsigned int);
   if (cudaMalloc(&sc.d_cnt, cnt_b) != cudaSuccess ||
       cudaMemsetAsync(sc.d_cnt, 0, cnt_b, stream) != cudaSuccess) {
-    (void)cudaGetLastError();
+    if (!had_prior_err) (void)cudaGetLastError();
     if (sc.d_cnt) (void)cudaFree(sc.d_cnt);
     (void)cudaFree(sc.d_ws);
     return {};

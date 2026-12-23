@@ -89,6 +89,7 @@ set_source_files_properties(
   src/cli/vx_main.cpp
   src/cli/vx_dense_only_main.cpp
   src/dense/cli/axd_main.cpp
+  src/dense/plan/dense_planner.cpp
   src/prefill/vx_pf_main.cpp
   src/tier/vx_tier_main.cpp
   src/probe/probe_host.cpp

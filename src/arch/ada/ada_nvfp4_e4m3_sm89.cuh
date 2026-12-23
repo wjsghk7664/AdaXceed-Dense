@@ -244,10 +244,8 @@ inline bool launch_ada_nvfp4_fp8_gemm(
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act_chunk(m0, mc);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
     return true;
   }
@@ -262,10 +260,8 @@ inline bool launch_ada_nvfp4_fp8_gemm(
       const int fuse_grid = std::min(4096, (nr * nb128 + 7) / 8);
       k_fuse_nvfp4_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
           d_w, N_total, r0, nr, K, w_codes, w_scales, is_sp);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
   }
   return true;
@@ -345,10 +341,8 @@ inline bool launch_ada_mxfp8_fp8_gemm(
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act_chunk(m0, mc);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
     return true;
   }
@@ -363,10 +357,8 @@ inline bool launch_ada_mxfp8_fp8_gemm(
       const int fuse_grid = std::min(4096, (nr * nb128 + 7) / 8);
       k_fuse_mxfp8_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
           d_w + static_cast<size_t>(r0) * rb, rb, nr, K, w_codes, w_scales);
-      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
-        return false;
-      }
+      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
     }
   }
   return true;
