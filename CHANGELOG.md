@@ -1,12 +1,42 @@
 # Changelog
 
-All notable changes to **CUDAXceed** (the canonical all-architecture, all-model upstream hub of the Xceed ecosystem) are documented in this file.
-
-This changelog also tracks its specialized derivative fork profiles (`VoltaXceed`, `AmpereXceed`, `AdaXceed`, `BlackwellXceed`, and `*-Dense`).
+All notable changes to **AdaXceed-Dense (`adx`)** (and its upstream **CUDAXceed** hub) are documented in this file.
 
 ---
 
-## [0.8.0] - 2026-12-23 — AdaXceed (`sm_89` `Ada-Dual-8`), `head_dim=512` FlashPrefill & GPU Dense SpecInfer
+## [0.1.0] - 2026-12-23 — Initial Public Release of AdaXceed-Dense (`sm_89` Ada Lovelace · `Ada-Dual-8`)
+
+### English
+
+- **Initial Public Release (`v0.1.0`)**: Dedicated lightweight Universal Dense & Vision-Language inference engine for **NVIDIA Ada Lovelace (`sm_89`)** — prioritizing consumer **GeForce RTX 40-Series (RTX 4060–4090, Windows WDDM & Linux)** alongside **RTX 6000 Ada / L40S** with **zero GPU-model-name hardcoding**.
+- **`Ada-Dual-8` Native Architecture**:
+  - **Zero-Scratch Fused & L2-Resident `NVFP4 -> FP8 E4M3/128` QMMA**: Fused zero-scratch (`0 B` weight scratch, `0` register spills) for batched decode `M = 32..511` (`C = 2..16`), auto-switching to L2-resident 2-pass `64×128` (`305 TFLOPS`, `0` spills) for long prefill `M >= 512`, with live 30 us `FP8 f32/f16` MMA cycle-ratio probing (`F16Block128` `2×` GeForce full rate vs `F32Direct` workstation/datacenter).
+  - **`AdaPair-S8` Direct-IMMA**: Zero-SMEM, zero-shuffle, zero-`xsum` symmetric `s8` INT8 Tensor Core across all 6 `VTQ 1.0` tiers (`64..69`) + coalesced SMEM-staged `VTQ -> E4M3/128` prefill.
+  - **Full-VRAM Batched CUDA Graphs, Batched Prefill (`prefill_batch`), Adaptive L2 Persistence, `head_dim=512` Tensor Core FlashPrefill (`9.74×`), Zero-D2H GPU SpecInfer (`T=0.7`) & GPU Masked Greedy Argmax (`T=0.0`)**.
+- **Pre-Quantized Model Ecosystem (Zero Duplication)**:
+  - Native acceleration for existing `BX-*` (`NVFP4` / `NVFP4+VTQ`), `AX-*` (`FITQ`), `VX-*` (`VTQ`), and all 30 GGML GGUF formats, plus newly published bit-exact **`karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4`** and **`karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**.
+- **Physical `sm_89` Verification (`sparkDash EN + KO`, Best-of-3, `lossless=yes`, default AUTO)**:
+  - **1× RTX 4090 24GB**: `AX-Muse-30B-NVFP4` (`55.37` AR · `672.66` C=1 · **`2,664.43`** C=16 Pure Dec · `3,755/3,961/3,848` Prefill), `Muse-30B-Win16G` (`62.71` AR · **`746.99`** C=1 · `2,483.10` C=16 Pure Dec · `3,897/4,109/3,985` Prefill), `Gemma-4-12B NVFP4` (**`108.40`** AR `99.5%` roofline · **`796.94`** KO C=1 · `2,081.28` C=16 Pure Dec · `6,671/6,435/5,607` Prefill), `Gemma-4-31B NVFP4` (`44.82` AR · **`500.54`** KO C=1 · `1,224.97` C=16 Pure Dec · `2,841/2,610/2,254` Prefill).
+  - **1× RTX 4060 Ti 16GB**: `Muse-30B-Win16G` (`19.74` AR · `227.29` KO C=1 · `521.86` C=16 Pure Dec · `963/941/906` Prefill), `Gemma-4-12B NVFP4` (`33.77` AR · `1,512/800/479` Prefill).
+  - **Quality Gates**: MSVC `/W4 /WX` + CUDA 12.9 (`sm_86;sm_89`) clean, GCC `-Werror` Linux Host CI PASS, `CTest` PASS, `adx kcheck 0 failure(s)`, Codex CLI PR Gate `# READY TO MERGE` (`P0=0, P1=0`).
+
+### 한국어
+
+- **최초 공개 릴리즈 (`v0.1.0`)**: **NVIDIA Ada Lovelace (`sm_89`)** 전용 경량 범용 Dense·비전-언어 추론 엔진으로, **GPU 카드명 하드코딩 0%** 원칙하에 소비자 주력 **GeForce RTX 40 시리즈(RTX 4060–4090, Windows WDDM 및 Linux)**와 **RTX 6000 Ada / L40S**를 지원합니다.
+- **`Ada-Dual-8` 네이티브 아키텍처**:
+  - **Zero-Scratch Fused 및 L2 상주 `NVFP4 -> FP8 E4M3/128` QMMA**: 배치 디코딩 `M = 32..511` (`C = 2..16`)에서 가중치 스크래치 `0 B`·레지스터 스필 `0`의 융합 커널을 구동하고, 장문 프리필 `M >= 512`에서는 L2 상주 2-Pass `64×128` (`305 TFLOPS`, `0` 스필)로 자동 전환하며, 30 us 실측 `FP8 f32/f16` MMA 프로브로 GeForce `2×` 풀레이트(`F16Block128`) vs 워크스테이션/데이터센터(`F32Direct`)를 자동 선택합니다.
+  - **`AdaPair-S8` Direct-IMMA**: 6종 `VTQ 1.0` 티어(`64..69`) 전체에서 Zero-SMEM·Zero-Shuffle·Zero-`xsum` 대칭 `s8` INT8 Tensor Core 및 코얼레스드 SMEM 스테이징 `VTQ -> E4M3/128` 프리필을 실행합니다.
+  - **풀-VRAM 배치 CUDA Graph, 배치 프리필(`prefill_batch`), 적응형 L2 영속 캐시, `head_dim=512` Tensor Core FlashPrefill (`9.74×`), Zero-D2H GPU SpecInfer (`T=0.7`) 및 GPU 마스킹 그리디 Argmax (`T=0.0`)**.
+- **사전 양자화 모델 생태계 (중복 양자화 0건)**:
+  - 기존 `BX-*` (`NVFP4` / `NVFP4+VTQ`), `AX-*` (`FITQ`), `VX-*` (`VTQ`) 및 30종 전체 GGML GGUF 포맷을 네이티브 가속하며, 신규 비트 일치 **`karwin7664/AX-Muse-Glimmer-1.5-30B-NVFP4`** 및 **`karwin7664/AX-Muse-Glimmer-1.5-30B-Uncensored-NVFP4`**를 함께 공개합니다.
+- **실기 `sm_89` 검증 (`sparkDash EN + KO`, Best-of-3, `lossless=yes`, 기본 AUTO)**:
+  - **1× RTX 4090 24GB**: `AX-Muse-30B-NVFP4` (`55.37` AR · `672.66` C=1 · **`2,664.43`** C=16 순수 디코딩 · `3,755/3,961/3,848` 프리필), `Muse-30B-Win16G` (`62.71` AR · **`746.99`** C=1 · `2,483.10` C=16 순수 디코딩 · `3,897/4,109/3,985` 프리필), `Gemma-4-12B NVFP4` (**`108.40`** AR 루프라인 `99.5%` · **`796.94`** KO C=1 · `2,081.28` C=16 순수 디코딩 · `6,671/6,435/5,607` 프리필), `Gemma-4-31B NVFP4` (`44.82` AR · **`500.54`** KO C=1 · `1,224.97` C=16 순수 디코딩 · `2,841/2,610/2,254` 프리필).
+  - **1× RTX 4060 Ti 16GB**: `Muse-30B-Win16G` (`19.74` AR · `227.29` KO C=1 · `521.86` C=16 순수 디코딩 · `963/941/906` 프리필), `Gemma-4-12B NVFP4` (`33.77` AR · `1,512/800/479` 프리필).
+  - **품질 게이트**: MSVC `/W4 /WX` + CUDA 12.9 (`sm_86;sm_89`) 무경고, GCC `-Werror` Linux Host CI 통과, `CTest` 통과, `adx kcheck 0 failure(s)`, Codex CLI PR 게이트 `# READY TO MERGE` (`P0=0, P1=0`).
+
+---
+
+## [0.8.0] - 2026-12-23 — Upstream CUDAXceed AdaXceed (`sm_89` `Ada-Dual-8`), `head_dim=512` FlashPrefill & GPU Dense SpecInfer
 
 ### Ada Lovelace (`sm_89`) Native Pack (`Ada-Dual-8` — Zero Card-Name Hardcoding)
 
