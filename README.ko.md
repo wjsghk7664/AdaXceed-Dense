@@ -77,6 +77,12 @@ ctest --test-dir build-cuda --output-on-failure
 #### Windows (`x64`, VS 2022 Native Tools PowerShell, RTX 40xx WDDM)
 
 ```powershell
+# 방법 A: Windows x64 Ada sm_89 사전 빌드 바이너리 다운로드 (v0.1.0)
+curl.exe -fL https://github.com/wjsghk7664/AdaXceed-Dense/releases/download/v0.1.0/adx-win64-sm89.exe -o adx.exe
+.\adx.exe --version
+.\adx.exe kcheck --device 0
+
+# 방법 B: 소스 빌드
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
 cmake --build build-cuda --parallel
 

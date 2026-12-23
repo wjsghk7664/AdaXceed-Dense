@@ -77,6 +77,12 @@ ctest --test-dir build-cuda --output-on-failure
 #### Windows (`x64`, VS 2022 Native Tools PowerShell, RTX 40xx WDDM)
 
 ```powershell
+# Option A: Prebuilt Windows x64 Ada sm_89 binary (v0.1.0)
+curl.exe -fL https://github.com/wjsghk7664/AdaXceed-Dense/releases/download/v0.1.0/adx-win64-sm89.exe -o adx.exe
+.\adx.exe --version
+.\adx.exe kcheck --device 0
+
+# Option B: Build from source
 cmake -S . -B build-cuda -G Ninja -DCMAKE_BUILD_TYPE=Release -DVX_WERROR=ON
 cmake --build build-cuda --parallel
 
