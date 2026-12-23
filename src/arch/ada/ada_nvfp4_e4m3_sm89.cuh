@@ -188,6 +188,23 @@ __device__ __forceinline__ uint16_t ada_cvt_f16x2_to_e4m3x2_u16(uint32_t f16x2_b
 #endif
 }
 
+__device__ __forceinline__ uint32_t ada_max4_u3(uint32_t a, uint32_t b) {
+  const uint32_t ge = ((a | 0x08080808u) - b) & 0x08080808u;
+  const uint32_t mask = ge - (ge >> 3);
+  return b ^ ((a ^ b) & mask);
+}
+
+// Exact max |E2M1| magnitude across 16 packed 4-bit nibbles in `uint2 q` (branchless, zero FP16 unpack).
+__device__ __forceinline__ float ada_e2m1x16_max_abs(uint2 q) {
+  const uint32_t m0 = ada_max4_u3(q.x & 0x07070707u, (q.x >> 4) & 0x07070707u);
+  const uint32_t m1 = ada_max4_u3(q.y & 0x07070707u, (q.y >> 4) & 0x07070707u);
+  uint32_t m4 = ada_max4_u3(m0, m1);
+  m4 = ada_max4_u3(m4, m4 >> 16);
+  const uint32_t m = ada_max4_u3(m4, m4 >> 8) & 7u;
+  // 2x exact E2M1 magnitudes for 3-bit codes 0..7: {0, 1, 2, 3, 4, 6, 8, 12} -> 0xC8643210u.
+  return 0.5f * static_cast<float>((0xC8643210u >> (m << 2)) & 0xFu);
+}
+
 __device__ __forceinline__ uint32_t ada_e2m1x4_scaled_to_e4m3x4(uint16_t nib4, __half2 h_sc) {
   uint32_t h01_u, h23_u;
   vx::gpu::cvt_e2m1x4_to_f16x4_u32x2(nib4, h01_u, h23_u);
@@ -321,21 +338,30 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
     *reinterpret_cast<uint4*>(stage_b(st) + b_smem_off) = e16;
   };
 
-  auto finalize_b_scales_and_store_h0 = [&](int blk, uint8_t u8_s0, uint8_t u8_s1, uint2 q0, __half2& h_sc1_out) {
+  auto finalize_b_scales_and_store_h0 = [&](int blk, uint8_t u8_s0, uint8_t u8_s1,
+                                            uint2 q0, uint2 q1, __half2& h_sc1_out) {
     const uint16_t s01_u16 = static_cast<uint16_t>(u8_s0) | (static_cast<uint16_t>(u8_s1) << 8);
     const uint32_t s01_h2 = vx::gpu::cvt_ue4m3x2_to_f16x2_u32(s01_u16);
     const float2 s01_f = __half22float2(*reinterpret_cast<const __half2*>(&s01_h2));
-    float sm = fmaxf(s01_f.x, s01_f.y);
-    sm = fmaxf(sm, __shfl_xor_sync(0xFFFFFFFFu, sm, 1));
-    sm = fmaxf(sm, __shfl_xor_sync(0xFFFFFFFFu, sm, 2));
-    // NVFP4 max E2M1 magnitude is 6.0f -> blk_sc = sm * (6.0f / kAdaFp8WgtPeak) = sm * 1.5f guarantees |w_e4m3| <= 4.0f!
-    const float blk_sc = sm * (6.0f / kAdaFp8WgtPeak);
-    const float inv_sc = (sm > 0.0f) ? ((kAdaFp8WgtPeak / 6.0f) / sm) : 0.0f;
+    const float s0_f = isfinite(s01_f.x) ? s01_f.x : 0.0f;
+    const float s1_f = isfinite(s01_f.y) ? s01_f.y : 0.0f;
+    // Match 2-pass `k_fuse_nvfp4_to_e4m3_128_sm89`: reduce actual dequantized `amax` across all 128 elements (q0 & q1),
+    // preventing underflow on blocks whose real E2M1 max magnitude is < 6.0f.
+    const float m0_f = ada_e2m1x16_max_abs(q0);
+    const float m1_f = ada_e2m1x16_max_abs(q1);
+    float amax = fmaxf(s0_f * m0_f, s1_f * m1_f);
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    const bool valid_amax = (amax > 0.0f) && isfinite(amax);
+    const float blk_sc = valid_amax ? (amax * (1.0f / kAdaFp8WgtPeak)) : 0.0f;
+    const float inv_sc = valid_amax ? (kAdaFp8WgtPeak / amax) : 0.0f;
     if (t4 == 0) {
       stage_bsc(blk & 1)[r_loc] = blk_sc;
     }
-    const __half2 h_sc0 = __float2half2_rn(s01_f.x * inv_sc);
-    h_sc1_out = __float2half2_rn(s01_f.y * inv_sc);
+    // Guard zero sub-blocks (`m == 0`) so large UE4M3 scale * inv_sc never overflows FP16 (0 * inf = NaN).
+    // For any nonzero sub-block (`m >= 0.5f`), `s * inv_sc <= 2 * kAdaFp8WgtPeak` (8.0f), strictly finite in FP16.
+    const __half2 h_sc0 = __float2half2_rn((m0_f > 0.0f) ? (s0_f * inv_sc) : 0.0f);
+    h_sc1_out = __float2half2_rn((m1_f > 0.0f) ? (s1_f * inv_sc) : 0.0f);
     store_b_e4m3(0, q0, h_sc0);
   };
 
@@ -348,14 +374,16 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
     }
   }
 
-  // Prologue: prime blk=0 stage 0 (`smem_A[0]`, `smem_B[0]`, `smem_b_scales[0]`) and hold `h_sc1` in register.
+  // Prologue: prime blk=0 stage 0 (`smem_A[0]`, `smem_B[0]`, `smem_b_scales[0]`) and hold `q1` + `h_sc1` in register.
   __half2 h_sc1;
+  uint2 q1 = make_uint2(0u, 0u);
   {
     load_a_stage(0, 0);
     uint8_t s0, s1;
     fetch_b_scale_pair(0, s0, s1);
     const uint2 q0 = fetch_b_nibbles(0);
-    finalize_b_scales_and_store_h0(0, s0, s1, q0, h_sc1);
+    q1 = fetch_b_nibbles(1);
+    finalize_b_scales_and_store_h0(0, s0, s1, q0, q1, h_sc1);
     vx::gpu::cp_async_wait<0>();
     __syncthreads();
   }
@@ -366,9 +394,8 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
   const int b_ld_half = (lane >> 3) & 1;
 
   for (int blk = 0; blk < n_blk128; ++blk) {
-    // 1) Issue stage-1 global loads (`A[2*blk+1]` via cp.async + `B[2*blk+1]` nibbles) BEFORE sub=0 MMA!
+    // 1) Issue stage-1 global load (`A[2*blk+1]` via cp.async) BEFORE sub=0 MMA (`q1` is already register-prefetched!).
     load_a_stage(1, (blk << 1) + 1);
-    const uint2 q1 = fetch_b_nibbles((blk << 1) + 1);
 
     // Prefetch per-K=128 activation scales (global) and weight scales (already in fast SMEM!).
     const float* a_sc_blk = a_scales + static_cast<size_t>(blk) * static_cast<size_t>(M);
@@ -456,7 +483,7 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
     vx::gpu::cp_async_wait<0>();
     __syncthreads();
 
-    // Sub-step 1: prefetch next block's stage-0 loads BEFORE running sub=1 MMA!
+    // Sub-step 1: prefetch next block's stage-0/1 loads BEFORE running sub=1 MMA!
     uint8_t next_s0 = 0u, next_s1 = 0u;
     uint2 next_q0 = make_uint2(0u, 0u);
     const bool has_next = (blk + 1 < n_blk128);
@@ -464,6 +491,7 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
       load_a_stage(0, (blk + 1) << 1);
       fetch_b_scale_pair(blk + 1, next_s0, next_s1);
       next_q0 = fetch_b_nibbles((blk + 1) << 1);
+      q1 = fetch_b_nibbles(((blk + 1) << 1) + 1);
     }
 
     run_mma_stage(1);
@@ -490,7 +518,7 @@ __global__ void __launch_bounds__(256, 2) k_ada_nvfp4_fused_fp8_gemm_sm89(
     }
 
     if (has_next) {
-      finalize_b_scales_and_store_h0(blk + 1, next_s0, next_s1, next_q0, h_sc1);
+      finalize_b_scales_and_store_h0(blk + 1, next_s0, next_s1, next_q0, q1, h_sc1);
       vx::gpu::cp_async_wait<0>();
       __syncthreads();
     }

@@ -578,6 +578,8 @@ struct GgufEngineImpl {
   int uniform_swa_ring_cap = 0;
   int uniform_swa_slot_stride = 0;
   int uniform_glob_slot_stride = 0;
+  bool swa_layout_uniform = true;
+  bool has_long_rope = false;
   int logit_row_cap = kMaxSpecWindow;
   int max_decode_m = kMaxSpecWindow;
   std::vector<int> slot_seq_len;
@@ -1063,6 +1065,7 @@ struct GgufEngineImpl {
           std::vector<float> inv_l;
           model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
           rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
+          has_long_rope = true;
         } else {
           rt.rope_mscale_long = rt.rope_mscale_short;
         }
@@ -1129,6 +1132,9 @@ struct GgufEngineImpl {
         if (uniform_swa_ring_cap == 0) {
           uniform_swa_ring_cap = rt.swa_ring_cap;
           uniform_swa_slot_stride = rt.kv_cap_tokens;
+        } else if (rt.swa_ring_cap != uniform_swa_ring_cap ||
+                   rt.kv_cap_tokens != uniform_swa_slot_stride) {
+          swa_layout_uniform = false;
         }
       } else {
         if (uniform_glob_slot_stride == 0) {
@@ -3573,13 +3579,15 @@ struct GgufEngineImpl {
       }
       if (entry) {
         if (entry->exec) {
-          if (cudaGraphLaunch(entry->exec, compute_stream) == cudaSuccess) {
+          const cudaError_t lerr = cudaGraphLaunch(entry->exec, compute_stream);
+          if (lerr == cudaSuccess) {
             stats.last_step_cpu_ms = 0.0;
             stats.last_step_xwait_ms = 0.0;
             return;
           }
+          if (lerr != cudaErrorMemoryAllocation) AXD_CU_CK(lerr);
           (void)cudaGetLastError();
-          (void)cudaStreamSynchronize(compute_stream);
+          AXD_CU_CK(cudaStreamSynchronize(compute_stream));
           clear_decode_graphs();
           cuda_graph_disabled = true;
         } else if (entry->seen == 0) {
@@ -3589,6 +3597,7 @@ struct GgufEngineImpl {
           return;
         } else {
           // Capture on 2nd call for this shape (RAII guard guarantees end-capture on exception unwind):
+          cudaError_t launch_err = cudaSuccess;
           cudaGraph_t graph = nullptr;
           {
             vx::gpu::ScopedStreamCapture cap(compute_stream);
@@ -3599,7 +3608,8 @@ struct GgufEngineImpl {
                 cudaGraphExec_t exec = nullptr;
                 if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
                   (void)cudaGraphDestroy(graph);
-                  if (cudaGraphLaunch(exec, compute_stream) == cudaSuccess) {
+                  launch_err = cudaGraphLaunch(exec, compute_stream);
+                  if (launch_err == cudaSuccess) {
                     entry->exec = exec;
                     stats.last_step_cpu_ms = 0.0;
                     stats.last_step_xwait_ms = 0.0;
@@ -3614,8 +3624,11 @@ struct GgufEngineImpl {
               }
             }
           }
+          if (launch_err != cudaSuccess && launch_err != cudaErrorMemoryAllocation) {
+            AXD_CU_CK(launch_err);
+          }
           (void)cudaGetLastError();
-          (void)cudaStreamSynchronize(compute_stream);
+          AXD_CU_CK(cudaStreamSynchronize(compute_stream));
           clear_decode_graphs();
           cuda_graph_disabled = true;
         }
@@ -4427,7 +4440,9 @@ class GgufEngineBackend final : public EngineBackend {
   int max_logit_rows() const override { return impl_->logit_row_cap; }
   int max_batch_tokens() const override { return impl_->max_batch; }
   bool supports_batched_prefill() const override {
-    return impl_->max_slots > 1 && impl_->stage.is_first && impl_->stage.is_last && !impl_->kv_fp4;
+    return impl_->max_slots > 1 && impl_->stage.is_first && impl_->stage.is_last &&
+           !impl_->kv_fp4 && !impl_->has_long_rope &&
+           (impl_->use_paged_kv || !impl_->has_swa_layers || impl_->swa_layout_uniform);
   }
 
   void reset_slot_kv(int slot_id) override {
@@ -4612,17 +4627,6 @@ class GgufEngineBackend final : public EngineBackend {
                     int32_t* argmax_out,
                     bool keep_device_logits) override {
     if (slices.empty()) return 0;
-    if (slices.size() == 1 || !supports_batched_prefill()) {
-      int n_fin = 0;
-      for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& sl = slices[i];
-        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
-                                         keep_device_logits && sl.compute_logits);
-        if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-        if (sl.compute_logits) ++n_fin;
-      }
-      return n_fin;
-    }
 
     AXD_CU_CK(cudaSetDevice(impl_->cfg.device));
     const int n_seqs = static_cast<int>(slices.size());
@@ -4654,11 +4658,54 @@ class GgufEngineBackend final : public EngineBackend {
       max_prefix_len = std::max(max_prefix_len, cur_seq);
       if (sl.compute_logits) ++n_finished;
     }
-    if (total_m > impl_->max_batch) {
-      vx::fail("GgufEngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, impl_->max_batch);
-    }
     if (impl_->stage.is_last && keep_device_logits && n_finished > impl_->logit_row_cap) {
       vx::fail("GgufEngineBackend::prefill_batch: n_finished {} > logit_row_cap {}", n_finished, impl_->logit_row_cap);
+    }
+
+    if (slices.size() == 1 || !supports_batched_prefill()) {
+      if (argmax_out) {
+        for (int s = 0; s < n_seqs; ++s) argmax_out[s] = 0;
+      }
+      if (!keep_device_logits || n_finished == 0 || !impl_->stage.is_last) {
+        for (int s = 0; s < n_seqs; ++s) {
+          const auto& sl = slices[static_cast<size_t>(s)];
+          const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, false);
+          if (argmax_out && sl.compute_logits) argmax_out[s] = tok;
+        }
+        return n_finished;
+      }
+      // Preserve device logits in exact `0 .. n_finished-1` order across sequential `prefill_slot` calls:
+      // 1) Run non-logit slices first so they never clobber `d_logits[0]`.
+      // 2) Run finished slices in reverse order (`k = n_finished-1 .. 0`), copying `d_logits[0] -> d_logits[k]`
+      //    for `k > 0` and leaving `k == 0` resident in `d_logits[0]`! (Zero extra VRAM allocation.)
+      std::vector<int> fin_indices;
+      fin_indices.reserve(static_cast<size_t>(n_finished));
+      for (int s = 0; s < n_seqs; ++s) {
+        if (slices[static_cast<size_t>(s)].compute_logits) {
+          fin_indices.push_back(s);
+        } else {
+          (void)prefill_slot(slices[static_cast<size_t>(s)].slot_id,
+                             slices[static_cast<size_t>(s)].tokens, nullptr, {}, false);
+        }
+      }
+      const size_t row_bytes = static_cast<size_t>(impl_->spec.n_vocab) * sizeof(float);
+      for (int k = n_finished - 1; k >= 0; --k) {
+        const int s = fin_indices[static_cast<size_t>(k)];
+        const auto& sl = slices[static_cast<size_t>(s)];
+        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, true);
+        if (argmax_out) argmax_out[s] = tok;
+        if (k > 0) {
+          AXD_CU_CK(cudaMemcpyAsync(
+              impl_->d_logits + static_cast<size_t>(k) * static_cast<size_t>(impl_->spec.n_vocab),
+              impl_->d_logits, row_bytes, cudaMemcpyDeviceToDevice, impl_->compute_stream));
+          AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
+        }
+      }
+      return n_finished;
+    }
+
+    if (total_m > impl_->max_batch) {
+      vx::fail("GgufEngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, impl_->max_batch);
     }
 
     const auto t0 = std::chrono::steady_clock::now();

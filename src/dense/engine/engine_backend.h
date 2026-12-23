@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 
+#include "core/error.h"
 #include "engine/hybrid_engine.h"
 
 namespace axd::engine {
@@ -65,12 +66,23 @@ class EngineBackend {
                             int32_t* argmax_out,
                             bool keep_device_logits) {
     int n_fin = 0;
+    size_t last_fin = 0;
+    for (size_t i = 0; i < slices.size(); ++i) {
+      if (slices[i].compute_logits) {
+        ++n_fin;
+        last_fin = i;
+      }
+    }
+    // Base sequential fallback can only keep device logits when at most one slice requests them AND it runs last.
+    if (keep_device_logits && n_fin > 0 && (n_fin > 1 || last_fin + 1 != slices.size())) {
+      vx::fail("EngineBackend::prefill_batch: sequential fallback cannot preserve device logits for {} finished / {} slices",
+               n_fin, slices.size());
+    }
     for (size_t i = 0; i < slices.size(); ++i) {
       const auto& sl = slices[i];
       const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
                                        keep_device_logits && sl.compute_logits);
       if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-      if (sl.compute_logits) ++n_fin;
     }
     return n_fin;
   }

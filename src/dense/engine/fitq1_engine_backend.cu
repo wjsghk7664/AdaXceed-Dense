@@ -939,6 +939,7 @@ class Fitq1EngineBackend final : public EngineBackend {
           std::vector<float> inv_l;
           model::compute_rope_inv_freq(ls, ls.rope_llama3_orig_ctx + 1, inv_l, rt.rope_mscale_long);
           rt.d_rope_inv_freq_long = upload_fp32_vec(inv_l);
+          has_long_rope_ = true;
         } else {
           rt.rope_mscale_long = rt.rope_mscale_short;
         }
@@ -1596,7 +1597,9 @@ class Fitq1EngineBackend final : public EngineBackend {
   int max_slots() const override { return max_slots_; }
   int max_logit_rows() const override { return logit_row_cap_; }
   int max_batch_tokens() const override { return max_batch_; }
-  bool supports_batched_prefill() const override { return max_slots_ > 1; }
+  bool supports_batched_prefill() const override {
+    return max_slots_ > 1 && stage_.is_first && stage_.is_last && !kv_fp4_ && !has_long_rope_;
+  }
 
   void reset_slot_kv(int slot_id) override {
     validate_slot(slot_id);
@@ -2067,17 +2070,6 @@ class Fitq1EngineBackend final : public EngineBackend {
                     int32_t* argmax_out,
                     bool keep_device_logits) override {
     if (slices.empty()) return 0;
-    if (slices.size() == 1 || max_slots_ <= 1) {
-      int n_fin = 0;
-      for (size_t i = 0; i < slices.size(); ++i) {
-        const auto& sl = slices[i];
-        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {},
-                                         keep_device_logits && sl.compute_logits);
-        if (argmax_out) argmax_out[i] = sl.compute_logits ? tok : 0;
-        if (sl.compute_logits) ++n_fin;
-      }
-      return n_fin;
-    }
 
     AXD_F1_CK(cudaSetDevice(cfg_.device));
     const int n_seqs = static_cast<int>(slices.size());
@@ -2109,11 +2101,50 @@ class Fitq1EngineBackend final : public EngineBackend {
       max_prefix_len = std::max(max_prefix_len, cur_seq);
       if (sl.compute_logits) ++n_finished;
     }
-    if (total_m > max_batch_) {
-      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
-    }
     if (stage_.is_last && keep_device_logits && n_finished > logit_row_cap_) {
       vx::fail("Fitq1EngineBackend::prefill_batch: n_finished {} > logit_row_cap {}", n_finished, logit_row_cap_);
+    }
+
+    if (slices.size() == 1 || !supports_batched_prefill()) {
+      if (argmax_out) {
+        for (int s = 0; s < n_seqs; ++s) argmax_out[s] = 0;
+      }
+      if (!keep_device_logits || n_finished == 0 || !stage_.is_last) {
+        for (int s = 0; s < n_seqs; ++s) {
+          const auto& sl = slices[static_cast<size_t>(s)];
+          const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, false);
+          if (argmax_out && sl.compute_logits) argmax_out[s] = tok;
+        }
+        return n_finished;
+      }
+      std::vector<int> fin_indices;
+      fin_indices.reserve(static_cast<size_t>(n_finished));
+      for (int s = 0; s < n_seqs; ++s) {
+        if (slices[static_cast<size_t>(s)].compute_logits) {
+          fin_indices.push_back(s);
+        } else {
+          (void)prefill_slot(slices[static_cast<size_t>(s)].slot_id,
+                             slices[static_cast<size_t>(s)].tokens, nullptr, {}, false);
+        }
+      }
+      const size_t row_bytes = static_cast<size_t>(spec_.n_vocab) * sizeof(float);
+      for (int k = n_finished - 1; k >= 0; --k) {
+        const int s = fin_indices[static_cast<size_t>(k)];
+        const auto& sl = slices[static_cast<size_t>(s)];
+        const int32_t tok = prefill_slot(sl.slot_id, sl.tokens, nullptr, {}, true);
+        if (argmax_out) argmax_out[s] = tok;
+        if (k > 0) {
+          AXD_F1_CK(cudaMemcpyAsync(
+              d_logits_ + static_cast<size_t>(k) * static_cast<size_t>(spec_.n_vocab),
+              d_logits_, row_bytes, cudaMemcpyDeviceToDevice, compute_stream_));
+          AXD_F1_CK(cudaStreamSynchronize(compute_stream_));
+        }
+      }
+      return n_finished;
+    }
+
+    if (total_m > max_batch_) {
+      vx::fail("Fitq1EngineBackend::prefill_batch: total tokens {} exceeds max_batch {}", total_m, max_batch_);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -4777,6 +4808,7 @@ class Fitq1EngineBackend final : public EngineBackend {
   int uniform_swa_ring_cap_ = 0;
   int uniform_swa_slot_stride_ = 0;
   int uniform_glob_slot_stride_ = 0;
+  bool has_long_rope_ = false;
   int logit_row_cap_ = kMaxSpecWindow;
   std::vector<int> slot_seq_len_;
   std::vector<int> slot_max_seq_;
