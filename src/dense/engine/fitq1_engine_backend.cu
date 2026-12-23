@@ -19,6 +19,7 @@
 
 #include "core/error.h"
 #include "fitq/fitq_dense_model.h"
+#include "gpu/device_ctx.cuh"
 #include "kern/cpu_fitq1_avx2.h"
 #include "kern/cpu_fitq_avx2.h"
 #include "kern/gpu_dense_ops.cuh"
@@ -4001,28 +4002,30 @@ class Fitq1EngineBackend final : public EngineBackend {
         }
         // seen == 1: capture graph cleanly after warmup has initialized all Split-K scratch & SMEM attributes!
         cudaGraph_t graph = nullptr;
-        const cudaError_t cap_beg = cudaStreamBeginCapture(compute_stream_, cudaStreamCaptureModeThreadLocal);
-        if (cap_beg == cudaSuccess) {
-          run_full_vram_body_kernels(M, prefix_before,
-                                     h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
-                                     last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
-                                     batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
-                                     batch_args);
-          const cudaError_t cap_end = cudaStreamEndCapture(compute_stream_, &graph);
-          if (cap_end == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
-            (void)cudaGraphDestroy(graph);
-            if (inst_err == cudaSuccess && exec != nullptr) {
-              ent->exec = exec;
-              ent->seen = 2;
-              AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
-              stats_.last_step_cpu_ms = 0.0;
-              stats_.last_step_xwait_ms = 0.0;
-              return;
+        {
+          vx::gpu::ScopedStreamCapture cap(compute_stream_);
+          if (cap.active) {
+            run_full_vram_body_kernels(M, prefix_before,
+                                       h_slots_swa != nullptr, h_slots_glob != nullptr, h_tree_mask != nullptr,
+                                       last_token_logits_only, need_host_logits, want_top20, skip_lm_head,
+                                       batch_args ? nullptr : &d_step_meta_->prefix_len, keep_device_logits,
+                                       batch_args);
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              const cudaError_t inst_err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+              (void)cudaGraphDestroy(graph);
+              if (inst_err == cudaSuccess && exec != nullptr) {
+                ent->exec = exec;
+                ent->seen = 2;
+                AXD_F1_CK(cudaGraphLaunch(ent->exec, compute_stream_));
+                stats_.last_step_cpu_ms = 0.0;
+                stats_.last_step_xwait_ms = 0.0;
+                return;
+              }
+            } else if (graph != nullptr) {
+              (void)cudaGraphDestroy(graph);
             }
-          } else if (graph != nullptr) {
-            (void)cudaGraphDestroy(graph);
           }
         }
         (void)cudaGetLastError();

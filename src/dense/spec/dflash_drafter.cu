@@ -2885,16 +2885,22 @@ void DFlashDrafter::propose_block(int32_t root_token,
         launched_graph = true;
       } else {
         cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-          emit_propose_gpu();
-          if (cudaStreamEndCapture(impl_->stream, &graph) == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-              entry->exec = exec;
-              (void)cudaGraphDestroy(graph);
-              AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-              launched_graph = true;
-            } else {
+        {
+          vx::gpu::ScopedStreamCapture cap(impl_->stream);
+          if (cap.active) {
+            emit_propose_gpu();
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                entry->exec = exec;
+                (void)cudaGraphDestroy(graph);
+                AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
+                launched_graph = true;
+              } else {
+                (void)cudaGraphDestroy(graph);
+              }
+            } else if (graph != nullptr) {
               (void)cudaGraphDestroy(graph);
             }
           }
@@ -3391,17 +3397,23 @@ void DFlashDrafter::propose_batch(std::span<const BatchDraftRequest> reqs,
         launched_batch_graph = true;
       } else {
         cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(impl_->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-          emit_batch_gpu();
-          if (cudaStreamEndCapture(impl_->stream, &graph) == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-              entry->exec = exec;
-              entry->seen = 2;
-              (void)cudaGraphDestroy(graph);
-              AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
-              launched_batch_graph = true;
-            } else {
+        {
+          vx::gpu::ScopedStreamCapture cap(impl_->stream);
+          if (cap.active) {
+            emit_batch_gpu();
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                entry->exec = exec;
+                entry->seen = 2;
+                (void)cudaGraphDestroy(graph);
+                AXD_DF_CK(cudaGraphLaunch(entry->exec, impl_->stream));
+                launched_batch_graph = true;
+              } else {
+                (void)cudaGraphDestroy(graph);
+              }
+            } else if (graph != nullptr) {
               (void)cudaGraphDestroy(graph);
             }
           }

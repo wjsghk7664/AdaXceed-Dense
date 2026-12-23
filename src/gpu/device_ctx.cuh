@@ -162,6 +162,38 @@ struct PerDeviceIntCache {
   }
 };
 
+// RAII guard for CUDA Graph stream capture: guarantees `cudaStreamEndCapture` runs and any
+// partial graph is destroyed even if an exception unwinds before explicit `end(&graph)`.
+struct ScopedStreamCapture {
+  cudaStream_t stream = nullptr;
+  bool active = false;
+
+  explicit ScopedStreamCapture(
+      cudaStream_t s,
+      cudaStreamCaptureMode mode = cudaStreamCaptureModeThreadLocal) noexcept
+      : stream(s) {
+    active = (cudaStreamBeginCapture(stream, mode) == cudaSuccess);
+  }
+
+  cudaError_t end(cudaGraph_t* graph) noexcept {
+    if (!active) return cudaErrorInvalidValue;
+    active = false;
+    return cudaStreamEndCapture(stream, graph);
+  }
+
+  ~ScopedStreamCapture() {
+    if (active) {
+      cudaGraph_t abandoned = nullptr;
+      (void)cudaStreamEndCapture(stream, &abandoned);
+      if (abandoned != nullptr) (void)cudaGraphDestroy(abandoned);
+      (void)cudaGetLastError();
+    }
+  }
+
+  ScopedStreamCapture(const ScopedStreamCapture&) = delete;
+  ScopedStreamCapture& operator=(const ScopedStreamCapture&) = delete;
+};
+
 #endif  // __CUDACC__ || VX_HAVE_CUDA || AXD_HAVE_CUDA
 
 }  // namespace vx::gpu

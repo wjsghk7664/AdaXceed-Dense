@@ -3426,21 +3426,27 @@ struct GgufEngineImpl {
           emit_gpu_forward();
           return;
         }
-        // Capture on 2nd call for this shape:
+        // Capture on 2nd call for this shape (RAII guard guarantees end-capture on exception unwind):
         cudaGraph_t graph = nullptr;
-        if (cudaStreamBeginCapture(compute_stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-          emit_gpu_forward();
-          if (cudaStreamEndCapture(compute_stream, &graph) == cudaSuccess && graph != nullptr) {
-            cudaGraphExec_t exec = nullptr;
-            if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
-              entry->exec = exec;
+        {
+          vx::gpu::ScopedStreamCapture cap(compute_stream);
+          if (cap.active) {
+            emit_gpu_forward();
+            const cudaError_t cap_end = cap.end(&graph);
+            if (cap_end == cudaSuccess && graph != nullptr) {
+              cudaGraphExec_t exec = nullptr;
+              if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess && exec != nullptr) {
+                entry->exec = exec;
+                (void)cudaGraphDestroy(graph);
+                AXD_CU_CK(cudaGraphLaunch(entry->exec, compute_stream));
+                stats.last_step_cpu_ms = 0.0;
+                stats.last_step_xwait_ms = 0.0;
+                return;
+              }
               (void)cudaGraphDestroy(graph);
-              AXD_CU_CK(cudaGraphLaunch(entry->exec, compute_stream));
-              stats.last_step_cpu_ms = 0.0;
-              stats.last_step_xwait_ms = 0.0;
-              return;
+            } else if (graph != nullptr) {
+              (void)cudaGraphDestroy(graph);
             }
-            (void)cudaGraphDestroy(graph);
           }
         }
         (void)cudaGetLastError();
@@ -4172,7 +4178,6 @@ struct GgufEngineImpl {
       }
     }
 
-    AXD_CU_CK(cudaGetLastError());
     AXD_CU_CK(cudaStreamSynchronize(compute_stream));
     return true;
   }
@@ -4536,7 +4541,6 @@ class GgufEngineBackend final : public EngineBackend {
         }
       }
     }
-    AXD_CU_CK(cudaGetLastError());
     AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
 
     const auto t1 = std::chrono::steady_clock::now();
