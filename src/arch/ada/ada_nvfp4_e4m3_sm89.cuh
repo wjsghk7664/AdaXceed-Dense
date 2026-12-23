@@ -228,10 +228,16 @@ inline bool launch_ada_nvfp4_fp8_gemm(
   auto quant_act_chunk = [&](int m0, int mc) {
     const int act_grid = std::min(4096, (mc * nb128 + 7) / 8);
     if (d_x_f16 != nullptr) {
-      k_quantize_act_e4m3_128_sm89<__half><<<act_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_quantize_act_e4m3_128_sm89<half>",
+          &k_quantize_act_e4m3_128_sm89<__half>,
+          dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
           d_x_f16 + static_cast<size_t>(m0) * K, K, mc, K, a_codes, a_scales);
     } else {
-      k_quantize_act_e4m3_128_sm89<float><<<act_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_quantize_act_e4m3_128_sm89<float>",
+          &k_quantize_act_e4m3_128_sm89<float>,
+          dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
           d_x_f32 + static_cast<size_t>(m0) * ldx, ldx, mc, K, a_codes, a_scales);
     }
   };
@@ -239,13 +245,18 @@ inline bool launch_ada_nvfp4_fp8_gemm(
   if (N_total <= n_strip_max) {
     // Entire fused weight matrix fits in a single L2 strip -> fuse W once and stream M-chunks against it!
     const int fuse_grid = std::min(4096, (N_total * nb128 + 7) / 8);
-    k_fuse_nvfp4_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
+    ada_launch_kernel_or_throw(
+        "k_fuse_nvfp4_to_e4m3_128_sm89",
+        &k_fuse_nvfp4_to_e4m3_128_sm89,
+        dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
         d_w, N_total, 0, N_total, K, w_codes, w_scales, is_sp);
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act_chunk(m0, mc);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed NVFP4 FP8 GEMM: unexpected post-commit dispatch rejection");
+      }
     }
     return true;
   }
@@ -258,10 +269,15 @@ inline bool launch_ada_nvfp4_fp8_gemm(
     for (int r0 = 0; r0 < N_total; r0 += n_strip) {
       const int nr = std::min(n_strip, N_total - r0);
       const int fuse_grid = std::min(4096, (nr * nb128 + 7) / 8);
-      k_fuse_nvfp4_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_fuse_nvfp4_to_e4m3_128_sm89",
+          &k_fuse_nvfp4_to_e4m3_128_sm89,
+          dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
           d_w, N_total, r0, nr, K, w_codes, w_scales, is_sp);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed NVFP4 FP8 GEMM: unexpected post-commit dispatch rejection");
+      }
     }
   }
   return true;
@@ -326,23 +342,34 @@ inline bool launch_ada_mxfp8_fp8_gemm(
   auto quant_act_chunk = [&](int m0, int mc) {
     const int act_grid = std::min(4096, (mc * nb128 + 7) / 8);
     if (d_x_f16 != nullptr) {
-      k_quantize_act_e4m3_128_sm89<__half><<<act_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_quantize_act_e4m3_128_sm89<half>",
+          &k_quantize_act_e4m3_128_sm89<__half>,
+          dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
           d_x_f16 + static_cast<size_t>(m0) * K, K, mc, K, a_codes, a_scales);
     } else {
-      k_quantize_act_e4m3_128_sm89<float><<<act_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_quantize_act_e4m3_128_sm89<float>",
+          &k_quantize_act_e4m3_128_sm89<float>,
+          dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
           d_x_f32 + static_cast<size_t>(m0) * ldx, ldx, mc, K, a_codes, a_scales);
     }
   };
 
   if (N_total <= n_strip_max) {
     const int fuse_grid = std::min(4096, (N_total * nb128 + 7) / 8);
-    k_fuse_mxfp8_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
+    ada_launch_kernel_or_throw(
+        "k_fuse_mxfp8_to_e4m3_128_sm89",
+        &k_fuse_mxfp8_to_e4m3_128_sm89,
+        dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
         d_w, rb, N_total, K, w_codes, w_scales);
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act_chunk(m0, mc);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed MXFP8 FP8 GEMM: unexpected post-commit dispatch rejection");
+      }
     }
     return true;
   }
@@ -355,10 +382,15 @@ inline bool launch_ada_mxfp8_fp8_gemm(
     for (int r0 = 0; r0 < N_total; r0 += n_strip) {
       const int nr = std::min(n_strip, N_total - r0);
       const int fuse_grid = std::min(4096, (nr * nb128 + 7) / 8);
-      k_fuse_mxfp8_to_e4m3_128_sm89<<<fuse_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_fuse_mxfp8_to_e4m3_128_sm89",
+          &k_fuse_mxfp8_to_e4m3_128_sm89,
+          dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
           d_w + static_cast<size_t>(r0) * rb, rb, nr, K, w_codes, w_scales);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed MXFP8 FP8 GEMM: unexpected post-commit dispatch rejection");
+      }
     }
   }
   return true;

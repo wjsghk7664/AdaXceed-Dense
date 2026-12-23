@@ -1348,19 +1348,27 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
 
   auto quant_act = [&](int m0, int mc) {
     const int act_grid = std::min(4096, (mc * nb + 7) / 8);
-    k_quantize_adapair_act_to_e4m3_128_sm89<<<act_grid, 256, 0, stream>>>(
+    ada_launch_kernel_or_throw(
+        "k_quantize_adapair_act_to_e4m3_128_sm89",
+        &k_quantize_adapair_act_to_e4m3_128_sm89,
+        dim3(static_cast<unsigned>(act_grid)), dim3(256), 0, stream,
         d_xq + static_cast<size_t>(m0) * nb, mc, K, a_codes, a_scales);
   };
 
   if (N_total <= n_strip_max) {
     const int fuse_grid = std::min(4096, ((N_total >> 3) * nb + 7) / 8);
-    k_fuse_adapair_vtq_to_e4m3_128_sm89<VTYPE><<<fuse_grid, 256, 0, stream>>>(
+    ada_launch_kernel_or_throw(
+        "k_fuse_adapair_vtq_to_e4m3_128_sm89",
+        &k_fuse_adapair_vtq_to_e4m3_128_sm89<VTYPE>,
+        dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
         d_w_ada, 0, N_total, K, w_codes, w_scales);
     for (int m0 = 0; m0 < M; m0 += m_chunk) {
       const int mc = std::min(m_chunk, M - m0);
       quant_act(m0, mc);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, N_total, K, 0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed VTQ FP8 prefill: unexpected post-commit dispatch rejection");
+      }
     }
     return true;
   }
@@ -1373,10 +1381,15 @@ inline bool launch_ada_vtq_fp8_prefill_sm89(
     for (int r0 = 0; r0 < N_total; r0 += n_strip) {
       const int nr = std::min(n_strip, N_total - r0);
       const int fuse_grid = std::min(4096, ((nr >> 3) * nb + 7) / 8);
-      k_fuse_adapair_vtq_to_e4m3_128_sm89<VTYPE><<<fuse_grid, 256, 0, stream>>>(
+      ada_launch_kernel_or_throw(
+          "k_fuse_adapair_vtq_to_e4m3_128_sm89",
+          &k_fuse_adapair_vtq_to_e4m3_128_sm89<VTYPE>,
+          dim3(static_cast<unsigned>(fuse_grid)), dim3(256), 0, stream,
           d_w_ada, r0, nr, K, w_codes, w_scales);
-      (void)launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
-                                         a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0);
+      if (!launch_ada_fp8_block128_gemm(stream, w_codes, w_scales, nr, K, r0,
+                                        a_codes, a_scales, mc, out_segs, accumulate, tel, env, m0)) {
+        vx::fail("AdaXceed VTQ FP8 prefill: unexpected post-commit dispatch rejection");
+      }
     }
   }
   return true;

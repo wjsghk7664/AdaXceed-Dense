@@ -23,13 +23,34 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "arch/ada/ada_l2_policy.cuh"
 #include "arch/ada/ada_policy.h"
+#include "core/error.h"
 #include "gpu/arch_policy.cuh"
 #include "gpu/device_ctx.cuh"
 
 namespace vx::arch::ada {
+
+// Submit a CUDA kernel via `cudaLaunchKernel` and throw `vx::Error` immediately if *this* launch fails.
+// Unlike `cudaPeekAtLastError()`, `cudaLaunchKernel` reports only this submission's status (so a stale
+// prior sticky error never causes a false fallback/double-accumulate), while any actual launch failure
+// is propagated immediately instead of silently leaving outputs unmodified across subsequent syncs.
+template <typename... Params>
+inline void ada_launch_kernel_or_throw(const char* name,
+                                       void (*fn)(Params...),
+                                       dim3 grid, dim3 block, size_t smem,
+                                       cudaStream_t stream,
+                                       std::type_identity_t<Params>... args) {
+  void* argv[] = {const_cast<void*>(static_cast<const void*>(&args))...};
+  const cudaError_t err = cudaLaunchKernel(
+      reinterpret_cast<const void*>(fn), grid, block, argv, smem, stream);
+  if (err != cudaSuccess) {
+    vx::fail("AdaXceed {}: CUDA kernel launch failed: {} ({})",
+             name, cudaGetErrorString(err), static_cast<int>(err));
+  }
+}
 
 inline constexpr float kAdaFp8ActPeak = 16.0f;  // Guarantees K=128 f16-acc sum <= 128 * 16 * 4 = 8192 << 65504!
 inline constexpr float kAdaFp8WgtPeak = 4.0f;
@@ -442,11 +463,12 @@ inline bool launch_ada_fp8_block128_gemm(
     }
     const dim3 grid(static_cast<unsigned>((N_strip + BN - 1) / BN),
                     static_cast<unsigned>((M + BM - 1) / BM));
-    k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN><<<grid, 256, kSmem, stream>>>(
-        d_b_codes, d_b_scales, N_strip, K, row_offset, d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
-    // Once submitted, commit to this path: `false` is reserved strictly for pre-launch ineligibility
-    // (zero kernels submitted, output untouched). Any launch error remains sticky for caller CUDA checks
-    // and must never trigger a fallback kernel that could double-accumulate into `out_segs`.
+    ada_launch_kernel_or_throw(
+        "k_ada_fp8_block128_gemm_sm89",
+        &k_ada_fp8_block128_gemm_sm89<OutSegT, USE_F16, BM, BN>,
+        grid, dim3(256), kSmem, stream,
+        d_b_codes, d_b_scales, N_strip, K, row_offset,
+        d_a_codes, d_a_scales, M, out_segs, accumulate, m_offset);
     return true;
   };
 

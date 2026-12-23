@@ -4172,6 +4172,7 @@ struct GgufEngineImpl {
       }
     }
 
+    AXD_CU_CK(cudaGetLastError());
     AXD_CU_CK(cudaStreamSynchronize(compute_stream));
     return true;
   }
@@ -4535,6 +4536,7 @@ class GgufEngineBackend final : public EngineBackend {
         }
       }
     }
+    AXD_CU_CK(cudaGetLastError());
     AXD_CU_CK(cudaStreamSynchronize(impl_->compute_stream));
 
     const auto t1 = std::chrono::steady_clock::now();
