@@ -2049,7 +2049,7 @@ class Fitq1EngineBackend final : public EngineBackend {
                                 chunk_start_pos + sub, n_sub);
         }
       }
-      if (is_last) {
+      if (is_last && stage_.is_last) {
         AXD_F1_CK(cudaMemcpyAsync(&next_tok, d_argmax_, sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, compute_stream_));
         if (last_logits_out) {

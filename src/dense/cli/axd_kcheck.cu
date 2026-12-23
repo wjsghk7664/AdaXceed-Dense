@@ -2608,7 +2608,8 @@ int run_gpu_kcheck(int device) {
           fb_diff = std::max({fb_diff, d0, d2});
         }
 
-        // 4b) Non-uniform SWA windows (non-paged) must disable batched prefill
+        // 4b) Non-uniform SWA windows (non-paged, 16/64): unified SWA ring/stride must support both
+        //     sequential prefill + evaluate_batch AND batched prefill + evaluate_batch with exact slot-1 decode logits!
         auto syn_swa = syn;
         syn_swa.spec.layers[0].is_sliding = true; syn_swa.spec.layers[0].sliding_window = 16;
         syn_swa.spec.layers[1].is_sliding = true; syn_swa.spec.layers[1].sliding_window = 64;
@@ -2616,7 +2617,45 @@ int run_gpu_kcheck(int device) {
         cfg_swa.max_slots = 4;
         cfg_swa.paged_kv_pool_tokens = 0;
         engine::HybridDenseEngine eng_swa(syn_swa, p_fb, cfg_swa);
-        const bool swa_gate_ok = !eng_swa.supports_batched_prefill();
+        const bool swa_gate_ok = eng_swa.supports_batched_prefill();
+        const std::vector<int32_t> swa_p0 = {1, 2, 3, 4};
+        const std::vector<int32_t> swa_p1 = {5, 6, 7, 8};
+        const int32_t swa_next = 9;
+        // Single-slot reference for slot 0 running swa_p1 + decode_one(swa_next):
+        std::vector<float> ref_swa_dec(V, 0.0f);
+        eng_swa.reset_slot_kv(0);
+        (void)eng_swa.prefill_slot(0, swa_p1, nullptr, {}, false);
+        const int32_t ref_swa_am = eng_swa.decode_one(swa_next, ref_swa_dec.data(), false);
+        // Case 1: sequential prefill_slot on slots 0 & 1 -> evaluate_batch decode on slot 1:
+        eng_swa.reset_slot_kv(0);
+        eng_swa.reset_slot_kv(1);
+        (void)eng_swa.prefill_slot(0, swa_p0, nullptr, {}, false);
+        (void)eng_swa.prefill_slot(1, swa_p1, nullptr, {}, false);
+        const engine::BatchSeqWindow swa_win[1] = {{1, {swa_next}, {}}};
+        int32_t swa_seq_am[1] = {-1};
+        eng_swa.evaluate_batch(swa_win, swa_seq_am, /*keep_device_logits=*/true);
+        std::vector<float> got_swa_seq(V, 0.0f);
+        eng_swa.copy_logit_row(0, got_swa_seq.data());
+        // Case 2: batched prefill_batch on slots 0 & 1 -> evaluate_batch decode on slot 1:
+        eng_swa.reset_slot_kv(0);
+        eng_swa.reset_slot_kv(1);
+        const engine::BatchPrefillSlice swa_slices[2] = {{0, swa_p0, true}, {1, swa_p1, true}};
+        int32_t swa_bp_am[2] = {-1, -1};
+        (void)eng_swa.prefill_batch(swa_slices, swa_bp_am, /*keep_device_logits=*/false);
+        int32_t swa_bat_am[1] = {-1};
+        eng_swa.evaluate_batch(swa_win, swa_bat_am, /*keep_device_logits=*/true);
+        std::vector<float> got_swa_bat(V, 0.0f);
+        eng_swa.copy_logit_row(0, got_swa_bat.data());
+        float swa_dec_diff = 0.0f;
+        bool swa_finite = true;
+        for (int i = 0; i < V; ++i) {
+          const float d_seq = std::fabs(ref_swa_dec[static_cast<size_t>(i)] - got_swa_seq[static_cast<size_t>(i)]);
+          const float d_bat = std::fabs(ref_swa_dec[static_cast<size_t>(i)] - got_swa_bat[static_cast<size_t>(i)]);
+          if (!std::isfinite(d_seq) || !std::isfinite(d_bat)) { swa_finite = false; break; }
+          swa_dec_diff = std::max({swa_dec_diff, d_seq, d_bat});
+        }
+        const bool swa_parity_ok = swa_gate_ok && swa_finite && (swa_dec_diff < 1e-5f) &&
+                                   (swa_seq_am[0] == ref_swa_am) && (swa_bat_am[0] == ref_swa_am);
 
         // 4c) LongRoPE model must disable batched prefill
         auto syn_lr = syn;
@@ -2630,12 +2669,12 @@ int run_gpu_kcheck(int device) {
         engine::HybridDenseEngine eng_lr(syn_lr, p_fb, cfg_swa);
         const bool lr_gate_ok = !eng_lr.supports_batched_prefill();
 
-        const bool ok_bp_reg = fb_gate_ok && swa_gate_ok && lr_gate_ok &&
+        const bool ok_bp_reg = fb_gate_ok && swa_parity_ok && lr_gate_ok &&
                                (n_fin == 2) && (fb_am[0] == ref_a0) && (fb_am[1] == 0) && (fb_am[2] == ref_a2) &&
                                fb_finite && (fb_diff < 1e-5f);
         if (!ok_bp_reg) ++failures;
-        std::printf(" [%s] Batched Prefill Gates (LongRoPE=%d, NonUnifSWA=%d) & Fallback Device Logits: diff=%.2e\n",
-                    ok_bp_reg ? "PASS" : "FAIL", lr_gate_ok ? 1 : 0, swa_gate_ok ? 1 : 0, fb_diff);
+        std::printf(" [%s] Batched Prefill Gates (LongRoPE=%d, NonUnifSWA=%d swa_diff=%.2e) & Fallback Device Logits: diff=%.2e\n",
+                    ok_bp_reg ? "PASS" : "FAIL", lr_gate_ok ? 1 : 0, swa_parity_ok ? 1 : 0, swa_dec_diff, fb_diff);
       }
     }
   }
@@ -3132,6 +3171,11 @@ int run_gpu_kcheck(int device) {
               max_err_511 = std::max(max_err_511, std::fabs(v1 - 0.125f));
               max_err_512 = std::max(max_err_512, std::fabs(v2 - 0.125f));
               max_bdiff = std::max(max_bdiff, std::fabs(v1 - v2));
+            }
+            for (size_t i = hy511.size(); b_finite && i < hy512.size(); ++i) {
+              const float v2 = hy512[i];
+              if (!std::isfinite(v2)) { b_finite = false; break; }
+              max_err_512 = std::max(max_err_512, std::fabs(v2 - 0.125f));
             }
           }
           const bool ok_bnd = bcu_ok && l511 && l512 && b_finite &&

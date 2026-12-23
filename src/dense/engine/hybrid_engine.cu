@@ -578,7 +578,6 @@ struct GgufEngineImpl {
   int uniform_swa_ring_cap = 0;
   int uniform_swa_slot_stride = 0;
   int uniform_glob_slot_stride = 0;
-  bool swa_layout_uniform = true;
   bool has_long_rope = false;
   int logit_row_cap = kMaxSpecWindow;
   int max_decode_m = kMaxSpecWindow;
@@ -992,6 +991,9 @@ struct GgufEngineImpl {
       }
     }
     has_swa_layers = (uniform_swa_win > 0);
+    uniform_swa_ring_cap = (uniform_swa_win > 0) ? (uniform_swa_win + max_batch) : 0;
+    uniform_swa_slot_stride = (uniform_swa_ring_cap > 0) ? (uniform_swa_ring_cap + kMaxSpecWindow + 8) : 0;
+    uniform_glob_slot_stride = cfg.max_context + kMaxSpecWindow + 8;
     if (use_paged_kv) {
       bt_stride = (cfg.max_context + kKvBlockSize - 1) / kKvBlockSize;
       const int req_glob = (cfg.paged_kv_pool_tokens > 0)
@@ -1123,24 +1125,11 @@ struct GgufEngineImpl {
       }
       rt.d_wo = upload_fitq_sp_matrix(rt.wo_type, lw.wo.ptr(), spec.n_embd, rt.rb_wo_in, ls.q_dim(), rt.wo_is_sp, allow_adapair_upload);
 
-      // Allocate `sliding_window + kPrefillChunkSize` slots in SWA ring so multi-chunk prefill (`chunk <= 512`)
-      // never aliases live in-window history AND multi-turn prefix reuse supports up to 512-token rewinds!
-      rt.swa_ring_cap = ls.is_sliding ? (ls.sliding_window + max_batch) : 0;
-      rt.kv_cap_tokens = ls.is_sliding ? (rt.swa_ring_cap + kMaxSpecWindow + 8)
-                                       : (cfg.max_context + kMaxSpecWindow + 8);
-      if (ls.is_sliding) {
-        if (uniform_swa_ring_cap == 0) {
-          uniform_swa_ring_cap = rt.swa_ring_cap;
-          uniform_swa_slot_stride = rt.kv_cap_tokens;
-        } else if (rt.swa_ring_cap != uniform_swa_ring_cap ||
-                   rt.kv_cap_tokens != uniform_swa_slot_stride) {
-          swa_layout_uniform = false;
-        }
-      } else {
-        if (uniform_glob_slot_stride == 0) {
-          uniform_glob_slot_stride = rt.kv_cap_tokens;
-        }
-      }
+      // Allocate `max(sliding_window) + max_batch` slots in a unified SWA ring across all sliding layers
+      // so prefill_slot, prefill_batch, evaluate_batch, and commit_batch_paths share identical per-slot KV layout
+      // even on models with non-uniform SWA windows (each layer still masks attention to its own `ls.sliding_window`).
+      rt.swa_ring_cap = ls.is_sliding ? uniform_swa_ring_cap : 0;
+      rt.kv_cap_tokens = ls.is_sliding ? uniform_swa_slot_stride : uniform_glob_slot_stride;
       const size_t total_kv_rows =
           use_paged_kv
               ? (static_cast<size_t>(ls.is_sliding ? paged_swa_blocks : paged_glob_blocks) * kKvBlockSize +
@@ -4441,8 +4430,7 @@ class GgufEngineBackend final : public EngineBackend {
   int max_batch_tokens() const override { return impl_->max_batch; }
   bool supports_batched_prefill() const override {
     return impl_->max_slots > 1 && impl_->stage.is_first && impl_->stage.is_last &&
-           !impl_->kv_fp4 && !impl_->has_long_rope &&
-           (impl_->use_paged_kv || !impl_->has_swa_layers || impl_->swa_layout_uniform);
+           !impl_->kv_fp4 && !impl_->has_long_rope;
   }
 
   void reset_slot_kv(int slot_id) override {
@@ -4984,7 +4972,7 @@ class GgufEngineBackend final : public EngineBackend {
                                       chunk_start_pos + sub, n_sub);
         }
       }
-      if (is_last) {
+      if (is_last && impl_->stage.is_last) {
         AXD_CU_CK(cudaMemcpyAsync(&next_tok, impl_->d_argmax, sizeof(int32_t),
                                   cudaMemcpyDeviceToHost, impl_->compute_stream));
         if (last_logits_out) {
