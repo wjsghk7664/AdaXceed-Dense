@@ -6,24 +6,30 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-option(ADX_CUDA "Enable CUDA GPU execution (Ada Lovelace sm_89 (RTX 40xx / L40S / RTX 6000 Ada) Universal Dense/VLM Engine)" ON)
-option(ADX_WERROR "Treat compiler warnings as errors" OFF)
-option(ADX_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" OFF)
-
-# Accept unified VX_* / CX_* aliases cleanly across all Xceed engines.
+# Accept unified VX_* / CX_* aliases as defaults without letting stale cached aliases
+# silently override an explicit -DADX_CUDA / -DADX_WERROR / -DADX_PTXAS_AUDIT.
+set(_XCEED_DEFAULT_CUDA ON)
 if(DEFINED VX_CUDA)
-  set(ADX_CUDA "${VX_CUDA}")
+  set(_XCEED_DEFAULT_CUDA "${VX_CUDA}")
 elseif(DEFINED CX_CUDA)
-  set(ADX_CUDA "${CX_CUDA}")
+  set(_XCEED_DEFAULT_CUDA "${CX_CUDA}")
 endif()
+set(_XCEED_DEFAULT_WERROR OFF)
 if(DEFINED VX_WERROR)
-  set(ADX_WERROR "${VX_WERROR}")
+  set(_XCEED_DEFAULT_WERROR "${VX_WERROR}")
 elseif(DEFINED CX_WERROR)
-  set(ADX_WERROR "${CX_WERROR}")
+  set(_XCEED_DEFAULT_WERROR "${CX_WERROR}")
 endif()
+set(_XCEED_DEFAULT_PTXAS_AUDIT OFF)
 if(DEFINED VX_PTXAS_AUDIT)
-  set(ADX_PTXAS_AUDIT "${VX_PTXAS_AUDIT}")
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${VX_PTXAS_AUDIT}")
+elseif(DEFINED CX_PTXAS_AUDIT)
+  set(_XCEED_DEFAULT_PTXAS_AUDIT "${CX_PTXAS_AUDIT}")
 endif()
+
+option(ADX_CUDA "Enable CUDA GPU execution (Ada Lovelace sm_89 (RTX 40xx / L40S / RTX 6000 Ada) Universal Dense/VLM Engine)" "${_XCEED_DEFAULT_CUDA}")
+option(ADX_WERROR "Treat compiler warnings as errors" "${_XCEED_DEFAULT_WERROR}")
+option(ADX_PTXAS_AUDIT "Emit verbose ptxas register/spill telemetry (-Xptxas=-v)" "${_XCEED_DEFAULT_PTXAS_AUDIT}")
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
@@ -78,9 +84,14 @@ if(ADX_CUDA)
       set(ADX_CUDA_ARCH "${VX_CUDA_ARCH}")
     elseif(DEFINED CX_CUDA_ARCH)
       set(ADX_CUDA_ARCH "${CX_CUDA_ARCH}")
+    elseif(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "" AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "52")
+      set(ADX_CUDA_ARCH "${CMAKE_CUDA_ARCHITECTURES}")
     else()
       set(ADX_CUDA_ARCH "89-real")
     endif()
+  endif()
+  if(ADX_CUDA_ARCH MATCHES "(^|;)[0-9]+a(-|;|$)" AND CMAKE_VERSION VERSION_LESS "3.26")
+    message(FATAL_ERROR "AdaXceed-Dense: CUDA architecture 'a' targets (${ADX_CUDA_ARCH}) require CMake >= 3.26 (found ${CMAKE_VERSION}).")
   endif()
   set(CMAKE_CUDA_ARCHITECTURES "${ADX_CUDA_ARCH}")
   set(CMAKE_CUDA_RUNTIME_LIBRARY Static)
@@ -132,6 +143,8 @@ set_source_files_properties(
   src/cli/axd_main.cpp
   src/plan/dense_planner.cpp
   src/probe/probe_host.cpp
+  src/server/protocol_adapters.cpp
+  src/server/openai_server.cpp
   PROPERTIES COMPILE_DEFINITIONS
     "VX_VERSION_STR=\"${PROJECT_VERSION}\";CX_BRAND_NAME=\"AdaXceed-Dense\";CX_BRAND_SLUG=\"adaxceed-dense\""
 )
@@ -172,7 +185,7 @@ target_include_directories(adxhost PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_include_directories(adxhost SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 target_compile_definitions(adxhost PUBLIC CX_ARCH_PACK_NAME="ada,ampere,portable" CX_ARCH_PACK_ADA=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
 if(WIN32)
-  target_link_libraries(adxhost PUBLIC synchronization ws2_32 shell32 winhttp secur32 crypt32)
+  target_link_libraries(adxhost PUBLIC synchronization ws2_32 shell32 secur32 crypt32)
 else()
   find_package(Threads REQUIRED)
   target_link_libraries(adxhost PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
