@@ -14,10 +14,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
-#include "gpu/device_ctx.cuh"
 #include "kern/arch_policy.cuh"
 #include "kern/gpu_vtq_sm70.cuh"
 #include "quant/vtq.h"
@@ -482,15 +482,17 @@ inline void launch_mxfp8_gemm_core_sm120(
     const uint8_t* d_a_codes, const uint8_t* d_a_scales, int M,
     const OutSegT& out_segs, bool accumulate) {
   const bool use_small = (M < 128) || (N <= 1536 && M <= 512);
-  const int dev = vx::gpu::current_device_ordinal();
+  int dev = 0;
+  (void)cudaGetDevice(&dev);
+  const uint64_t dev_bit = (dev >= 0 && dev < 64) ? (uint64_t{1} << dev) : uint64_t{0};
   if (use_small) {
     constexpr int kBM = 64, kBN = 64, kBK = 128;
     constexpr size_t kSmem = 2 * ((kBM * kBK + kBM * 4) + (B_NATIVE_33B ? (kBN * 4 * kMxBlockBytes) : (kBN * kBK + kBN * 4)));
-    static vx::gpu::PerDeviceOnce attr64_done;
-    if (attr64_done.needs_init(dev, stream)) {
+    static std::atomic<uint64_t> attr64_mask{0};
+    if (dev_bit == 0 || (attr64_mask.load(std::memory_order_relaxed) & dev_bit) == 0) {
       (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 64, 64>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-      attr64_done.mark_done(dev);
+      if (dev_bit != 0) attr64_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
     const int grid = ((M + kBM - 1) / kBM) * ((N + kBN - 1) / kBN);
     k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 64, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(
@@ -498,13 +500,13 @@ inline void launch_mxfp8_gemm_core_sm120(
   } else {
     constexpr int kBM = 128, kBN = 64, kBK = 128;
     constexpr size_t kSmem = 2 * ((kBM * kBK + kBM * 4) + (B_NATIVE_33B ? (kBN * 4 * kMxBlockBytes) : (kBN * kBK + kBN * 4)));
-    static vx::gpu::PerDeviceOnce attr128_done;
-    if (attr128_done.needs_init(dev, stream)) {
+    static std::atomic<uint64_t> attr128_mask{0};
+    if (dev_bit == 0 || (attr128_mask.load(std::memory_order_relaxed) & dev_bit) == 0) {
       (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout, 100);
       (void)cudaFuncSetAttribute(k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSmem));
-      attr128_done.mark_done(dev);
+      if (dev_bit != 0) attr128_mask.fetch_or(dev_bit, std::memory_order_relaxed);
     }
     const int grid = ((M + kBM - 1) / kBM) * ((N + kBN - 1) / kBN);
     k_mxfp8_gemm_sm120<OutSegT, B_NATIVE_33B, 128, 64><<<static_cast<unsigned>(grid), 256, kSmem, stream>>>(

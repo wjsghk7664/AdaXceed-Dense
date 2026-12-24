@@ -1,22 +1,23 @@
 #pragma once
-// Adaptive Variable Relaxed Acceptance (VX_ADAPTIVE_RELAX=1):
+// Adaptive Variable Relaxed Acceptance (ported 1:1 from VoltaXceed `src/spec/adaptive_relax.h`, `VXD_ADAPTIVE_RELAX=1`):
 // Dynamically adapts the per-window relaxed acceptance threshold `eff_relax_r` for unshaped greedy speculative
 // decoding based on each request's observed strict-exact acceptance fraction (`exact_ratio_ema`) and true
 // post-relax downstream collapse rate (`post_relax_collapse_ema`).
 //
 // Invariants:
-//   - Only active when `base_r > 0.f` AND `VX_ADAPTIVE_RELAX != 0` (default "1"). Never called/active under
-//     --no-relax, --mode exact/lossless/reproducible, temperature > 0, or active grammar.
-//   - `effective_relax_r(base_r)` ALWAYS returns either `0.0f` (strict exact bypass: 0 us l3 walk overhead and
-//     zero DepthRule over-inflation) or a value in `[base_r, max(base_r, 0.70f)]` — NEVER looser than `base_r`.
+//   - Only active when `base_r > 0.f` AND `VXD_ADAPTIVE_RELAX != 0` (default "1"). Never called/active under
+//     --no-relax, temperature > 0, or active grammar.
+//   - `effective_relax_r(base_r)` ALWAYS returns either `0.0f` (strict exact bypass: zero Top-20 overhead and
+//     zero tree over-inflation) or a value in `[base_r, max(base_r, 0.70f)]` — NEVER looser than `base_r`.
 #include <algorithm>
 #include <cstdlib>
 
-namespace vx::spec {
+namespace axd::spec {
 
 inline bool env_adaptive_relax_enabled() noexcept {
   static const bool on = [] {
-    const char* s = std::getenv("VX_ADAPTIVE_RELAX");
+    const char* s = std::getenv("VXD_ADAPTIVE_RELAX");
+    if (!s || !*s) s = std::getenv("VX_ADAPTIVE_RELAX");
     return !s || !*s || std::atoi(s) != 0;
   }();
   return on;
@@ -47,7 +48,7 @@ struct AdaptiveRelaxState {
     const float lo = base_r;
     const float cap = std::max(lo, kMaxEffectiveR);
 
-    // Warmup: keep user's base threshold for the first 2 windows so EMA has signal.
+    // Warmup: keep base threshold for the first 2 windows so EMA has signal.
     if (windows < kWarmupWindows) return lo;
 
     // Periodic probe: after 8 consecutive bypass windows, probe 1 window at base_r so domain shifts
@@ -78,7 +79,6 @@ struct AdaptiveRelaxState {
       mod_r = std::clamp(lo + m_frac * (m_hi - lo), lo, cap);
     }
 
-    // Low exact-hit with healthy downstream acceptance retains full base_r; never looser than lo or above cap.
     return std::clamp(std::max(drift_r, mod_r), lo, cap);
   }
 
@@ -116,4 +116,4 @@ struct AdaptiveRelaxState {
   }
 };
 
-}  // namespace vx::spec
+}  // namespace axd::spec

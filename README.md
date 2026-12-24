@@ -13,6 +13,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 Ecosystem Convergence (`AdaXceed-Dense` · `adx` (+ unified `vx` alias))** — Synced from `CUDAXceed v1.0.0` SSOT for NVIDIA Ada Lovelace (`sm_89`: RTX 4060 Ti–4090, L40S, RTX 6000 Ada).
+> - Converted from a 658-file monorepo fork into a **lean 178-file standalone Dense/VLM export** directly from **CUDAXceed v1.0.0 SSOT** (**zero MoE dead weight**, standalone `CMakeLists.txt` v1.0.0 with `-DADX_CUDA_ARCH=89-real` + unified GitHub Actions CI + `audit_ptxas_spills.py`).
+> - Preserves 100% of **`Ada-Dual-8`** (`sm_89` zero-scratch fused `NVFP4->FP8` QMMA, `AdaPair-S8` Direct-IMMA, `D=512` TC FlashPrefill `k_flash_prefill_m16n8k16_d512_sm80`, zero-D2H GPU SpecInfer + masked greedy argmax, RAII `ScopedStreamCapture`, non-uniform SWA KV stride).
+> - Absorbs cross-repo Dense v1.0.0 upgrades (**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** policies, unified `vx::KvInvalidatedError`, and clean 3-language WebUI).
+> - Verified on Linux GCC 13.3 `-Werror` (**4/4 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AdaXceed-Dense (`adx`)** is a native C++20/CUDA inference engine engineered specifically for **NVIDIA Ada Lovelace (`sm_89`)** GPUs — prioritizing **Consumer GeForce RTX 40-Series** cards (`RTX 4060 8GB`, `RTX 4060 Ti 16GB`, `RTX 4070 / 4070 Super 12GB`, `RTX 4070 Ti Super / 4080 Super 16GB`, `RTX 4090 24GB` on Windows WDDM and Linux) alongside **Workstation / Datacenter Ada** (`RTX 6000 Ada`, `L40S`) with **zero GPU-model-name hardcoding**.
 
 Built around the **`Ada-Dual-8`** microarchitecture (**`AdaPair-S8` Direct-IMMA** for `VTQ`/`FITQ` + **Zero-Scratch Fused & L2-Resident `NVFP4 -> FP8 E4M3/128` QMMA**), it natively runs **`NVFP4`**, **`NVFP4+VTQ`**, **Official `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128`**, and **all 30 GGML GGUF formats** across **Universal Dense & Vision-Language Transformers** (`Muse-Glimmer-1.5-30B`, `Gemma 2/3/4 12B & 31B`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`) with **100% lossless `DFlash`/`DFlash-2` speculative decoding**, **native Vision & Tool Calling**, **Paged Radix KV / 4-bit FP4-KV**, and **3-Way Hybrid Offloading**.

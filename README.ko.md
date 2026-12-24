@@ -13,6 +13,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 생태계 통합 수렴 (`AdaXceed-Dense` · `adx` (+ unified `vx` alias))** — NVIDIA Ada Lovelace (`sm_89`: RTX 4060 Ti–4090, L40S, RTX 6000 Ada) 전용으로 `CUDAXceed v1.0.0` SSOT에서 동기화되었습니다.
+> - 기존 658개 파일 모노레포 포크에서 **CUDAXceed v1.0.0 SSOT** 기반 **경량 178개 파일 독립 Dense/VLM 저장소**로 다이어트 완료(**MoE 데드웨이트 0%**, `-DADX_CUDA_ARCH=89-real` 독립 `CMakeLists.txt` v1.0.0 + 통합 GitHub Actions CI + `audit_ptxas_spills.py`).
+> - **`Ada-Dual-8`** 핵심 최적화(`sm_89` 제로-스크래치 퓨즈드 `NVFP4->FP8` QMMA, `AdaPair-S8` Direct-IMMA, `D=512` TC FlashPrefill, 제로-D2H GPU SpecInfer + masked greedy argmax, RAII `ScopedStreamCapture`, 비균일 SWA KV stride)를 100% 보존했습니다.
+> - 생태계 통합 Dense v1.0.0 업그레이드(**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** 정책, 통합 `vx::KvInvalidatedError`, 3개국어 WebUI)를 반영했습니다.
+> - Linux GCC 13.3 `-Werror` **4/4 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AdaXceed-Dense (`adx`)**는 **NVIDIA Ada Lovelace (`sm_89`)** GPU 전용 네이티브 C++20/CUDA 추론 엔진입니다. **GPU 카드명 하드코딩 0%** 원칙하에 **소비자 주력 GeForce RTX 40 시리즈**(`RTX 4060 8GB`, `RTX 4060 Ti 16GB`, `RTX 4070 / 4070 Super 12GB`, `RTX 4070 Ti Super / 4080 Super 16GB`, `RTX 4090 24GB` — Windows WDDM 및 Linux)를 최우선으로 최적화하며 **워크스테이션·데이터센터 Ada**(`RTX 6000 Ada`, `L40S`)까지 하나의 런타임 적응형 경로로 지원합니다.
 
 핵심 **`Ada-Dual-8`** 마이크로아키텍처(**`AdaPair-S8` Direct-IMMA** + **Zero-Scratch Fused 및 L2 상주 `NVFP4 -> FP8 E4M3/128` QMMA**)를 기반으로 **`NVFP4`**, **`NVFP4+VTQ`**, **공식 `FITQ 1.0` (`.fitq`)**, **`FITQ-128` / `VTQ-128`**, 그리고 **30종 전체 GGML GGUF 포맷**을 **범용 Dense 및 비전-언어 트랜스포머**(`Muse-Glimmer-1.5-30B`, `Gemma 2/3/4 12B & 31B`, `Llama 3/3.1/3.2/3.3/4`, `Qwen 2/2.5/3`, `Mistral`/`Ministral`/`Devstral`/`Codestral`, `Phi-3/4`, `DeepSeek-R1-Distill`, `EXAONE`)에서 **100% 무손실 `DFlash`/`DFlash-2` 투기 디코딩**, **네이티브 비전·툴콜링**, **Paged Radix KV / 4비트 FP4-KV**, **3-Way 하이브리드 오프로딩**과 함께 실행합니다.

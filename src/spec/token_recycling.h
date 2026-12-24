@@ -1,18 +1,10 @@
 #pragma once
-// token_recycling.h - Training-Free Hybrid Speculative Drafter Booster:
+// token_recycling.h - Training-Free Hybrid Speculative Drafter Booster (ported 1:1 from VoltaXceed):
 //   Token Recycling (ACL 2025) + Carryover Drafting (2025) + Prompt 2/3-gram Cache.
 //
-// Architecture & Cache Footprint:
-//   - MTP remains the primary drafter whenever confidence is sufficient
-//     (mtp_p_max >= p_thresh, default 0.45).
-//   - During each S2 verify window of R rows, the target model computes exact
-//     logits for all R draft tree nodes, including nodes on rejected branches.
-//     Target-verified transitions (node_tok -> target_argmax_next) are captured
-//     into an L2/L3-resident host cache (< 1.6 MB total: 1.00 MB 2-way adjacency
-//     table, 0.50 MB trigram table, and 64-entry carryover ring) to extend
-//     low-confidence chains without extra GPU passes while preserving exact S2
-//     target verification.
-
+// Harvests target-verified transitions (node_tok -> target_argmax_next) from ALL R nodes of every
+// verification window (including rejected branches!) into an L2/L3-resident host cache (< 1.6 MB)
+// to fill free slots inside the hardware-padded verification bucket (`M=8` / `M=16`) at 0 extra GEMM cost.
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -20,16 +12,13 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace vx::spec {
+namespace axd::spec {
 
-// Runtime switch: VX_TOKEN_RECYCLING
-//   0 = disabled (default)
-//   1 = enabled (Carryover + Trigram + Adjacency when mtp_p_max < 0.45)
-//   2 = aggressive mode (threshold 0.52, fills aborted chain3c0.5 tails)
 inline int env_token_recycling_mode() {
   static const int mode = [] {
-    const char* s = std::getenv("VX_TOKEN_RECYCLING");
-    return (s && *s) ? std::atoi(s) : 0;
+    const char* s = std::getenv("VXD_TOKEN_RECYCLING");
+    if (!s || !*s) s = std::getenv("VX_TOKEN_RECYCLING");
+    return (s && *s) ? std::atoi(s) : 1;  // Default ON for free-slot filling inside M=8/16 tiles
   }();
   return mode;
 }
@@ -43,9 +32,9 @@ class TokenRecyclingCache {
 
   enum Source : uint8_t {
     kNone = 0,
-    kCarryover = 1,  // Target-verified argmax from a rejected draft branch in recent window(s)
-    kTrigram = 2,    // (prev_tok, cur_tok) -> next_tok from verified history or prompt
-    kAdjacency = 3   // cur_tok -> (top1, top2) from Token Recycling adjacency matrix
+    kCarryover = 1,
+    kTrigram = 2,
+    kAdjacency = 3
   };
 
   struct Proposal {
@@ -100,7 +89,6 @@ class TokenRecyclingCache {
     adj_hits_ = 0;
   }
 
-  // O(N) ingestion of prompt token IDs into the 2/3-gram & adjacency caches.
   void ingest_prompt(const int32_t* tokens, size_t n) noexcept {
     if (!tokens || n < 2) return;
     for (size_t i = 1; i < n; ++i) {
@@ -112,7 +100,6 @@ class TokenRecyclingCache {
     }
   }
 
-  // Record a single transition (prev_tok, cur_tok) -> target_next_tok.
   void record_transition(int32_t prev_tok, int32_t cur_tok, int32_t target_next_tok,
                          int32_t target_top2_tok = -1,
                          bool from_target_verify = true,
@@ -127,7 +114,6 @@ class TokenRecyclingCache {
     }
   }
 
-  // Harvest all R nodes from a completed S2 target verification window.
   void record_verified_window(const int32_t* node_tokens,
                               const int32_t* parent_indices,
                               const int32_t* target_argmax,
@@ -155,14 +141,13 @@ class TokenRecyclingCache {
     }
   }
 
-  // Query the hybrid cache for a draft continuation after (prev_tok, cur_tok).
   Proposal propose_continuation(int32_t cur_tok,
                                 int32_t prev_tok,
-                                float mtp_p_max,
-                                int32_t mtp_top1,
+                                float draft_p_max = 0.0f,
+                                int32_t draft_top1 = -1,
                                 float p_thresh = 0.45f) noexcept {
     ++total_lookups_;
-    if (cur_tok < 0) return {mtp_top1, -1, mtp_p_max, kNone};
+    if (cur_tok < 0) return {draft_top1, -1, draft_p_max, kNone};
 
     const size_t n_co = std::min(carryover_count_, kCarryoverSize);
     int32_t co_loose_top1 = -1;
@@ -173,8 +158,8 @@ class TokenRecyclingCache {
       if (e.branch_tok == cur_tok && e.target_top1 >= 0) {
         if (prev_tok >= 0 && e.prev_tok == prev_tok) {
           ++carryover_hits_;
-          const int32_t t2 = (mtp_top1 >= 0 && mtp_top1 != e.target_top1) ? mtp_top1 : e.target_top2;
-          return {e.target_top1, t2, std::max(mtp_p_max, 0.70f), kCarryover};
+          const int32_t t2 = (draft_top1 >= 0 && draft_top1 != e.target_top1) ? draft_top1 : e.target_top2;
+          return {e.target_top1, t2, std::max(draft_p_max, 0.70f), kCarryover};
         }
         if (co_loose_top1 < 0) {
           co_loose_top1 = e.target_top1;
@@ -183,53 +168,38 @@ class TokenRecyclingCache {
       }
     }
 
-    if (mtp_p_max >= p_thresh && mtp_top1 >= 0) {
+    if (draft_p_max >= p_thresh && draft_top1 >= 0) {
       int32_t alt = co_loose_top1;
-      if (alt < 0 || alt == mtp_top1) {
+      if (alt < 0 || alt == draft_top1) {
         const int32_t tri = lookup_trigram(prev_tok, cur_tok);
-        if (tri >= 0 && tri != mtp_top1) alt = tri;
+        if (tri >= 0 && tri != draft_top1) alt = tri;
       }
-      return {mtp_top1, alt, mtp_p_max, kNone};
+      return {draft_top1, alt, draft_p_max, kNone};
     }
 
     if (co_loose_top1 >= 0) {
       ++carryover_hits_;
-      const int32_t t2 = (mtp_top1 >= 0 && mtp_top1 != co_loose_top1) ? mtp_top1 : co_loose_top2;
-      return {co_loose_top1, t2, std::max(mtp_p_max, 0.60f), kCarryover};
+      const int32_t t2 = (draft_top1 >= 0 && draft_top1 != co_loose_top1) ? draft_top1 : co_loose_top2;
+      return {co_loose_top1, t2, std::max(draft_p_max, 0.60f), kCarryover};
     }
 
     if (prev_tok >= 0) {
       const int32_t tri_next = lookup_trigram(prev_tok, cur_tok);
       if (tri_next >= 0) {
         ++trigram_hits_;
-        const int32_t t2 = (mtp_top1 >= 0 && mtp_top1 != tri_next) ? mtp_top1 : -1;
-        return {tri_next, t2, std::max(mtp_p_max, 0.56f), kTrigram};
+        const int32_t t2 = (draft_top1 >= 0 && draft_top1 != tri_next) ? draft_top1 : -1;
+        return {tri_next, t2, std::max(draft_p_max, 0.56f), kTrigram};
       }
     }
 
     int32_t adj1 = -1, adj2 = -1;
     if (lookup_adj(cur_tok, adj1, adj2)) {
       ++adj_hits_;
-      const int32_t t2 = (mtp_top1 >= 0 && mtp_top1 != adj1) ? mtp_top1 : adj2;
-      return {adj1, t2, std::max(mtp_p_max, 0.52f), kAdjacency};
+      const int32_t t2 = (draft_top1 >= 0 && draft_top1 != adj1) ? draft_top1 : adj2;
+      return {adj1, t2, std::max(draft_p_max, 0.52f), kAdjacency};
     }
 
-    return {mtp_top1, -1, mtp_p_max, kNone};
-  }
-
-  int fill_chain_tail(int32_t start_tok, int32_t prev_tok, int max_steps, int32_t* out_tokens) noexcept {
-    if (!out_tokens || max_steps <= 0 || start_tok < 0) return 0;
-    int written = 0;
-    int32_t p = prev_tok;
-    int32_t c = start_tok;
-    for (int s = 0; s < max_steps; ++s) {
-      const Proposal prop = propose_continuation(c, p, /*mtp_p_max=*/0.0f, /*mtp_top1=*/-1, /*p_thresh=*/0.45f);
-      if (prop.top1 < 0 || prop.source == kNone) break;
-      out_tokens[written++] = prop.top1;
-      p = c;
-      c = prop.top1;
-    }
-    return written;
+    return {draft_top1, -1, draft_p_max, kNone};
   }
 
   uint64_t total_lookups() const noexcept { return total_lookups_; }
@@ -353,4 +323,4 @@ class TokenRecyclingCache {
 static_assert(TokenRecyclingCache::memory_bytes() < 2u * 1024u * 1024u,
               "TokenRecyclingCache must stay strictly below 2 MB");
 
-}  // namespace vx::spec
+}  // namespace axd::spec

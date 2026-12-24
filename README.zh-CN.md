@@ -13,6 +13,16 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="许可证：MIT" /></a>
 </p>
 
+
+<!-- XCEED_V1_CONVERGENCE_START -->
+> [!NOTE]
+> **v1.0.0 生态统一收敛（`AdaXceed-Dense` · `adx` (+ unified `vx` alias)）** — 面向 NVIDIA Ada Lovelace（`sm_89`: RTX 4060 Ti–4090、L40S、RTX 6000 Ada） 由 `CUDAXceed v1.0.0` SSOT 同步生成。
+> - 由原有 658 文件单体分支精简为 **CUDAXceed v1.0.0 SSOT** 独立导出的 **178 文件轻量 Dense/VLM 引擎**（**零 MoE 冗余**，独立 `CMakeLists.txt` v1.0.0 `-DADX_CUDA_ARCH=89-real` + 统一 GitHub Actions CI + `audit_ptxas_spills.py`）。
+> - 100% 保留 **`Ada-Dual-8`**（`sm_89` 零额外缓存融合 `NVFP4->FP8` QMMA、`AdaPair-S8` Direct-IMMA、`D=512` TC FlashPrefill、零 D2H GPU SpecInfer、RAII `ScopedStreamCapture` 与非均匀 SWA KV 步幅）。
+> - 合入全生态 Dense v1.0.0 升级（**TP=2/TP=4 Extreme Collectives**、**Split-K Flash-Decoding**、**Pipeline Parallelism `pp_engine.cu`**、`kv_page_pool`、`gguf_writer`、`fitq1_tp2_backend.cu`、`lora_adapter`、**Hyper-W3** 策略与三语 WebUI）。
+> - 已通过 Linux GCC 13.3 `-Werror` **4/4 CTest PASS**（0 警告）；正式打标发布 `v1.0.0` 前将完成低显存/高显存 Vast.ai 实机基准测试。
+<!-- XCEED_V1_CONVERGENCE_END -->
+
 **AdaXceed-Dense (`adx`)** 是一款专为 **NVIDIA Ada Lovelace (`sm_89`)** GPU 打造的原生 C++20/CUDA 推理引擎 — 优先面向**消费级 GeForce RTX 40 系列**显卡（Windows WDDM 与 Linux 平台下的 `RTX 4060 8GB`、`RTX 4060 Ti 16GB`、`RTX 4070 / 4070 Super 12GB`、`RTX 4070 Ti Super / 4080 Super 16GB`、`RTX 4090 24GB`），同时兼顾**工作站 / 数据中心 Ada**（`RTX 6000 Ada`、`L40S`），且实现**零 GPU 型号名称硬编码**。
 
 引擎围绕 **`Ada-Dual-8`** 微架构构建（面向 `VTQ`/`FITQ` 的 **`AdaPair-S8` Direct-IMMA** + **零临时缓冲融合与 L2 常驻 `NVFP4 -> FP8 E4M3/128` QMMA**），可在**通用 Dense 与视觉-语言 Transformer**（`Muse-Glimmer-1.5-30B`、`Gemma 2/3/4 12B & 31B`、`Llama 3/3.1/3.2/3.3/4`、`Qwen 2/2.5/3`、`Mistral`/`Ministral`/`Devstral`/`Codestral`、`Phi-3/4`、`DeepSeek-R1-Distill`、`EXAONE`）上原生运行 **`NVFP4`**、**`NVFP4+VTQ`**、**官方 `FITQ 1.0` (`.fitq`)**、**`FITQ-128` / `VTQ-128`** 以及**全部 30 种 GGML GGUF 格式**，并支持 **100% 无损 `DFlash`/`DFlash-2` 投机解码**、**原生视觉与工具调用**、**Paged Radix KV / 4-bit FP4-KV** 以及 **3-Way 混合卸载**。

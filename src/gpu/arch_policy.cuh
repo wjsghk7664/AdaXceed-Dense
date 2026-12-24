@@ -75,7 +75,13 @@ enum class ArchFamily : int {
   BlackwellConsumer = 1200   // sm_120 / sm_120a (GB202/GB203/GB205/GB206/GB207: RTX 5050 ~ 5090, PRO 6000)
 };
 
-__host__ __device__ constexpr ArchFamily arch_family_for(int cc_code) {
+#if defined(__CUDACC__)
+#define VX_ARCH_POLICY_HD __host__ __device__
+#else
+#define VX_ARCH_POLICY_HD
+#endif
+
+VX_ARCH_POLICY_HD constexpr ArchFamily arch_family_for(int cc_code) {
   if (cc_code >= 1200) return ArchFamily::BlackwellConsumer;
   if (cc_code >= 1000) return ArchFamily::BlackwellDatacenter;
   if (cc_code >= 900) return ArchFamily::Hopper;
@@ -87,6 +93,7 @@ __host__ __device__ constexpr ArchFamily arch_family_for(int cc_code) {
   return ArchFamily::Pascal;
 }
 
+#if defined(__CUDACC__)
 __device__ __forceinline__ constexpr ArchFamily device_arch_family() {
 #if defined(__CUDA_ARCH__)
   return arch_family_for(__CUDA_ARCH__);
@@ -94,6 +101,7 @@ __device__ __forceinline__ constexpr ArchFamily device_arch_family() {
   return ArchFamily::Volta;
 #endif
 }
+#endif
 
 struct ArchTraits {
   int arch;                        // __CUDA_ARCH__ (e.g. 610, 700, 750, 800, 860, 890, 1200)
@@ -116,7 +124,7 @@ struct ArchTraits {
   int mma_k_fp16;                  // Native FP16 Tensor Core MMA K dimension (0 on sm_61, 4 on sm_70, 8 on sm_75, 16 on sm_80+)
 };
 
-__host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
+VX_ARCH_POLICY_HD constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
     // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
@@ -151,6 +159,7 @@ __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   }
 }
 
+#if defined(__CUDACC__)
 __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
 #if defined(__CUDA_ARCH__)
   return arch_traits_for(__CUDA_ARCH__);
@@ -158,11 +167,24 @@ __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
   return arch_traits_for(700);
 #endif
 }
+#endif
 
 // Recommended CTA count for asynchronous PCIe DMA pull kernel (k_pull), scaled to device SM count
 // so small GPUs do not starve main-stream HBM kernels on non-tier RAM-only S3.
 inline constexpr int recommended_pull_ctas(int sm_count) {
   return sm_count <= 0 ? 8 : (sm_count / 8 < 2 ? 2 : (sm_count / 8 > 8 ? 8 : sm_count / 8));
+}
+
+// Architecture-aware variant for PCIe Gen5 Blackwell (sm_120a RTX 5090/PRO 6000: 170-188 SMs, 50-64 GB/s)
+// and DGX Spark GB10 (sm_121a UMA: 48 SMs, 227 GB/s LPDDR5X).
+inline constexpr int recommended_pull_ctas_for_cc(int sm_count, int cc) {
+  if (cc == 121) return sm_count >= 32 ? 8 : 4;
+  if (cc == 120) {
+    if (sm_count >= 128) return 16;  // RTX 5090 (170 SMs) / RTX PRO 6000 (188 SMs) over PCIe Gen5
+    if (sm_count >= 64) return 12;   // RTX 5070 Ti (70 SMs) / RTX 5080 (84 SMs)
+    return 6;                        // RTX 5060 / 5060 Ti / 5070
+  }
+  return recommended_pull_ctas(sm_count);
 }
 
 #if defined(__CUDACC__)

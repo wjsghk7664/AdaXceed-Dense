@@ -4,6 +4,24 @@ All notable changes to **AdaXceed-Dense (`adx`)** (and its upstream **CUDAXceed*
 
 ---
 
+## [1.0.0] - 2026-12-24 — Ecosystem Convergence Release (AdaXceed-Dense · SSOT Sync)
+
+### English
+
+- Converted from a 658-file monorepo fork into a **lean 178-file standalone Dense/VLM export** directly from **CUDAXceed v1.0.0 SSOT** (**zero MoE dead weight**, standalone `CMakeLists.txt` v1.0.0 with `-DADX_CUDA_ARCH=89-real` + unified GitHub Actions CI + `audit_ptxas_spills.py`).
+- Preserves 100% of **`Ada-Dual-8`** (`sm_89` zero-scratch fused `NVFP4->FP8` QMMA, `AdaPair-S8` Direct-IMMA, `D=512` TC FlashPrefill `k_flash_prefill_m16n8k16_d512_sm80`, zero-D2H GPU SpecInfer + masked greedy argmax, RAII `ScopedStreamCapture`, non-uniform SWA KV stride).
+- Absorbs cross-repo Dense v1.0.0 upgrades (**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** policies, unified `vx::KvInvalidatedError`, and clean 3-language WebUI).
+- Verified on Linux GCC 13.3 `-Werror` (**4/4 CTest PASS**, 0 warnings). Pre-release low-VRAM & high-VRAM Vast.ai physical benchmarks are scheduled before tagging `v1.0.0`.
+
+### 한국어
+
+- 기존 658개 파일 모노레포 포크에서 **CUDAXceed v1.0.0 SSOT** 기반 **경량 178개 파일 독립 Dense/VLM 저장소**로 다이어트 완료(**MoE 데드웨이트 0%**, `-DADX_CUDA_ARCH=89-real` 독립 `CMakeLists.txt` v1.0.0 + 통합 GitHub Actions CI + `audit_ptxas_spills.py`).
+- **`Ada-Dual-8`** 핵심 최적화(`sm_89` 제로-스크래치 퓨즈드 `NVFP4->FP8` QMMA, `AdaPair-S8` Direct-IMMA, `D=512` TC FlashPrefill, 제로-D2H GPU SpecInfer + masked greedy argmax, RAII `ScopedStreamCapture`, 비균일 SWA KV stride)를 100% 보존했습니다.
+- 생태계 통합 Dense v1.0.0 업그레이드(**TP=2/TP=4 Extreme Collectives**, **Split-K Flash-Decoding**, **Pipeline Parallelism `pp_engine.cu`**, `kv_page_pool`, `gguf_writer`, `fitq1_tp2_backend.cu`, `lora_adapter`, **Hyper-W3** 정책, 통합 `vx::KvInvalidatedError`, 3개국어 WebUI)를 반영했습니다.
+- Linux GCC 13.3 `-Werror` **4/4 CTest PASS**(경고 0건)를 통과했으며, 정식 `v1.0.0` 태그·배포 전 저용량/고용량 Vast.ai 실측 벤치마크를 진행할 예정입니다.
+
+---
+
 ## [0.1.0] - 2026-12-23 — Initial Public Release of AdaXceed-Dense (`sm_89` Ada Lovelace · `Ada-Dual-8`)
 
 ### English
