@@ -280,6 +280,10 @@ The hybrid CPU/PCIe water-filling split formula is adapted from FreeToken under 
 - **Token Recycling** (`src/spec/token_recycling.h`):
   - Clean-room C++20 implementation of adjacency/trigram draft cache techniques.
   - Inspired by Luo et al., *"Turning Trash into Treasure: Accelerating Inference of Large Language Models with Token Recycling"*, 2024, and REST, He et al., NAACL 2024.
+- **VTQ 1.0 Codec Bridge** (`tools/hy4/convert_hf_hy4_flash_vtq.py`, `tools/ds41/convert_hf_ds41_vtq.py`):
+  - Native CUDAXceed converters emit canonical VTQ 1.0 GGUF v3 weights (`VTQ_T2..VTQ_T5`, type band 64..69) using either the built-in CUDA encoder library (`libvtq_encoder.so` / `vtq_encoder.dll`) or an optional external CPU reference `vtq_codec.py` (Apache License 2.0).
+- **Hy4.1-flash & TuringQ (TQ4) Clean-Room Engines** (`src/hy4/*`, `src/model/hy4.cpp`, `src/arch/turing/*`, `tools/turing/verify_turingq_imma4.py`):
+  - Clean-room C++20/CUDA/Python implementations authored for CUDAXceed under the MIT License (zero third-party copyleft or restricted-license source code).
 
 ### Apache License, Version 2.0
 

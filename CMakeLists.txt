@@ -165,6 +165,7 @@ add_library(adxhost STATIC
   src/quant/dequant.cpp
   src/tokenizer/tokenizer.cpp
   src/model/dense_model.cpp
+  src/model/engram_adapter.cpp
   src/model/lora.cpp
   src/lora/lora_adapter.cpp
   src/plan/dense_planner.cpp
@@ -192,7 +193,7 @@ else()
 endif()
 
 if(ADX_CUDA)
-  target_compile_definitions(adxhost PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
+  target_compile_definitions(adxhost PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1)
   add_library(adxcuda STATIC
     src/probe/probe_cuda.cu
     src/quant/fitq_encoder_128.cu
@@ -209,7 +210,7 @@ if(ADX_CUDA)
     src/spec/batch_scheduler.cpp
     src/cli/axd_kcheck.cu
   )
-  target_compile_definitions(adxcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ada,ampere,portable" CX_ARCH_PACK_ADA=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
+  target_compile_definitions(adxcuda PUBLIC AXD_HAVE_CUDA=1 VXD_HAVE_CUDA=1 TXD_HAVE_CUDA=1 ADX_HAVE_CUDA=1 BXD_HAVE_CUDA=1 VX_HAVE_CUDA=1 CX_ARCH_PACK_NAME="ada,ampere,portable" CX_ARCH_PACK_ADA=1 CX_ARCH_PACK_AMPERE=1 CX_ARCH_PACK_PORTABLE=1)
   if(DEFINED CUDAToolkit_LIBRARY_DIR AND NOT "${CUDAToolkit_LIBRARY_DIR}" STREQUAL "")
     target_compile_definitions(adxcuda PUBLIC "VXD_CUDATOOLKIT_LIBDIR=\"${CUDAToolkit_LIBRARY_DIR}\"")
   endif()
