@@ -205,6 +205,7 @@ class FitqFile {
   const uint8_t* payload_base() const { return map_.data() + payload_offset_; }
   const uint8_t* part_data(const PartSpan& sp) const { return map_.data() + payload_offset_ + sp.offset; }
   const uint8_t* part_data(const TensorRecord& rec, std::string_view part_name) const;
+  const platform::MappedFile& mapped_file() const { return map_; }
 
   // Validate one companion file listed in meta.source_files when actually used by the reader (§11.1).
   void verify_used_source_file(std::string_view filename) const;

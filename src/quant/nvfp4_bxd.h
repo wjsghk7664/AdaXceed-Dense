@@ -13,7 +13,7 @@
 //
 //   2. MXFP4 (GgmlType::MXFP4 = 39, 32 elems / 17 B = 4.250 bpw):
 //        byte  [0]:     uint8_t e       — UE8M0 exponent (`2^(e - 127)`, 0xFF -> 0)
-//        bytes [1..16]: uint8_t qs[16]  — 32 x FP4 E2M1 nibbles (lo = even, hi = odd)
+//        bytes [1..16]: uint8_t qs[16]  — 32 x FP4 E2M1 nibbles (GGML split-half: lo = elem i, hi = elem i + 16)
 //
 //   3. MXFP8 (GgmlType::MXFP8 = 70, 32 elems / 33 B = 8.250 bpw):
 //        byte  [0]:     uint8_t e       — UE8M0 exponent (`2^(e - 127)`)
@@ -223,14 +223,14 @@ inline void decode_block_nvfp4(const uint8_t* src36, float scale2, float* dst64)
   }
 }
 
-// Decode one MXFP4 block (17 B) into 32 floats:
+// Decode one MXFP4 block (17 B) into 32 floats (standard GGML split-half order):
 inline void decode_block_mxfp4(const uint8_t* src17, float* dst32) {
   const float d = ue8m0_to_f32(src17[0]);
   const uint8_t* q = src17 + 1;
   for (int i = 0; i < 16; ++i) {
     const uint8_t byte = q[i];
-    dst32[2 * i]     = e2m1_to_f32(byte & 0xFu) * d;
-    dst32[2 * i + 1] = e2m1_to_f32(byte >> 4) * d;
+    dst32[i]      = e2m1_to_f32(byte & 0xFu) * d;
+    dst32[i + 16] = e2m1_to_f32(byte >> 4) * d;
   }
 }
 

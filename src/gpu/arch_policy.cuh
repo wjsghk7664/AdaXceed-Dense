@@ -75,7 +75,13 @@ enum class ArchFamily : int {
   BlackwellConsumer = 1200   // sm_120 / sm_120a (GB202/GB203/GB205/GB206/GB207: RTX 5050 ~ 5090, PRO 6000)
 };
 
-__host__ __device__ constexpr ArchFamily arch_family_for(int cc_code) {
+#if defined(__CUDACC__)
+#define VX_ARCH_POLICY_HD __host__ __device__
+#else
+#define VX_ARCH_POLICY_HD
+#endif
+
+VX_ARCH_POLICY_HD constexpr ArchFamily arch_family_for(int cc_code) {
   if (cc_code >= 1200) return ArchFamily::BlackwellConsumer;
   if (cc_code >= 1000) return ArchFamily::BlackwellDatacenter;
   if (cc_code >= 900) return ArchFamily::Hopper;
@@ -87,6 +93,7 @@ __host__ __device__ constexpr ArchFamily arch_family_for(int cc_code) {
   return ArchFamily::Pascal;
 }
 
+#if defined(__CUDACC__)
 __device__ __forceinline__ constexpr ArchFamily device_arch_family() {
 #if defined(__CUDA_ARCH__)
   return arch_family_for(__CUDA_ARCH__);
@@ -94,6 +101,7 @@ __device__ __forceinline__ constexpr ArchFamily device_arch_family() {
   return ArchFamily::Volta;
 #endif
 }
+#endif
 
 struct ArchTraits {
   int arch;                        // __CUDA_ARCH__ (e.g. 610, 700, 750, 800, 860, 890, 1200)
@@ -116,7 +124,7 @@ struct ArchTraits {
   int mma_k_fp16;                  // Native FP16 Tensor Core MMA K dimension (0 on sm_61, 4 on sm_70, 8 on sm_75, 16 on sm_80+)
 };
 
-__host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
+VX_ARCH_POLICY_HD constexpr ArchTraits arch_traits_for(int cc_code) {
   const int cc = cc_code / 10;
   if (cc_code >= 1200) {
     // Blackwell GeForce / Workstation (sm_120 / sm_120a: RTX 5050 ~ 5090, RTX PRO 6000 Blackwell): 99KB opt-in smem/SM
@@ -151,6 +159,7 @@ __host__ __device__ constexpr ArchTraits arch_traits_for(int cc_code) {
   }
 }
 
+#if defined(__CUDACC__)
 __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
 #if defined(__CUDA_ARCH__)
   return arch_traits_for(__CUDA_ARCH__);
@@ -158,11 +167,24 @@ __device__ __forceinline__ constexpr ArchTraits device_arch_traits() {
   return arch_traits_for(700);
 #endif
 }
+#endif
 
 // Recommended CTA count for asynchronous PCIe DMA pull kernel (k_pull), scaled to device SM count
 // so small GPUs do not starve main-stream HBM kernels on non-tier RAM-only S3.
 inline constexpr int recommended_pull_ctas(int sm_count) {
   return sm_count <= 0 ? 8 : (sm_count / 8 < 2 ? 2 : (sm_count / 8 > 8 ? 8 : sm_count / 8));
+}
+
+// Architecture-aware variant for PCIe Gen5 Blackwell (sm_120a RTX 5090/PRO 6000: 170-188 SMs, 50-64 GB/s)
+// and DGX Spark GB10 (sm_121a UMA: 48 SMs, 227 GB/s LPDDR5X).
+inline constexpr int recommended_pull_ctas_for_cc(int sm_count, int cc) {
+  if (cc == 121) return sm_count >= 32 ? 8 : 4;
+  if (cc == 120) {
+    if (sm_count >= 128) return 16;  // RTX 5090 (170 SMs) / RTX PRO 6000 (188 SMs) over PCIe Gen5
+    if (sm_count >= 64) return 12;   // RTX 5070 Ti (70 SMs) / RTX 5080 (84 SMs)
+    return 6;                        // RTX 5060 / 5060 Ti / 5070
+  }
+  return recommended_pull_ctas(sm_count);
 }
 
 #if defined(__CUDACC__)
@@ -241,6 +263,17 @@ __device__ __forceinline__ void cp_async_ca_4B_pred(void* smem_dst, const void* 
 #endif
 }
 
+// Predicated 8-byte global -> shared copy cached in L1, zero-filling smem when !pred (sm_80+)
+__device__ __forceinline__ void cp_async_ca_8B_pred(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  const uint32_t dst_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+  const int src_sz = pred ? 8 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" :: "r"(dst_addr), "l"(gmem_src), "r"(src_sz));
+#else
+  *reinterpret_cast<uint2*>(smem_dst) = pred ? *reinterpret_cast<const uint2*>(gmem_src) : make_uint2(0u, 0u);
+#endif
+}
+
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -309,7 +342,8 @@ __device__ __forceinline__ void ldmatrix_m8n8_x4_trans_b16(uint32_t (&r)[4], con
 #endif
 }
 
-// Full-rate Ampere / Ada / Blackwell INT8 Tensor Core mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+)
+// Full-rate Ampere / Ada / Blackwell INT8 Tensor Core mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 (sm_80+),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 (bit-identical register/lane layout).
 __device__ __forceinline__ void mma_m16n8k32_s32_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     int32_t a0, int32_t a1, int32_t a2, int32_t a3,
@@ -320,6 +354,14 @@ __device__ __forceinline__ void mma_m16n8k32_s32_s8(
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -327,7 +369,8 @@ __device__ __forceinline__ void mma_m16n8k32_s32_s8(
 #endif
 }
 
-// Full-rate Ampere / Ada / Blackwell mixed-sign UINT8 x INT8 Tensor Core (ideal for FITQ-128 unsigned codes x s8 acts)
+// Full-rate Ampere / Ada / Blackwell mixed-sign UINT8 x INT8 Tensor Core (ideal for FITQ-128 unsigned codes x s8 acts),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 (bit-identical register/lane layout).
 __device__ __forceinline__ void mma_m16n8k32_s32_u8_s8(
     int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
@@ -336,6 +379,93 @@ __device__ __forceinline__ void mma_m16n8k32_s32_u8_s8(
   asm volatile(
       "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
+// Full-rate Ampere / Ada / Blackwell INT4 Tensor Core (m16n8k64.s4.s4),
+// plus Turing sm_75 native 4x mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 (IMMA.8832: 4x FP16 TOPS!).
+__device__ __forceinline__ void mma_m16n8k64_s32_s4(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
+// Mixed-sign INT4 Tensor Core: signed A (s4) x unsigned B (u4) -> s32 (TuringQ bit-sliced W4 x A8_lo).
+__device__ __forceinline__ void mma_m16n8k64_s32_s4_u4(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+  (void)d0; (void)d1; (void)d2; (void)d3;
+  (void)a0; (void)a1; (void)a2; (void)a3;
+  (void)b0; (void)b1;
+#endif
+}
+
+// Mixed-sign INT4 Tensor Core: unsigned A (u4) x signed B (s4) -> s32.
+__device__ __forceinline__ void mma_m16n8k64_s32_u4_s4(
+    int32_t& d0, int32_t& d1, int32_t& d2, int32_t& d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  asm volatile(
+      "mma.sync.aligned.m16n8k64.row.col.s32.u4.s4.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%0, %1}, {%4}, {%8}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%2, %3}, {%5}, {%8}, {%2, %3};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%0, %1}, {%6}, {%9}, {%0, %1};\n"
+      "mma.sync.aligned.m8n8k32.row.col.s32.u4.s4.s32 {%2, %3}, {%7}, {%9}, {%2, %3};\n"
       : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 #else
@@ -396,8 +526,8 @@ __device__ __forceinline__ void mma_m16n8k16_f32_f16(
 #endif
 }
 
-// Full-rate GeForce Ampere / Ada / Blackwell FP16->FP16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`
-// (2x faster than FP32-accum on consumer GeForce GPUs: 93 TFLOPS vs 48 TFLOPS on RTX 5060 Ti!).
+// Full-rate GeForce Ampere / Ada / Blackwell FP16->FP16 Tensor Core `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`,
+// plus Turing sm_75 native 2x `mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16` (2x faster than FP32-acc on TU102/TU104!).
 // `d0` packs (row g, cols 2*t4..+1), `d1` packs (row g+8, cols 2*t4..+1) as `__half2`.
 __device__ __forceinline__ void mma_m16n8k16_f16_f16(
     uint32_t& d0, uint32_t& d1,
@@ -409,6 +539,14 @@ __device__ __forceinline__ void mma_m16n8k16_f16_f16(
       "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%0, %1};\n"
       : "+r"(d0), "+r"(d1)
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%2, %3}, {%4}, {%0, %1};\n"
+      "mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+      "{%0, %1}, {%5, %6}, {%7}, {%0, %1};\n"
+      : "+r"(d0), "+r"(d1)
+      : "r"(a0), "r"(a1), "r"(b0), "r"(a2), "r"(a3), "r"(b1));
 #else
   (void)d0; (void)d1;
   (void)a0; (void)a1; (void)a2; (void)a3;
@@ -805,48 +943,36 @@ __device__ __forceinline__ void prefetch_global_l2(const void* p) {
 
 // Runtime verification that the actually compiled cubin/PTX for the active GPU includes
 // Blackwell architecture-accelerated block-scaled MMA (`VX_ARCH_HAS_MMA_SM120_FP4 == 1`, i.e. sm_120a/sm_121a).
-// Prevents silently launching no-op W4A4/MXFP8 kernels if a binary was compiled for generic sm_120 or an older arch.
+// Uses pure-host `cudaFuncGetAttributes` on static shared-memory size (0 allocations/launches -> 100% CUDA Graph safe).
 static __global__ void k_probe_compiled_sm120a_fp4(int* out) {
 #if VX_ARCH_HAS_MMA_SM120_FP4
-  *out = 1;
+  __shared__ int s_sm120a_fp4_marker[4];
+  const unsigned idx = threadIdx.x & 3u;
+  s_sm120a_fp4_marker[idx] = out ? out[idx] : 1;
+  __syncthreads();
+  if (out) *out = s_sm120a_fp4_marker[(idx + 1u) & 3u];
 #else
-  *out = 0;
+  if (out) *out = 0;
 #endif
 }
 
-static inline bool compiled_binary_has_sm120a_fp4(cudaStream_t stream = nullptr) {
-  static int8_t cached[16] = {};  // 0=unprobed, 1=supported, -1=unsupported
+static inline bool compiled_binary_has_sm120a_fp4(cudaStream_t /*stream*/ = nullptr) {
+  static int8_t cached[64] = {};  // 0=unprobed, 1=supported, -1=unsupported
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) return false;
-  if (dev < 16 && cached[dev] != 0) return cached[dev] > 0;
+  if (dev < 64 && cached[dev] != 0) return cached[dev] > 0;
   int maj = 0;
   if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj < 12) {
-    if (dev < 16) cached[dev] = -1;
+    if (dev < 64) cached[dev] = -1;
     return false;
   }
-  cudaStreamCaptureStatus cap_s = cudaStreamCaptureStatusNone;
-  cudaStreamCaptureStatus cap_0 = cudaStreamCaptureStatusNone;
-  if ((stream != nullptr && cudaStreamIsCapturing(stream, &cap_s) == cudaSuccess && cap_s != cudaStreamCaptureStatusNone) ||
-      (cudaStreamIsCapturing(nullptr, &cap_0) == cudaSuccess && cap_0 != cudaStreamCaptureStatusNone)) {
-    return false;
-  }
-  int* d_flag = nullptr;
-  int h_flag = 0;
-  if (cudaMalloc(&d_flag, sizeof(int)) == cudaSuccess) {
-    k_probe_compiled_sm120a_fp4<<<1, 1>>>(d_flag);
-    if (cudaGetLastError() == cudaSuccess &&
-        cudaMemcpy(&h_flag, d_flag, sizeof(int), cudaMemcpyDeviceToHost) == cudaSuccess) {
-      if (dev < 16) cached[dev] = h_flag ? 1 : -1;
-    } else {
-      (void)cudaGetLastError();
-      if (dev < 16) cached[dev] = -1;
-    }
-    (void)cudaFree(d_flag);
-  } else {
-    (void)cudaGetLastError();
-    return false;
-  }
-  return h_flag != 0;
+  cudaFuncAttributes attr{};
+  const bool ok =
+      (cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(k_probe_compiled_sm120a_fp4)) == cudaSuccess) &&
+      (attr.sharedSizeBytes >= sizeof(int) * 4);
+  if (!ok) (void)cudaGetLastError();
+  if (dev < 64) cached[dev] = ok ? 1 : -1;
+  return ok;
 }
 
 #endif  // defined(__CUDACC__)

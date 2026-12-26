@@ -97,6 +97,7 @@ MappedFile& MappedFile::operator=(MappedFile&& o) noexcept {
     data_ = o.data_;
     size_ = o.size_;
     prefetch_claimed_ = o.prefetch_claimed_;
+    prefetch_cancel_ = std::move(o.prefetch_cancel_);
     handle_ = o.handle_;
     file_handle_ = o.file_handle_;
     path_ = std::move(o.path_);
@@ -150,10 +151,34 @@ void MappedFile::advise_willneed(uint64_t offset, uint64_t length) const {
                          ? size_
                          : std::min(size_, (end_raw + kPage - 1) & ~(kPage - 1));
   if (e > b) {
-    std::lock_guard<std::mutex> lk(keep_mu_);
-    keep_ranges_.emplace_back(b, e);
+    {
+      std::lock_guard<std::mutex> lk(keep_mu_);
+      keep_ranges_.emplace_back(b, e);
+    }
+    // Issue asynchronous clustered OS prefetch via PrefetchVirtualMemory (Win8+ kernel32.dll)
+    // so mapped offloaded weights warm in large sequential NVMe bursts rather than 4 KB hard faults.
+    using PrefetchVmFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+    static const PrefetchVmFn prefetch_vm = []() -> PrefetchVmFn {
+      HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+      if (!k32) return nullptr;
+      return reinterpret_cast<PrefetchVmFn>(GetProcAddress(k32, "PrefetchVirtualMemory"));
+    }();
+    if (prefetch_vm) {
+      constexpr uint64_t kChunk = 64ull << 20;
+      const HANDLE proc = GetCurrentProcess();
+      uint64_t cur = b;
+      while (cur < e) {
+        const uint64_t ln = std::min<uint64_t>(kChunk, e - cur);
+        WIN32_MEMORY_RANGE_ENTRY entry{};
+        entry.VirtualAddress = const_cast<uint8_t*>(data_ + cur);
+        entry.NumberOfBytes = static_cast<SIZE_T>(ln);
+        (void)prefetch_vm(proc, 1, &entry, 0);
+        cur += ln;
+      }
+    }
   }
 }
+void MappedFile::advise_random() const {}
 
 ProcessMemory process_memory() {
   ProcessMemory m;
