@@ -1,6 +1,6 @@
-# Auto-generated from CUDAXceed v1.2.2 SSOT via scripts/export_fork.py (adaxceed-dense)
+# Auto-generated from CUDAXceed v1.2.3 SSOT via scripts/export_fork.py (adaxceed-dense)
 cmake_minimum_required(VERSION 3.24)
-project(AdaXceedDense VERSION 1.2.2 LANGUAGES CXX)
+project(AdaXceedDense VERSION 1.2.3 LANGUAGES CXX)
 include(GNUInstallDirs)
 
 set(CMAKE_CXX_STANDARD 20)
